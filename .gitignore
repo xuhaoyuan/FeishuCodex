@@ -1,0 +1,13 @@
+.DS_Store
+.build/
+dist/
+swift-cache/
+node_modules/
+*.dmg
+*.zip
+*.p12
+*.key
+.env*
+mac/icon/.modules/
+mac/icon/Draw
+mac/icon/*.iconset/
