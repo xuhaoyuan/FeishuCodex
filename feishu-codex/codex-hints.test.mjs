@@ -3,6 +3,7 @@ import {mkdtempSync,readFileSync,realpathSync,rmSync,writeFileSync} from 'node:f
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
+import {wechatAssistant} from './feedback.mjs';
 import {Codex} from './codex.mjs';
 
 // This stdio process is the only CLI used in these tests.
@@ -17,7 +18,7 @@ async function peer(mode) {
   const complete=(id,extra,route)=>emit('item/completed',{item:note(id,extra),...route});
   const finish=()=>emit('turn/completed',{turn:{id:turnId,status:'completed',items:[
     note('history'), note('answer',{phase:'final_answer',text:'done'})]}});
-  let pendingRead;
+  let pendingRead,wxTyping;
   for await(const line of createInterface({input:process.stdin})){
     const {method,params:p,id,result}=JSON.parse(line);
     const reply=result=>send({id,result});
@@ -34,6 +35,7 @@ async function peer(mode) {
     if(method==='thread/list')reply({data:[{id:'thread',cwd,status:{type:'idle'}}]});
     if(method==='thread/turns/list')reply({data:[{id:'previous',status:'completed',itemsView:'notLoaded'}]});
     if(['thread/start','thread/resume','thread/fork'].includes(method)){
+      if(mode==='wx')wxTyping=p.developerInstructions.match(/\[\[AL:[a-f0-9]+:Typing\]\]/)[0];
       if(mode==='fork' && method==='thread/resume'){
         send({id,error:{code:-32600,message:'already has an active writer'}});
         continue;
@@ -50,6 +52,19 @@ async function peer(mode) {
       complete('live',{}, {completedAtMs:Date.now()});
       reply({turn:{id:turnId,status:mode==='terminal'?'completed':'inProgress'}});
       complete('live',{text:'duplicate'});
+      if(mode==='wx'){
+        const progress=wxTyping.replace(':Typing',':Progress');
+        complete('old-wx',{text:wxTyping},{turnId:'old'});
+        complete('user',{text:wxTyping,type:'userMessage'});
+        complete('command',{text:wxTyping,type:'commandExecution'});
+        complete('hidden',{hidden:true,text:wxTyping});
+        complete('old-note',{text:wxTyping},{completedAtMs:Date.now()-60000});
+        complete('masked',{text:wxTyping,moderation:{moderated:true}});
+        complete('live-wx',{text:progress});
+        complete('note',{text:wxTyping.replace(':Typing',':Note')+' 已完成检查。'});
+        emit('item/started',{item:note('answer',{phase:'final_answer',text:''})});
+        complete('late-wx',{text:wxTyping});
+      }
       if(mode==='approval'){
         send({id:'req',method:'item/commandExecution/requestApproval',params:{threadId,turnId,cwd,command:'fixture'}});
         complete('during');
@@ -182,4 +197,22 @@ test('interruption blocks late hints and a failed observer never blocks the answ
     return new Promise(()=>{});
   }}});
   assert.equal(result.text,'done');
+});
+
+test('WeChat Codex merges local policy and acts only on fresh same-turn, public commentary',async t=>{
+  for(const mode of ['wx','unsupported']){
+    const f=fixture(t,mode,'wechat'),actions=[];
+    const wechatFeedback=wechatAssistant({engine:'codex',typing:true,progress:true,notes:true,
+      request:(name,text)=>actions.push([name,text])});
+    assert.equal((await f.run({wechatFeedback})).text,'done');
+    assert.deepEqual([...f.hints,...f.notes],[]);
+    const calls=f.requests();
+    assert.equal(calls.filter(x=>x.method==='config/read').length,1);
+    const start=calls.find(x=>x.method==='thread/start').p;
+    assert.equal(start.developerInstructions,mode==='wx'?' original\n\n\n'+wechatFeedback.instructions:undefined);
+    assert.equal(start.approvalsReviewer,'user');
+    assert.equal(start.sandbox,'workspace-write');
+    assert.deepEqual(calls.filter(x=>x.method==='turn/start').map(x=>x.p.input),[[{type:'text',text:'original user input'}]]);
+    assert.deepEqual(actions,mode==='wx'?[['Progress',''],['Note','已完成检查。']]:[]);
+  }
 });

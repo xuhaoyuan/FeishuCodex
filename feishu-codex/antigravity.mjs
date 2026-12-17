@@ -118,7 +118,7 @@ function appendAnswer(turn, text) {
 function flushFeedback(turn) {
   if (!turn.pendingText) return;
   turn.pendingText=false;
-  appendAnswer(turn,turn.feishuFeedback.flush());
+  appendAnswer(turn,turn.hints.flush());
 }
 
 // Never forward ACP IDs, titles, paths or arguments to a presentation callback.
@@ -129,10 +129,11 @@ const stages=new Map([
 function reportStage(turn, stage, phase) {
   try { Promise.resolve(turn.onStage({...stage,phase})).catch(()=>{}); } catch {}
 }
-function endStage(turn, toolId) {
+function endStage(turn, toolId, status) {
   const stage=turn.active.get(toolId);
   if (!stage) return;
   turn.active.delete(toolId);
+  if (turn.wechat) stage.status=['completed','failed'].includes(status)?status:'unknown';
   reportStage(turn,stage,'end');
 }
 
@@ -220,12 +221,18 @@ class Connection {
     if (u?.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text' &&
         typeof u.content.text === 'string' && u.content.text) {
       const turn=this.turn, audience=u.content.annotations?.audience;
-      if (audience != null && (!Array.isArray(audience) || !audience.includes('user'))) return;
+      if (audience != null && (!Array.isArray(audience) || !audience.includes('user'))) {
+        turn.hints?.discard?.();
+        return;
+      }
       // Only public chunks may enter the final text, even without a preview observer.
-      if (this.permission || privateChunk(u) || privateChunk(u.content)) return clearAnswer(turn);
-      if (!turn.feishuFeedback) return appendAnswer(turn,u.content.text);
+      if (this.permission || privateChunk(u) || privateChunk(u.content)) {
+        turn.hints?.discard?.();
+        return clearAnswer(turn);
+      }
+      if (!turn.hints) return appendAnswer(turn,u.content.text);
       turn.pendingText=true;
-      return appendAnswer(turn,turn.feishuFeedback.chunk(u.content.text));
+      return appendAnswer(turn,turn.hints.chunk(u.content.text));
     }
     if ((u?.sessionUpdate === 'current_mode_update' && u.currentModeId !== 'default') ||
         (u?.sessionUpdate === 'config_option_update' &&
@@ -240,10 +247,10 @@ class Connection {
       Promise.resolve().then(()=>progress('正在处理…')).catch(()=>{});
     }
     const turn=this.turn, toolId=u.toolCallId;
-    if (!turn.onStage && !turn.feishuFeedback) return;
+    if (!turn.onStage && !turn.hints) return;
     if (tool.status==='completed' || tool.status==='failed' || tool.status==='cancelled' || restricted(tool)) {
       turn.finished.add(toolId);
-      return endStage(turn,toolId);
+      return endStage(turn,toolId,restricted(tool)?undefined:tool.status);
     }
     if (tool.status==='pending') return endStage(turn,toolId);
     // Some peers report an initial tool_call without a status. An explicit
@@ -279,6 +286,7 @@ class Connection {
     let detail;
     try { detail=describe(tool,this.cwd); } catch { return decline(); }
     if (!detail) return decline();
+    turn.hints?.discard?.();
     endStage(turn,toolId);
     this.calls.set(toolId,tool);
     const finish = result => {
@@ -372,7 +380,7 @@ class Connection {
         !sameProject({cwd:this.cwd,...info},this.cwd)) throw error('会话或工作目录不匹配。');
     return {sessionId,info};
   }
-  async prompt({threadId,text,onApproval,onProgress,onAnswerDelta,feishuFeedback,onStage}) {
+  async prompt({threadId,text,onApproval,onProgress,onAnswerDelta,hints,onStage,wechat}) {
     const {sessionId,info}=await this.open(threadId);
     const modes=[info.modes?.currentModeId,info.configOptions?.find(x=>x.id==='mode')?.currentValue]
       .filter(x=>x!=null);
@@ -382,10 +390,10 @@ class Connection {
         throw error('无法确认默认权限模式。');
     }
     // Ignore replayed content and permission requests until our own prompt begins.
-    const turn=this.turn={sessionId,onApproval,onProgress,onAnswerDelta,feishuFeedback,onStage,
+    const turn=this.turn={sessionId,onApproval,onProgress,onAnswerDelta,hints,onStage,wechat,
       text:'',active:new Map(),finished:new Set()};
     const prompt=[{type:'text',text}];
-    if (feishuFeedback) prompt.push({type:'text',text:feishuFeedback.instructions});
+    if (hints) prompt.push({type:'text',text:hints.instructions});
     try {
       const answer=await this.request('session/prompt',{sessionId,prompt},4*3600000);
       if (answer.stopReason !== 'end_turn') throw error(answer.stopReason === 'cancelled'
@@ -418,11 +426,11 @@ class Connection {
 
 export class Antigravity {
   #active=new Set();
-  #feishu;
+  #channel;
   constructor({bin,channel}={}) {
     if (!present(bin) || !isAbsolute(bin)) throw error('需要指定 agy 的绝对路径。');
     this.bin=bin;
-    this.#feishu=channel==='feishu';
+    this.#channel=channel;
   }
   async #withServer(dir,signal,action) {
     let rpc,abort;
@@ -462,13 +470,21 @@ export class Antigravity {
       return id;
     });
   }
-  async run({cwd,threadId,text,onApproval,onProgress,onAnswerDelta,feishuFeedback,onStage,signal}) {
+  async run({cwd,threadId,text,onApproval,onProgress,onAnswerDelta,feishuFeedback,wechatFeedback,onStage,onTool,onAnswerReady,signal}) {
     if(!present(text)) throw error('请提供任务内容。');
+    const feishu=this.#channel==='feishu',wechat=this.#channel==='wechat';
+    const stage=feishu?onStage:wechat&&wechatFeedback?onTool:undefined;
     return this.#withServer(cwd,signal??new AbortController().signal,
-      rpc=>rpc.prompt({threadId,text,onApproval,onProgress,
-        feishuFeedback:this.#feishu ? feishuFeedback : undefined,
-        onStage:this.#feishu && typeof onStage==='function' ? onStage : undefined,
-        onAnswerDelta:this.#feishu&&typeof onAnswerDelta==='function'?onAnswerDelta:undefined}));
+      rpc=>rpc.prompt({threadId,text,onApproval,onProgress,wechat,
+        hints:feishu?feishuFeedback:wechat?wechatFeedback:undefined,
+        onStage:typeof stage==='function'?stage:undefined,
+        onAnswerDelta:feishu&&typeof onAnswerDelta==='function'?onAnswerDelta:undefined})
+        .finally(()=>{
+          // End transient feedback before waiting for ACP process shutdown.
+          if (wechat && onAnswerReady) {
+            try { Promise.resolve(onAnswerReady()).catch(()=>{}); } catch {}
+          }
+        }));
   }
   async close() { await Promise.all([...this.#active].map(rpc=>rpc.close())); }
 }

@@ -6,7 +6,7 @@ const statuses=new Set(['completed','failed','blocked','unknown']);
 
 // At most one visible step at a time. No general command, path or tool output
 // crosses this boundary. The inputs and the iLink IDs are deliberately distinct.
-export function taskProgress(transport,log,{delay=1800,interval=8000}={}){
+export function taskProgress(transport,log,{delay=12000,interval=8000}={}){
   const runId=randomUUID(),controller=new AbortController();
   let pending,closed=false,failed=false,next=0,count=0,queue=Promise.resolve();
   function write(item){
@@ -42,7 +42,9 @@ export function taskProgress(transport,log,{delay=1800,interval=8000}={}){
     },delay);
     step.timer.unref?.();
   }
-  return {runId,onTool,finish,async close(){
+  // Keep plain replies free of a run ID when no native event was sent.
+  function discardPending(){if(pending&&!pending.sent)finish('unknown')}
+  return {get runId(){return count?runId:undefined},onTool,finish,discardPending,async close(){
     if(closed)return;
     closed=true;
     finish('unknown');

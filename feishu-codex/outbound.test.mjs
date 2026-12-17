@@ -136,6 +136,8 @@ test('denial, file change and likely secrets prevent uploads before any ticket r
 test('long steps send paired iLink events under the same run as the answer, fast steps remain silent',async t=>{
   const h=await setup(t);
   await h.send('build');
+  const hints=h.tasks[0].wechatFeedback;
+  hints.commentary(hints.instructions.match(/\[\[AL:[a-f0-9]+:Progress\]\]/)[0]);
   const task=h.tasks[0];
   task.onTool({phase:'start',id:'small',name:'测试'});
   task.onTool({phase:'end',id:'small',status:'completed'});
@@ -163,6 +165,8 @@ test('long steps send paired iLink events under the same run as the answer, fast
 test('an immediate stop cancels the pending progress timer before the agent exits',async t=>{
   const h=await setup(t);
   await h.send('build');
+  const hints=h.tasks[0].wechatFeedback;
+  hints.commentary(hints.instructions.match(/\[\[AL:[a-f0-9]+:Progress\]\]/)[0]);
   h.tasks[0].onTool({phase:'start',id:'x',name:'构建'});
   await h.send('/停止');
   await h.bridge.job;

@@ -178,6 +178,7 @@ func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
 }
 @MainActor final class Model:ObservableObject {
     let wx=WeChatModel()
+    let sleepControl=SleepControl()
     private var wxUpdates:AnyCancellable?
     var anyBusy:Bool {busy || wx.busy}
     var channelBusy:Bool {anyBusy || changing || wx.locked || selection != nil}
@@ -281,6 +282,7 @@ func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
         timer=Timer.scheduledTimer(withTimeInterval:1,repeats:true){[weak self] _ in
             Task{@MainActor in self?.tick()}
         }
+        sleepControl.start(running:enabled || wx.enabled)
         wx.begin(paths:paths,projects:projects)
         if config==nil && wx.bound {return}
         if fm.fileExists(atPath:oldAgent.path) {
@@ -292,6 +294,7 @@ func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
     }
     func tick(){
         wx.tick()
+        sleepControl.update(running:enabled || wx.enabled)
         if let p=worker,p.isRunning,let h=decode(file("health.json"),Health.self),h.pid==p.processIdentifier {
             if h != health {
                 health=h;events=readEvents()
@@ -486,7 +489,7 @@ func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
         if var c=config {c.projects=list;reconfigure(c)} else {projects=list;wx.syncProjects(list)}
     }
     func shutdown(){
-        terminating=true;timer?.invalidate();authProcess?.terminate();wx.shutdown()
+        terminating=true;sleepControl.stop();timer?.invalidate();authProcess?.terminate();wx.shutdown()
         if let p=worker,p.isRunning {
             p.terminate()
             for _ in 0..<60 {if !p.isRunning{break};Thread.sleep(forTimeInterval:0.1)}

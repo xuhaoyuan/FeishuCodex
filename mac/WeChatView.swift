@@ -3,60 +3,51 @@ import SwiftUI
 
 struct WeChatPane: View {
     @ObservedObject var m:Model
-    @State private var showPrompt=false
     @ObservedObject var wx:WeChatModel
     init(m:Model){self.m=m;self.wx=m.wx}
     var statusText:String {
         if wx.expired {return "请使用本人微信重新扫码"}
         if wx.bound {return "账号尾号 "+(wx.profile?.ownerLabel ?? "")+"  ·  "+wx.actual.title+"  ·  "+wx.workspace}
-        return "用手机微信扫一扫授权此 Mac。仅处理绑定微信本人的私聊。"
+        return "环境就绪后，用手机微信扫一扫，在这台 Mac 上确认账号。"
+    }
+    private var ready: Bool {
+        guard let r = wx.report else { return false }
+        return r.engine == wx.engine && r.nodeReady && r.ready
+    }
+    private var connection: some View {
+        Panel {
+            HStack(spacing: 13) {
+                Mark(icon: Channel.wechat.symbol, tint: Channel.wechat.tint, size: 38)
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        if wx.bound {
+                            Dot(color: wx.online ? teal : wx.expired ? .orange : .secondary)
+                        }
+                        Text(wx.bound ? wx.label : ready ? "确认微信账号" : "手动接入微信").font(.headline)
+                    }
+                    Text(statusText).foregroundStyle(.secondary).font(.callout).lineLimit(2)
+                }
+                Spacer()
+                if wx.busy || (wx.bound && !wx.expired) {
+                    ServiceButton(m: m, channel: .wechat)
+                } else {
+                    let scan = Button {
+                        wx.check(.pair, projects: m.projects)
+                    } label: {
+                        Label(wx.expired ? "重新扫码" : "扫码绑定微信", systemImage: "qrcode")
+                    }.disabled(wx.locked)
+                    if ready || wx.expired { scan.buttonStyle(.borderedProminent) }
+                    else { scan.buttonStyle(.bordered) }
+                }
+            }.controlSize(.large).padding(17)
+        }
     }
     var body: some View {
         ScrollView {
             VStack(alignment:.leading,spacing:16) {
-                VStack(spacing:14){
-                    HStack(spacing:13) {
-                        Mark(icon:"bubble.left.and.bubble.right.fill",tint:.green,size:43)
-                        VStack(alignment:.leading,spacing:5){
-                            HStack(spacing:6){
-                                Dot(color:wx.online ? teal:wx.expired ? .orange:.secondary)
-                                Text(wx.label).font(.headline)
-                            }
-                            Text(statusText).foregroundStyle(.secondary).font(.callout).lineLimit(2)
-                        }
-                        Spacer()
-                        Group {
-                            if wx.busy || (wx.bound && !wx.expired) {
-                                ServiceButton(m:m,channel:.wechat)
-                            } else {
-                                Button {wx.check(.pair,projects:m.projects)} label: {
-                                    Label(wx.expired ? "重新扫码":"扫码绑定微信",systemImage:"qrcode")
-                                }.buttonStyle(.borderedProminent).disabled(wx.locked)
-                            }
-                        }.controlSize(.large)
-                    }
-                    Divider()
-                    HStack {
-                        Text("智能体").font(.headline)
-                        Picker("微信智能体",selection:Binding(get:{wx.engine},set:{choice in
-                            guard choice != wx.engine else{return}
-                            wx.engine=choice;wx.copied=false;wx.report=nil
-                            wx.check(projects:m.projects)
-                        })) {
-                            ForEach(Engine.allCases) {engine in Text(engine.title).tag(engine)}
-                        }.labelsHidden().pickerStyle(.segmented).frame(width:236)
-                        Spacer()
-                        if wx.dirty {Text("尚未应用").foregroundColor(.secondary)}
-                        if wx.report?.engine==wx.engine && wx.report?.ready==true {
-                            Label("已登录",systemImage:"checkmark.circle.fill").foregroundStyle(teal)
-                        }
-                        if wx.bound && !wx.expired && wx.dirty {
-                            Button("应用更改"){wx.check(.apply,projects:m.projects)}.buttonStyle(.borderedProminent)
-                        }
-                    }.disabled(wx.locked || wx.busy)
-                }.padding(18)
-                 .background(LinearGradient(colors:[Color.green.opacity(0.11),Color.teal.opacity(0.04)],startPoint:.topLeading,endPoint:.bottomTrailing),in:RoundedRectangle(cornerRadius:15))
-                 .overlay(RoundedRectangle(cornerRadius:15).strokeBorder(Color.green.opacity(0.22)))
+                if wx.bound { connection }
+                SetupCard(m: m, channel: .wechat)
+                if !wx.bound { connection }
                 if wx.locked || !wx.problem.isEmpty || !wx.note.isEmpty {
                     HStack(spacing:10){
                         if wx.locked {ProgressView().controlSize(.small)}
@@ -76,8 +67,8 @@ struct WeChatPane: View {
                             "手机微信需支持 ClawBot 插件。扫码授权后，回到这台 Mac 核对账号。")
                         Text(wx.engine.connectionHint)
                         Text(Channel.wechat.approvalHint)
-                        Text("仅支持文字私聊。微信和飞书共用工作区清单，各自续聊。发送 /会话 可选择同一项目的历史。")
-                        if wx.report?.engine != wx.engine || wx.report?.ready != true {
+                        Text("仅处理绑定微信本人的私聊。微信和飞书共用工作区清单，各自续聊。发送 /会话 可选择同一项目的历史。")
+                        if !ready {
                             Text("需要登录时，在终端运行 "+(wx.engine == .codex ? "codex login":"agy login")+"。")
                                 .textSelection(.enabled)
                         }
@@ -85,17 +76,10 @@ struct WeChatPane: View {
                      .frame(maxWidth:.infinity,alignment:.leading).padding(17)
                 }
                 HStack {
-                    Button {
-                        let board=NSPasteboard.general
-                        board.clearContents()
-                        wx.copied=board.setString(Setup.wechatPrompt(for:wx.engine),forType:.string)
-                    } label: {Label(wx.copied ? "已复制微信配置指令":"复制微信配置指令",systemImage:"doc.on.doc")}
-                    Button(showPrompt ? "收起指令":"查看指令"){showPrompt.toggle()}.buttonStyle(.link)
+                    Link("安装 "+wx.engine.title+" CLI",destination:wx.engine == .codex ? codexLink:agyLink)
                     Spacer()
                     if let p=wx.profile {Button("查看微信记录"){NSWorkspace.shared.open(p.log)}.disabled(!fm.fileExists(atPath:p.log.path))}
-                    Link("安装 "+wx.engine.title,destination:wx.engine == .codex ? codexLink:agyLink)
                 }.font(.callout)
-                if showPrompt {Text(Setup.wechatPrompt(for:wx.engine)).font(.callout).textSelection(.enabled)}
                 if wx.bound {
                     Divider()
                     HStack {

@@ -197,7 +197,7 @@ struct Dashboard:View {
                     VStack(spacing:20){
                         VStack(spacing:7){
                             Text("添加渠道").font(.title.bold())
-                            Text("选择一个渠道，用自己的账号连接这台 Mac。").foregroundStyle(.secondary)
+                            Text("选择渠道和智能体，再把配置指令复制给这台 Mac 上的 AI。").foregroundStyle(.secondary)
                         }
                         Panel {
                             VStack(spacing:4){
@@ -235,7 +235,7 @@ struct AddChannelRow:View {
                 VStack(alignment:.leading,spacing:4){
                     Text(channel.title).font(.headline)
                     Text(m.configured(channel) ? "已暂停，进入设置恢复连接":
-                         channel == .wechat ? "手机微信扫码绑定":"配置本人飞书机器人")
+                         channel == .wechat ? "AI 协助配置，手机扫码授权":"AI 协助配置，绑定本人机器人")
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -507,6 +507,8 @@ struct QuickPanel:View {
                     QuickChannel(m:m,channel:channel,open:open)
                 }
             }
+            Divider()
+            SleepPreference(control:m.sleepControl,compact:true)
             Divider()
             HStack(spacing:12) {
                 Button(m.shownChannels.isEmpty && paused.isEmpty ? "添加渠道":"打开主窗口"){open(0,.connection)}

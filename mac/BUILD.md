@@ -1,6 +1,6 @@
-# 构建 AgentLink 1.9.1
+# 构建 AgentLink 1.10.0
 
-本文对应 AgentLink 1.9.1（构建号 26）。本地构建和生成更新包都不会上传文件。
+本文对应 AgentLink 1.10.0（构建号 27）。本地构建和生成更新包都不会上传文件。
 
 面向 Apple 芯片 Mac，最低系统版本为 macOS 13。保留源码包中 `mac/` 与 `feishu-codex/` 两个同级目录。以下命令从包含这两个目录的源码根目录运行。
 
@@ -24,7 +24,7 @@ echo "$out"
 
 每台 Mac 需安装 Node.js 并用本人账号登录所选智能体。Codex 使用本机 Codex CLI。Antigravity 使用支持 `agy acp --sandbox --disable-telemetry` 和 `agy login --status` 的 [Antigravity CLI](https://antigravity.google/docs/cli/acp/)。安装包附带飞书 CLI、Sparkle 和本地语音解码器 [silk-wasm 3.7.1](../feishu-codex/vendor/silk-wasm/NOTICE.md)。前两者的许可证位于应用内的 `Contents/Resources/Licenses`，解码器的许可证与来源说明位于 `Contents/Resources/Bridge/vendor/silk-wasm`。
 
-在首页「添加渠道」中选择微信或飞书，进入「连接设置」。已有渠道卡片时，「添加渠道」位于右上角。两个渠道可以单独绑定，或同时运行。若应用找不到本机程序，点齿轮进入「全局设置」，在「程序路径」选定渠道，再点「检测依赖」。操作步骤见[使用指南](../GUIDE.md)。
+在首页「添加渠道」中选择微信或飞书，进入「连接设置」。已有渠道卡片时，「添加渠道」位于右上角。两个渠道可以单独绑定，或同时运行。选好智能体后，可先点「复制指令给 AI」，粘贴给能操作本机的 AI 协助安装和配置。也可通过以下步骤手动接入。若应用找不到本机程序，点齿轮进入「全局设置」，在「程序路径」选定渠道，再点「检测依赖」。操作步骤见[使用指南](../GUIDE.md)。
 
 - **个人微信**　选择智能体，点「扫码绑定微信」。手机需要支持微信 ClawBot。本人扫码并在手机确认，验证码仅输入本机窗口。核对账号尾号后点「绑定并启动」。微信通过 iLink 长轮询接收本人私聊，支持文字、图片、语音和文件，无需配置飞书或安装 OpenClaw。
 - **飞书**　选择智能体，点「直接在本机配置」。优先复用本人已有的机器人，确认无可用机器人后才新建。保留原有配置，多账号冲突时由本人核对。开通 `im:message.p2p_msg:readonly` 和 `im:message:send_as_bot`，文件回传另需 `im:resource`。用长连接订阅 `im.message.receive_v1` 和新版卡片回调 `card.action.trigger`，按组织要求审批并发布应用。核对账号与应用尾号后点「绑定并启动」。同一机器人只运行一个长连接实例。
@@ -39,6 +39,10 @@ echo "$out"
 - 父程序将同一个 `AGENTLINK_LOCK_DIR` 交给两个进程，按目录的设备号和文件号计算锁名。另一渠道占用同一目录时拒绝新任务，不排队、不重放。该限制不覆盖外部编辑器或其他程序。
 - 各渠道独立记住当前目录，自动续聊按渠道、智能体和项目区分。`/会话` 可手动选择同目录下智能体可见的本机历史。重新绑定微信后使用新的本机对话关联。
 - 本机切换由目标渠道的进程处理。主应用把进程号、时间和项目索引写入该渠道的 `project-request.json`。在线且空闲的进程校验请求，并通过 `health.json` 回报结果。验证切换时以实际回报的当前工作区为准。
+
+## 电源管理
+
+接电防休眠默认关闭。启用渠道且由交流电源供电时，可同时持有 `PreventUserIdleSystemSleep` 和 `PreventSystemSleep` 两种 IOKit 请求。应用不申请显示器常亮，不修改系统睡眠配置。收到供电或温度变化后重新判断，暂停全部渠道或退出时释放。用 `pmset -g assertions` 核对本进程持有和释放的请求。合盖实测需要在目标设备和实际外设环境进行。
 
 ## 验证
 
@@ -82,6 +86,6 @@ Codex 使用 `approvalPolicy=on-request`，保留 `workspace-write` 沙箱和网
 
 1. 更新 `mac/Info.plist` 的 `CFBundleShortVersionString` 和 `CFBundleVersion`，保持现有更新源、公钥、应用标识。版本号使用三段式，构建号严格递增。
 2. 运行 `bash mac/test.sh`，确认测试通过，再提交并推送源码。使用存有原有密钥的发布 Mac 运行 `bash mac/release.sh`。脚本读取钥匙串中的专用 EdDSA 密钥，检查公钥一致，重新构建应用，对 DMG 与更新清单签名并验证，最后打印产物目录。
-3. 用与版本一致的标签（例如 `v1.9.1`）新建 GitHub Release 草稿，上传同一次生成的 DMG、`appcast.xml` 和 `SHA256SUMS`。核对资产后发布为最新正式版。发布后检查签名与下载地址，用旧版本实测升级。只发布标签或缺少清单时，客户端无法更新。
+3. 用与版本一致的标签（例如 `v1.10.0`）新建 GitHub Release 草稿，上传同一次生成的 DMG、`appcast.xml` 和 `SHA256SUMS`。核对资产后发布为最新正式版。发布后检查签名与下载地址，用旧版本实测升级。只发布标签或缺少清单时，客户端无法更新。
 
 不要在提交、构建日志或发布文件中包含私钥。独立分发的派生版本需要使用自己的密钥、更新源及应用标识。Sparkle 签名用于校验更新清单与安装包，Apple Developer ID 签名与公证需要另外办理。

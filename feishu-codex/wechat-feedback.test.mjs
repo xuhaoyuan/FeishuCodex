@@ -24,7 +24,7 @@ async function until(check,timeout=1200) {
 
 // Synthetic HTTP responses exercise the real wire parser, AsyncLocalStorage and router.
 // No credentials, network, live services or filesystem writes are used.
-async function harness(t,{configure=()=>config,typing=()=>'',receipt='{"message_id":'+id+'}',progressDelay=5,
+async function harness(t,{engine='codex',configure=()=>config,typing=()=>'',receipt='{"message_id":'+id+'}',progressDelay=5,
   feedbackOptions={settle:10,spacing:30},respond,progressOptions}={}) {
   const boundAt=Date.now()-2000;
   const events=[],states=[],calls=[],answers=[],tasks=[],polls=[];
@@ -33,7 +33,7 @@ async function harness(t,{configure=()=>config,typing=()=>'',receipt='{"message_
   const agent={
     run(args){
       const d=deferred();
-      tasks.push({...args,finish:()=>d.resolve({threadId:'local',text:'完成'}),fail:d.reject});
+      tasks.push({...args,finish:(text='完成')=>d.resolve({threadId:'local',text}),fail:d.reject});
       args.signal.addEventListener('abort',()=>d.reject(args.signal.reason),{once:true});
       return d.promise;
     },
@@ -63,7 +63,7 @@ async function harness(t,{configure=()=>config,typing=()=>'',receipt='{"message_
       throw Error('unexpected method');
     }});
   const bridge=new Bridge({owner,botId,boundAt,projects:[{name:'unit',cwd}],agent,transport,
-    store,channel:'wechat',engine:'codex',log,progressDelay,feedbackOptions,progressOptions});
+    store,channel:'wechat',engine,log,progressDelay,feedbackOptions,progressOptions});
   await transport.start(m=>bridge.receive(m),()=>events.push('fatal'));
   t.after(async()=>{
     await bridge.close();
@@ -71,7 +71,8 @@ async function harness(t,{configure=()=>config,typing=()=>'',receipt='{"message_
     if(bridge.job)await bridge.job;
     assert.ok(!events.includes('fatal'));
     assert.ok(!events.includes('route_error'));
-    assert.doesNotMatch([...events,...states].join('\n'),/private-test-ticket|ctx-test|fake-only|示例命令/);
+    assert.doesNotMatch([...events,...states].join('\n'),/private-test-ticket|ctx-test|fake-only|示例命令|\[\[AL:/);
+    assert.doesNotMatch(answers.join('\n'),/\[\[AL:/);
   });
   let n=0;
   async function send(text,ref,extra={}) {
@@ -90,9 +91,19 @@ async function harness(t,{configure=()=>config,typing=()=>'',receipt='{"message_
   return {bridge,transport,events,states,calls,answers,tasks,send,statuses};
 }
 
+function cue(task,action){
+  const prefix=task.wechatFeedback.instructions.match(/\[\[AL:[a-f0-9]{8}:/)?.[0];
+  assert.ok(prefix);
+  return prefix+action+']]';
+}
+function choose(task,action,text=''){
+  task.wechatFeedback.commentary(cue(task,action)+(text?' '+text:''));
+}
+function note(task,text){choose(task,'Note',text)}
 test('WeChat refreshes native typing at five seconds without generating canned updates',async t=>{
   const h=await harness(t);
   await h.send('请执行');
+  choose(h.tasks[0],'Typing');
   await until(()=>h.statuses().length===1);
   const [cfg,start]=h.calls;
   assert.equal(cfg.method,'getconfig');
@@ -101,7 +112,7 @@ test('WeChat refreshes native typing at five seconds without generating canned u
   assert.equal(start.ilink_user_id,owner);
   assert.equal(start.typing_ticket,config.typing_ticket);
   assert.equal(start.context_token,undefined);
-  assert.equal(start.base_info.bot_agent,'AgentLink/1.9.1');
+  assert.equal(start.base_info.bot_agent,'AgentLink/1.10.0');
   const before=Date.now();
   await until(()=>h.statuses().length===2,6500);
   assert.ok(Date.now()-before>=4500);
@@ -117,6 +128,7 @@ test('WeChat refreshes native typing at five seconds without generating canned u
 test('command approval pauses typing, resolves only the exact server ID and resumes',async t=>{
   const h=await harness(t);
   await h.send('任务');
+  choose(h.tasks[0],'Typing');
   await until(()=>h.statuses().length===1);
   const approval=h.tasks[0].onApproval({command:'示例命令',kind:'command',cwd});
   await until(()=>h.bridge.pending?.delivered&&h.statuses().length===2);
@@ -213,6 +225,7 @@ for(const [kind,opts] of [
   test(kind+' does not block the answer or trigger a progress message',async t=>{
     const h=await harness(t,opts);
     await h.send('任务');
+    choose(h.tasks[0],'Typing');
     await until(()=>h.events.includes('wechat_typing_unavailable'));
     await sleep(20);
     assert.deepEqual(h.answers,[]);
@@ -227,6 +240,7 @@ test('a late getconfig response cannot start typing after /停止',async t=>{
   const wait=deferred();
   const h=await harness(t,{configure:()=>wait.promise});
   await h.send('任务');
+  choose(h.tasks[0],'Typing');
   await until(()=>h.calls.length>0);
   await h.send('/停止');
   await h.bridge.job;
@@ -240,11 +254,13 @@ test('a slow typing response never delays real output or races a newer turn',asy
   const wait=deferred();
   const h=await harness(t,{typing:()=>wait.promise});
   await h.send('交代任务');
+  choose(h.tasks[0],'Typing');
   await until(()=>h.statuses().length===1);
   h.tasks[0].finish();
   await until(()=>h.answers.length===1);
   await h.bridge.job;
   await h.send('下一条');
+  choose(h.tasks[1],'Typing');
   assert.deepEqual(h.statuses(),[1]);
   wait.resolve({});
   await until(()=>h.statuses().length===3);
@@ -258,6 +274,7 @@ test('a slow typing response never delays real output or races a newer turn',asy
 test('shutdown cancels native typing once, even during an active task',async t=>{
   const h=await harness(t);
   await h.send('任务');
+  choose(h.tasks[0],'Typing');
   await until(()=>h.statuses().length===1);
   await Promise.all([h.transport.close(),h.bridge.close()]);
   assert.deepEqual(h.statuses(),[1,2]);
@@ -293,6 +310,7 @@ test('a retry still explains the delay without sending the ordinary progress bub
 test('stopping during a pending approval does not restart the typing loop',async t=>{
   const h=await harness(t);
   await h.send('任务');
+  choose(h.tasks[0],'Typing');
   await until(()=>h.statuses().length===1);
   const approval=h.tasks[0].onApproval({command:'示例命令',kind:'command',cwd});
   await until(()=>h.bridge.pending?.delivered&&h.statuses().length===2);
@@ -310,18 +328,19 @@ test('public feedback uses ordinary text even after native progress receives an 
     reply(msg.item_list[0].type===1?{message_id:'501'}:'')});
   await h.send('再试一下进度功能');
   const task=h.tasks[0];
+  choose(task,'Progress');
   task.onTool({id:'tool',name:'测试',phase:'start'});
   await until(()=>h.events.includes('progress_unavailable'));
   const first='我会先跑一组测试，再核对微信的回执。';
-  task.onCommentary(first);
+  note(task,first);
   await until(()=>h.events.includes('feedback_sent'));
   assert.deepEqual(h.answers,[first]);
   assert.equal(h.bridge.activity,'running');
   assert.equal(h.events.includes('result_delivered'),false);
   task.onTool({id:'tool',name:'测试',phase:'end',status:'completed'});
-  task.onCommentary(first);
+  note(task,first);
   const finding='测试都跑完了，进度接口这次没有返回内容。';
-  task.onCommentary(finding);
+  note(task,finding);
   await until(()=>h.answers.length===2);
   task.finish();
   await h.bridge.job;
@@ -342,7 +361,7 @@ test('task-specific notes use the original reply scope, not a later status reque
   const h=await harness(t);
   await h.send('检查构建');
   await h.send('/状态');
-  h.tasks[0].onCommentary('我先对比两份构建日志。');
+  note(h.tasks[0],'我先对比两份构建日志。');
   await until(()=>h.events.includes('feedback_sent'));
   const packets=h.calls.filter(x=>x.method==='sendmessage');
   assert.deepEqual(packets.map(x=>x.msg.context_token),['ctx-test-2','ctx-test-1']);
@@ -353,10 +372,10 @@ test('ordinary questions get only the answer and no stale note after turn comple
   const h=await harness(t,{feedbackOptions:{settle:60,spacing:10}});
   await h.send('现在几点');
   const task=h.tasks[0];
-  task.onCommentary('我先核对时区。');
+  note(task,'我先核对时区。');
   task.onAnswerReady();
   await sleep(75);
-  task.onCommentary('迟到的说明');
+  note(task,'迟到的说明');
   task.finish();await h.bridge.job;
   await sleep(75);
   assert.deepEqual(h.answers,['完成']);
@@ -369,11 +388,11 @@ test('sensitive text, approval tokens and canned phrases never become chat updat
   for(const text of ['正在处理…','收到，正在执行','token=private-test-ticket',
     'auth_token=xyz','请回复批准 01234567','命令审批 · 等待确认','\u202e隐藏',
     '路径 /Users/test/account/data','<analysis>private</analysis>','甲'.repeat(801)]){
-    task.onCommentary(text);
+    note(task,text);
     await sleep(14);
   }
   assert.deepEqual(h.answers,[]);
-  task.onCommentary('这份日志有两条告警，我在对照发生时间。');
+  note(task,'这份日志有两条告警，我在对照发生时间。');
   await until(()=>h.events.includes('feedback_sent'));
   task.finish();await h.bridge.job;
   assert.deepEqual(h.answers,['这份日志有两条告警，我在对照发生时间。','完成']);
@@ -385,14 +404,14 @@ test('feedback setting is independent of native progress, including during a tur
   await h.send('整理截图');
   const task=h.tasks[0];
   assert.equal(task.onTool,undefined);
-  task.onCommentary('我会对比两张截图。');
+  note(task,'我会对比两张截图。');
   await h.send('/反馈 关闭');
   assert.equal(JSON.parse(h.states.at(-1)).taskFeedback,false);
-  task.onCommentary('不应发送的反馈');
+  note(task,'不应发送的反馈');
   await sleep(60);
   assert.equal(h.answers.length,2);
   await h.send('/反馈 开启');
-  task.onCommentary('第二张截图多了一个按钮。');
+  note(task,'第二张截图多了一个按钮。');
   await until(()=>h.events.includes('feedback_sent'));
   assert.equal(h.answers.at(-1),'第二张截图多了一个按钮。');
   const state=JSON.parse(h.states.at(-1));
@@ -404,15 +423,15 @@ test('approval pauses feedback and clears stale notes, then resumes with a fresh
   const h=await harness(t,{feedbackOptions:{settle:35,spacing:15}});
   await h.send('查一下');
   const task=h.tasks[0];
-  task.onCommentary('我正在检查。');
+  note(task,'我正在检查。');
   const pending=task.onApproval({command:'示例命令',kind:'command',cwd});
   await until(()=>h.bridge.pending?.delivered);
-  task.onCommentary('等待中');
+  note(task,'等待中');
   await sleep(50);
   assert.equal(h.answers.length,1);
   await h.send('拒绝',{svr_id:id});
   assert.equal(await pending,false);
-  task.onCommentary('这项操作没有获批，我会先核对现有记录。');
+  note(task,'这项操作没有获批，我会先核对现有记录。');
   await until(()=>h.events.includes('feedback_sent'));
   assert.match(h.answers.at(-1),/核对现有记录/);
   assert.ok(h.answers.every(a=>!['等待中','我正在检查。'].includes(a)));
@@ -422,10 +441,10 @@ test('approval pauses feedback and clears stale notes, then resumes with a fresh
 test('stopping drops a queued note even during teardown',async t=>{
   const h=await harness(t,{feedbackOptions:{settle:80,spacing:10}});
   await h.send('分析');
-  h.tasks[0].onCommentary('待发送的说明');
+  note(h.tasks[0],'待发送的说明');
   await h.send('/停止');
   await h.bridge.job;
-  h.tasks[0].onCommentary('不再发送');
+  note(h.tasks[0],'不再发送');
   await sleep(100);
   assert.ok(!h.answers.some(a=>a.includes('待发送')||a.includes('不再发送')));
 });
@@ -434,9 +453,9 @@ test('lost feedback receipt neither retries nor cancels the answer',async t=>{
   const h=await harness(t,{respond:msg=>reply(msg.item_list[0].text_item.text==='完成'?{ret:0}:'')});
   await h.send('查进展');
   const task=h.tasks[0];
-  task.onCommentary('我先核对回执。');
+  note(task,'我先核对回执。');
   await until(()=>h.events.includes('feedback_unavailable'));
-  task.onCommentary('我先核对回执。');
+  note(task,'我先核对回执。');
   await sleep(45);
   task.finish();await h.bridge.job;
   assert.deepEqual(h.answers,['我先核对回执。','完成']);
@@ -454,7 +473,7 @@ test('an in-flight note can be aborted without delaying the final answer',async 
   }});
   await h.send('检查');
   const task=h.tasks[0];
-  task.onCommentary('我正在对比这两次回执。');
+  note(task,'我正在对比这两次回执。');
   await until(()=>h.answers.length===1);
   task.finish();
   await until(()=>h.events.includes('result_delivered'),750);
@@ -462,4 +481,166 @@ test('an in-flight note can be aborted without delaying the final answer',async 
   assert.ok(aborted);
   assert.equal(h.answers.at(-1),'完成');
   assert.ok(!h.events.includes('feedback_unavailable'));
+});
+
+for(const engine of ['codex','antigravity']){
+  test(engine+' stays quiet on a slow answer or a long tool unless the assistant explicitly opts in',async t=>{
+    const h=await harness(t,{engine,progressOptions:{delay:5}});
+    await h.send('帮我核对一组数据');
+    const task=h.tasks[0];
+    assert.equal(task.feishuFeedback,undefined);
+    assert.match(task.wechatFeedback.instructions,/默认直接回答/);
+    assert.doesNotMatch(task.wechatFeedback.instructions,/:(?:Get|OK|OnIt)\]\]/);
+    task.wechatFeedback.commentary('我看一下。');
+    task.onTool({id:'tool',name:'测试',phase:'start'});
+    await sleep(30);
+    task.onTool({id:'tool',name:'测试',phase:'end',status:'completed'});
+    assert.deepEqual(h.calls,[]);
+    task.finish();await h.bridge.job;
+    assert.deepEqual(h.answers,['完成']);
+    assert.equal(h.calls[0].msg.run_id,undefined);
+  });
+
+  test(engine+' can choose all three actions independently in the original message context',async t=>{
+    const h=await harness(t,{engine,progressOptions:{delay:12}});
+    await h.send('构建项目');
+    const task=h.tasks[0],hints=task.wechatFeedback;
+    await h.send('/状态');
+    const lines=[cue(task,'Typing'),cue(task,'Progress'),cue(task,'Note')+' 编译已开始，之后会核对产物。'];
+    if(engine==='antigravity'){
+      const all=lines.join('\r\n')+'\r\n';
+      for(const c of all)assert.equal(hints.chunk(c),'');
+      assert.equal(hints.chunk('答复'),'答复');
+    }else{
+      hints.commentary(lines.join('\n'));
+      hints.commentary(lines.join('\n'));
+    }
+    await until(()=>h.statuses().length&&h.events.includes('feedback_sent'));
+    assert.equal(h.calls.find(c=>c.method==='getconfig').context_token,'ctx-test-1');
+    assert.equal(h.answers[1],'编译已开始，之后会核对产物。');
+    assert.equal(h.answers.length,2);
+    task.onTool({id:'short',name:'测试',phase:'start'});
+    task.onTool({id:'short',name:'测试',phase:'end'});
+    await sleep(30);
+    assert.equal(h.calls.filter(c=>c.msg?.item_list[0].type===11).length,0);
+    task.onTool({id:'slow',name:'构建',phase:'start'});
+    await until(()=>h.calls.some(c=>c.msg?.item_list[0].type===11));
+    task.onTool({id:'slow',name:'构建',phase:'end',status:'completed'});
+    task.finish();await h.bridge.job;
+    await until(()=>h.statuses().length===2);
+    assert.deepEqual(h.statuses(),[1,2]);
+    const msgs=h.calls.filter(c=>c.msg).map(c=>c.msg);
+    assert.deepEqual(msgs.map(m=>m.item_list[0].type),[1,1,11,12,1]);
+    assert.deepEqual(msgs.map(m=>m.context_token),['ctx-test-2',...Array(4).fill('ctx-test-1')]);
+    assert.equal(msgs[3].item_list[0].tool_call_result_item.status,'completed');
+  });
+
+  test(engine+' respects both opt-outs, old 开启 and new 自动 without creating an assistant task for commands',async t=>{
+    const h=await harness(t,{engine});
+    for(const command of ['/反馈','/进度','/反馈 关闭','/进度 关闭'])await h.send(command);
+    assert.equal(h.tasks.length,0);
+    assert.match(h.answers[0],/按需选择/);
+    await h.send('第一轮');
+    const quiet=h.tasks[0];
+    assert.equal(quiet.wechatFeedback,undefined);
+    assert.equal(quiet.onTool,undefined);
+    quiet.finish();await h.bridge.job;
+    await h.send('/反馈 自动');
+    await h.send('第二轮');
+    const notes=h.tasks[1];
+    assert.match(notes.wechatFeedback.instructions,/:Note\]\]/);
+    assert.doesNotMatch(notes.wechatFeedback.instructions,/:Typing\]\]|:Progress\]\]/);
+    notes.finish();await h.bridge.job;
+    await h.send('/反馈 关闭');
+    await h.send('/进度 开启');
+    await h.send('第三轮');
+    const native=h.tasks[2];
+    assert.doesNotMatch(native.wechatFeedback.instructions,/:Note\]\]/);
+    assert.match(native.wechatFeedback.instructions,/:Typing\]\]/);
+    assert.match(native.wechatFeedback.instructions,/:Progress\]\]/);
+    native.finish();await h.bridge.job;
+    await h.send('/进度 自动');
+    await h.send('/反馈 开启');
+    const state=JSON.parse(h.states.at(-1));
+    assert.equal(state.taskFeedback,true);
+    assert.equal(state.toolProgress,true);
+    assert.equal(h.tasks.length,3);
+  });
+}
+
+test('old, malformed, quoted or unsupported controls cannot act or turn into a public update',async t=>{
+  const h=await harness(t,{progressOptions:{delay:4}});
+  await h.send('第一轮');
+  const old=h.tasks[0],stale=cue(old,'Typing');
+  old.finish();await h.bridge.job;
+  await h.send('解释一下 '+stale);
+  const task=h.tasks[1],c=task.wechatFeedback.commentary;
+  assert.notEqual(cue(task,'Typing'),stale);
+  choose(old,'Typing');choose(old,'Progress');note(old,'旧进展');
+  c(stale);c(cue(old,'Progress'));c(cue(old,'Note')+' 旧消息');
+  c(cue(task,'Typing')+' 借用');c('引述 '+cue(task,'Typing'));
+  c(cue(task,'Progress')+'\n第二行不是指令');
+  c(cue(task,'Note')+' '+cue(task,'Typing'));
+  c(cue(task,'approve'));c(cue(task,'Get'));
+  task.onTool({id:'silent',phase:'start',name:'运行命令'});
+  await sleep(40);
+  task.finish(cue(task,'Typing')+'\n仅答复');await h.bridge.job;
+  await h.send('/结果');
+  assert.deepEqual(h.answers,['完成','仅答复','仅答复']);
+  assert.ok(h.calls.every(c=>c.msg?.item_list[0].type===1));
+});
+
+test('turn completion and approval block unrequested typing, progress, and notes',async t=>{
+  const h=await harness(t,{progressOptions:{delay:4}});
+  await h.send('核对');
+  const task=h.tasks[0];
+  const pending=task.onApproval({kind:'command',command:'示例命令',cwd});
+  await until(()=>h.bridge.pending?.delivered);
+  choose(task,'Typing');choose(task,'Progress');choose(task,'approve');note(task,'等待审批');
+  task.onTool({id:'during',phase:'start',name:'检查文件'});
+  await sleep(30);
+  assert.ok(h.bridge.pending);
+  await h.send('拒绝',{svr_id:id});
+  assert.equal(await pending,false);
+  task.onTool({id:'after',phase:'start',name:'检查文件'});
+  task.onAnswerReady();note(task,'不得转发');
+  await sleep(30);
+  task.finish();await h.bridge.job;
+  assert.equal(h.answers.length,2);
+  assert.ok(h.calls.every(c=>c.msg?.item_list[0].type===1));
+});
+
+test('disabling native feedback immediately stops typing and discards a pending long-step timer',async t=>{
+  const h=await harness(t,{progressOptions:{delay:100}});
+  await h.send('测试');
+  const task=h.tasks[0];
+  choose(task,'Typing');choose(task,'Progress');
+  await until(()=>h.statuses().length===1);
+  task.onTool({id:'changing',phase:'start',name:'测试'});
+  await h.send('/进度 关闭');
+  await sleep(130);
+  assert.deepEqual(h.statuses(),[1,2]);
+  assert.ok(!h.calls.some(c=>c.msg?.item_list[0].type===11));
+  task.finish();await h.bridge.job;
+});
+
+test('retry pauses optional feedback and terminal notification cancels unsent progress before teardown',async t=>{
+  const h=await harness(t,{progressOptions:{delay:60},progressDelay:1000});
+  await h.send('检查');
+  const task=h.tasks[0];
+  choose(task,'Typing');choose(task,'Progress');
+  await until(()=>h.statuses().length===1);
+  task.onTool({id:'retry',phase:'start',name:'构建'});
+  task.onRetry();
+  await sleep(80);
+  assert.deepEqual(h.statuses(),[1,2]);
+  task.onProgress();
+  await until(()=>h.statuses().length===3);
+  task.onTool({id:'complete',phase:'start',name:'测试'});
+  task.onAnswerReady();
+  await sleep(80);
+  assert.deepEqual(h.statuses(),[1,2,1,2]);
+  assert.ok(!h.calls.some(c=>c.method==='sendmessage'));
+  task.finish();await h.bridge.job;
+  assert.deepEqual(h.answers,['完成']);
 });

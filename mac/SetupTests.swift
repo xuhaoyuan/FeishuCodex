@@ -7,6 +7,7 @@ import Foundation
 @main @MainActor
 struct SetupTests {
     static func main() throws {
+        SleepTests.run()
         let project = Project(name:"PRIVATE_PROJECT_5179", cwd:"/Users/fixture-771/PRIVATE_PROJECT_5179")
         var report = Report()
         report.appId = "cli_fixture_529164"
@@ -143,7 +144,7 @@ struct SetupTests {
         for e in Engine.allCases {
             let prompt=Setup.prompt(for:e)
             checkPrivate(prompt)
-            for key in ["AgentLink.app","AI-SETUP.md","签名","优先复用",e.title] {
+            for key in ["AgentLink.app","AI-SETUP.md","签名","优先复用","飞书","Node.js","官方来源",e.title+" CLI"] {
                 precondition(prompt.contains(key), "Setup prompt lacks \(key)")
             }
             precondition(!prompt.contains("\n"))
@@ -163,7 +164,10 @@ struct SetupTests {
         precondition(!WeChatProfile.valid([Project(name:"no",cwd:"/")]))
         for e in Engine.allCases {
             let prompt=Setup.wechatPrompt(for:e)
-            precondition(prompt.contains("微信") && prompt.contains(e.title) && !prompt.contains("\n"))
+            precondition(!prompt.contains("\n") && !prompt.contains("飞书"))
+            for key in ["AgentLink.app", "AI-SETUP.md", "签名", "微信", "Node.js", "官方来源", e.title+" CLI", "验证码"] {
+                precondition(prompt.contains(key), "WeChat setup prompt lacks \(key)")
+            }
             checkPrivate(prompt)
             let wp=WeChatProfile(key:UUID(),ownerLabel:loginWX.ownerSuffix,engine:e,node:report.node,
                 bin:e == .codex ? report.codex:"/opt/fixture/bin/agy",enabled:true,expired:false,
@@ -218,6 +222,7 @@ struct SetupTests {
             precondition(m.activeEngine == (installed ? .codex:selected))
             precondition(m.engineDirty == (installed && selected != .codex))
             m.copiedSetup = false
+            precondition(SetupCard(m: m).recommendsAI == (!installed || selected != .codex))
             for copied in [false,true] {
                 if copied {
                     board.clearContents()
@@ -238,6 +243,38 @@ struct SetupTests {
             }
         }
         }
+
+        // The helper can differ from the target CLI. An unavailable engine
+        // must leave the copy action usable even before a WeChat QR is requested.
+        for engine in Engine.allCases {
+            m.engine = engine == .codex ? .antigravity : .codex
+            m.wx.engine = engine
+            var missing = Report()
+            missing.engine = engine
+            m.wx.report = missing
+            m.wx.copied = false
+            for copied in [false, true] {
+                if copied {
+                    precondition(m.copySetup(board, channel: .wechat))
+                    let text = board.string(forType: .string) ?? ""
+                    checkPrivate(text)
+                    precondition(text == Setup.wechatPrompt(for: engine))
+                    precondition(!text.contains(m.engine.title) && m.wx.copied && !m.copiedSetup)
+                    precondition(!m.wx.showingQR && !m.wx.checking && !m.wx.changing)
+                }
+                let card = SetupCard(m: m, channel: .wechat)
+                precondition(card.recommendsAI)
+                for width: CGFloat in [710, 750, 870] {
+                    let host = NSHostingController(rootView: card)
+                    let size = host.sizeThatFits(in: CGSize(width: width, height: 1000))
+                    precondition(size.width > 0 && size.width <= width + 1 && size.height > 0 && size.height <= 210,
+                                 "WeChat setup too large at \(width) pt: \(size)")
+                    layouts += 1
+                }
+            }
+        }
+        m.wx.report = nil
+        m.wx.copied = false
 
         for key in ["按需审批","运行命令","修改或删除工作区文件","超出沙箱权限","申请批准"] {
             precondition(Engine.codex.connectionHint.contains(key))
@@ -348,6 +385,6 @@ struct SetupTests {
         let panelSize=quick.sizeThatFits(in:CGSize(width:326,height:900))
         precondition(panelSize.width<=327 && panelSize.height<550)
         print("PASS · WeChat identity, credential isolation, channel visibility, navigation, project receipts, \(windows) app layouts, menu panel, 14 channel actions and review indicator")
-        print("PASS · \(count) setup reports, 4 private pasteboard checks, \(layouts) SetupCard layouts")
+        print("PASS · \(count) setup reports, 6 private pasteboard checks, \(layouts) SetupCard layouts")
     }
 }

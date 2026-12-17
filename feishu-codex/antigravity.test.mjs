@@ -91,8 +91,17 @@ if (process.argv[2] === 'acp') {
       ok({});
     }else if(method==='session/prompt'){
       assert.equal(mode,'default');assert.equal(p.sessionId,sessionId);
-      assert.equal(p.prompt.length,1);assert.equal(p.prompt[0].type,'text');
+      assert.equal(p.prompt[0].type,'text');
       scenario=p.prompt[0].text;promptId=id;
+      if(scenario==='wechat_edit'){
+        // The real WeChat worker supplies a separate, per-turn feedback block.
+        assert.equal(p.prompt.length,2);
+        assert.equal(p.prompt[1].type,'text');
+        assert.match(p.prompt[1].text,/微信私聊/);
+        for(const name of ['Typing','Progress','Note']) assert.ok(p.prompt[1].text.includes(':'+name+']]'));
+        assert.doesNotMatch(p.prompt[1].text,/飞书私聊|private_fake_token|private_context/);
+        scenario='edit';
+      }else assert.equal(p.prompt.length,1);
       if(scenario==='disconnect')process.exit(9);
       if(scenario==='invalid'){console.log('sensitive malformed data');continue;}
       if(scenario==='rpc_error'){send({id,error:{code:-32001,message:'secret'}});continue;}

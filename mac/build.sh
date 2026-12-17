@@ -25,7 +25,7 @@ cp -X "$larkdir/bin/lark-cli" "$app/Helpers/lark-cli"
 chmod 755 "$app/Helpers/lark-cli"
 swiftc -swift-version 5 -target arm64-apple-macosx13.0 -module-cache-path ../swift-cache -O -whole-module-optimization \
   -F "$sparkle" -framework Sparkle -Xlinker -rpath -Xlinker '@executable_path/../Frameworks' \
-  App.swift Model.swift WeChatModel.swift WeChatView.swift WeChatAuth.swift Doctor.swift Authorize.swift Setup.swift Channels.swift ChannelSettings.swift Views.swift -o "$app/MacOS/AgentLink"
+  App.swift SleepControl.swift Model.swift WeChatModel.swift WeChatView.swift WeChatAuth.swift Doctor.swift Authorize.swift Setup.swift Channels.swift ChannelSettings.swift Views.swift -o "$app/MacOS/AgentLink"
 plutil -lint "$app/Info.plist"
 codesign --force --sign - --identifier local.feishu.codex.lark "$app/Helpers/lark-cli"
 if [[ -n "${AGENTLINK_LOCAL_CERT_SHA1:-}" ]]; then

@@ -415,11 +415,14 @@ function execute(rpc, { threadId, cwd, input, wechat, onTool, onStage, onComment
     const preview = typeof onAnswerDelta === 'function' ? answerPreview(text=>report(onAnswerDelta,text)) : null;
     // A hidden item stays hidden even if a later snapshot omits its flags.
     // Apply this before both preview and final-answer collection on either channel.
+    function isPublic(message) {
+      const mod=message.moderation;
+      return message.hidden !== true && message.delivery == null && message.questions == null &&
+          (mod == null || (mod.moderated === false && (mod.display == null || mod.display.mode === 'show')));
+    }
     function visible(message, id) {
       if (hidden.has(id)) return false;
-      const mod=message.moderation;
-      if (message.hidden !== true && message.delivery == null && message.questions == null &&
-          (mod == null || (mod.moderated === false && (mod.display == null || mod.display.mode === 'show')))) return true;
+      if (isPublic(message)) return true;
       hidden.add(id);
       answers.delete(id);
       preview?.hide(id);
@@ -433,6 +436,7 @@ function execute(rpc, { threadId, cwd, input, wechat, onTool, onStage, onComment
           typeof item.type!=='string' || tools.has(item.id) || tools.size>=4096) return;
       const name=stageName(item);
       if (!name) return;
+      if (wechat && (!isPublic(item) || item.status==='pending')) return;
       const tool={id:randomUUID(),name,type:item.type};
       tools.set(item.id,tool);
       report(observer,{id:tool.id,phase:'start',name,status:'unknown'});
@@ -540,7 +544,7 @@ function execute(rpc, { threadId, cwd, input, wechat, onTool, onStage, onComment
         return finish();
       }
       if (p.turnId !== turnId || signal.aborted) return;
-      if (!wechat && commentaryOpen) {
+      if (commentaryOpen) {
         // Delayed completions cannot issue cosmetic actions after approval,
         // moderation, or the beginning of a final answer. Older servers have
         // no completion timestamp, but still require the exact live turn.
@@ -670,14 +674,15 @@ export class Codex {
       return rows.sort((a,b)=>b.updatedAt-a.updatedAt);
     });
   }
-  async run({ cwd, threadId, text, attachments=[], onTool, onStage, onCommentary, feishuFeedback, onAnswerReady, onAnswerDelta, autoReview, onReview, onApproval, onProgress, onRetry, onSteerReady, signal, onFork }) {
+  async run({ cwd, threadId, text, attachments=[], onTool, onStage, onCommentary, feishuFeedback, wechatFeedback, onAnswerReady, onAnswerDelta, autoReview, onReview, onApproval, onProgress, onRetry, onSteerReady, signal, onFork }) {
     const wechat=this.section===sections.wechat;
     const input=userInput(text,attachments,wechat);
     const limit = AbortSignal.timeout(4 * 3600000);
     const cancel = signal ? AbortSignal.any([signal, limit]) : limit;
     return this.#withServer(cwd, cancel, async (rpc, dir) => {
       const requested=wechat && autoReview===true ? automatic : manual;
-      const instructions=this.section===sections.feishu ? await feedbackInstructions(rpc,dir,feishuFeedback) : undefined;
+      const hints=wechat ? wechatFeedback : this.section===sections.feishu ? feishuFeedback : undefined;
+      const instructions=await feedbackInstructions(rpc,dir,hints);
       cancel.throwIfAborted();
       const {id,forked,review}=await openThread(rpc,dir,threadId,!!this.section,cancel,requested,instructions);
       cancel.throwIfAborted();
@@ -685,7 +690,7 @@ export class Codex {
       if(forked) await onFork?.(id);
       cancel.throwIfAborted();
       const answer=await execute(rpc,{threadId:id,cwd:dir,input,wechat,onTool,onStage,onAnswerReady,
-        onCommentary:wechat ? onCommentary : instructions ? text=>feishuFeedback.commentary(text) : undefined,
+        onCommentary:instructions ? text=>hints.commentary(text) : wechat&&!hints ? onCommentary : undefined,
         onAnswerDelta:this.section===sections.feishu?onAnswerDelta:undefined,
         review,onReview,onApproval,onProgress,onRetry,onSteerReady,signal:cancel});
       if(forked) answer.forked=true;

@@ -85,7 +85,7 @@ import Sparkle
     func updateStatus(){
         let feishu = !model.shownChannels.contains(.feishu) ? nil:"飞书 "+model.activeEngine.title+" · "+model.label
         let wechat=model.shownChannels.contains(.wechat) ? "微信 "+model.wx.actual.title+" · "+model.wx.label:nil
-        let text=(["AgentLink"]+[feishu,wechat].compactMap{$0}).joined(separator:"  |  ")
+        let text=(["AgentLink"]+[feishu,wechat,model.sleepControl.enabled ? "接电防休眠 · "+model.sleepControl.status.rawValue : nil].compactMap{$0}).joined(separator:"  |  ")
         if lastStatus==text{return}
         lastStatus=text
         let icon=NSImage(named:"Status") ?? NSImage(systemSymbolName:"terminal",accessibilityDescription:"AgentLink")

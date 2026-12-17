@@ -106,7 +106,7 @@ async function simulatedWorker(quoted){
       item_list:[{type:1,text_item:{text},...(quoted && step===3 ? {ref_msg:{svr_id:serverId}} : {})}],
     }]});
     if(url.endsWith('/getupdates')){
-      if(step===0){step=1;return receive('edit');}
+      if(step===0){step=1;return receive('wechat_edit');}
       if(step===2){step=3;return receive(quoted?'批准':approval);}
       if(step===4)return response({ret:-14});
       return response({ret:0,msgs:[]});
@@ -148,5 +148,5 @@ for(const quoted of [true,false])test('isolated worker handles '+(quoted?'quoted
     return data(name);
   }).join('');
   assert.doesNotMatch(result.stdout+result.stderr+persisted,
-    /private_context|private_fake_token|@im\.wechat|@im\.bot|批准 [0-9a-f]{8}|18446744073709551612/);
+    /private_context|private_fake_token|@im\.wechat|@im\.bot|批准 [0-9a-f]{8}|18446744073709551612|\[\[AL:/);
 });

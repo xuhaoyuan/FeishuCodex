@@ -4,7 +4,7 @@ import {existsSync,realpathSync,readFileSync,statSync,writeFileSync,renameSync} 
 import {openSync,closeSync,constants,fstatSync,readSync} from 'node:fs';
 import {Inbox,fileTypes,inspectFile} from './inbox.mjs';
 import {taskProgress} from './progress.mjs';
-import {taskFeedback} from './feedback.mjs';
+import {taskFeedback,wechatAssistant} from './feedback.mjs';
 import {assistantFeedback,cleanFeedback} from './lark-assistant.mjs';
 import {answerStream,testStream} from './lark-stream.mjs';
 import {searchSessions} from './session-search.mjs';
@@ -35,8 +35,8 @@ const help=({engine,channel,routeName})=>[
     '发截图、语音、日志或文件即可提问。多图可连续发送，再补一句问题。引用旧消息可以接着问。',
     '/文件 相对路径　取回项目内的日志、图片、报告或构建包，单个最多 30 MB',
     '/清理附件　清除当前微信绑定的本地附件和引用缓存',
-    ...(engine==='codex'?['/反馈 开启 或 /反馈 关闭　接收 Codex 根据当前任务写的进展说明',
-      '/进度 开启 或 /进度 关闭　控制微信原生任务进度']:[]),
+    '/反馈 自动 或 /反馈 关闭　让助手按需发送文字进展',
+    '/进度 自动 或 /进度 关闭　让助手按需使用微信输入状态和长任务进度',
     '/测试审批　试用文字审批，不会执行命令或发送文件',
     '核对操作后，直接复制审批消息末尾的「批准 口令」或「拒绝 口令」整行发送。也可引用原消息回复「批准」或「拒绝」。5 分钟内有效。',
   ]:[
@@ -456,15 +456,18 @@ export class Bridge {
       return this.say('当前微信绑定的 Codex 自动审批已'+arg+'，重启后保留。'+
         (enabled?'需要人工确认的命令仍会发给你。':'需要审批的命令会发给你确认。'));
     }
-    if(cmd==='反馈'&&this.channel==='wechat'&&this.engine==='codex'){
-      if(arg&&!['开启','关闭'].includes(arg))return this.say('请发 /反馈 开启 或 /反馈 关闭。');
+    if(this.channel==='wechat'&&(cmd==='反馈'||cmd==='进度')){
+      if(arg&&!['自动','开启','关闭'].includes(arg))return this.say('请发 /'+cmd+' 自动 或 /'+cmd+' 关闭。');
+      const notes=cmd==='反馈',key=notes?'taskFeedback':'toolProgress';
       if(arg){
-        const next={...this.s,taskFeedback:arg==='开启'};
+        const next={...this.s,[key]:arg!=='关闭'};
         this.store.write(next);this.s=next;
-        this.feedback?.enable(next.taskFeedback);
+        if(notes)this.feedback?.enable(next.taskFeedback);
+        else if(!next.toolProgress)this.stopNative?.();
       }
-      return this.say('微信文字反馈已'+(this.s.taskFeedback===false?'关闭':'开启')+
-        '。只转发 Codex 针对当前任务写的进展说明。用 /进度 可单独控制原生进度。');
+      const feature=notes?'文字进展':'输入状态和长任务进度';
+      return this.say('微信'+feature+(this.s[key]===false?'已关闭。发 /'+cmd+' 自动 可恢复。':
+        '由助手按需选择。发 /'+cmd+' 关闭 可静音。'));
     }
     if(cmd==='流式'&&this.panels){
       if(arg&&!['开启','关闭'].includes(arg))return this.say('请发 /流式 开启 或 /流式 关闭。');
@@ -482,15 +485,6 @@ export class Bridge {
       }
       return this.say(this.s.larkProgress===false?'飞书表情和进度卡已关闭。发 /进度 自动 可恢复。':
         '飞书反馈已设为自动。助手按需用表情确认，耗时操作才可能显示进度卡。发 /进度 关闭 可静音。');
-    }
-    if(cmd==='进度'&&this.channel==='wechat'&&this.engine==='codex'){
-      if(arg&&!['开启','关闭'].includes(arg))return this.say('请发 /进度 开启 或 /进度 关闭。');
-      if(arg){
-        const next={...this.s,toolProgress:arg==='开启'};
-        this.store.write(next);this.s=next;
-        if(!next.toolProgress)void this.tools?.close();
-      }
-      return this.say('微信原生任务进度已'+(this.s.toolProgress===false?'关闭':'开启')+'。只显示耗时步骤，具体样式由微信决定。');
     }
     if(cmd==='清理附件'&&this.inbox){
       if(this.activity!=='idle'||this.inbox.busy)return this.say('请等当前任务结束后再清理。');
@@ -857,9 +851,9 @@ export class Bridge {
       if(!finished&&!this.closed&&!this.pending&&!ctl.signal.aborted&&this.running===ctl&&this.#turn===ticket)
         tracking.request(action);
     }):undefined;
-    const tools=this.tools=wechat&&this.engine==='codex'&&this.s.toolProgress!==false&&this.transport.progress
-      ?taskProgress(this.transport,this.log,this.progressOptions):undefined;
-    const feedback=this.feedback=wechat&&this.engine==='codex'&&this.transport.feedback
+    const native=wechat&&this.s.toolProgress!==false;
+    const tools=native&&this.transport.progress?taskProgress(this.transport,this.log,this.progressOptions):undefined;
+    const feedback=this.feedback=wechat&&this.transport.feedback
       ?taskFeedback({...this.feedbackOptions,enabled:this.s.taskFeedback!==false,log:this.log,
         filter:feedbackText,send:(value,signal)=>this.transport.feedback(value,signal)}):undefined;
     const reviewNotes=new Set();
@@ -875,10 +869,39 @@ export class Bridge {
       if(finished||this.closed||this.pending||ctl.signal.aborted||!this.retrying)return;
       progress=this.say('Codex 正在重连，发 /状态 查看进度。').catch(()=>this.log('send_error'));
     },this.progressDelay):undefined;
-    const startTyping=()=>{
-      if(wechat&&!finished&&!this.closed&&!this.pending&&!ctl.signal.aborted)
-        stopTyping=this.transport.startTyping?.();
+    let wantsTyping=false,wantsProgress=false,nativeMuted=false,answerReady=false;
+    const active=()=>!finished&&!answerReady&&!this.closed&&!this.pending&&!ctl.signal.aborted&&
+      this.running===ctl&&this.#turn===ticket;
+    // Bind delayed AI actions to the original inbound message, not a later
+    // /状态 or approval reply. No iLink calls are made just for starting a turn.
+    const startTyping=AsyncResource.bind(()=>{
+      if(!wantsTyping||nativeMuted||stopTyping||!active())return;
+      try{stopTyping=this.transport.startTyping?.()}
+      catch{this.log('wechat_typing_unavailable')}
+    });
+    const pauseTyping=()=>{
+      try{stopTyping?.()}catch{this.log('wechat_typing_unavailable')}
+      stopTyping=undefined;
     };
+    if(native)this.stopNative=()=>{
+      nativeMuted=true;
+      pauseTyping();
+      if(tools)void tools.close();
+    };
+    const wechatFeedback=wechat?wechatAssistant({
+      engine:this.engine,typing:native&&this.transport.startTyping,progress:tools,
+      notes:feedback&&this.s.taskFeedback!==false,
+      request:(action,value)=>{
+        if(!active())return;
+        recovered();
+        if(action==='Typing'){wantsTyping=true;startTyping()}
+        if(action==='Progress')wantsProgress=true;
+        if(action==='Note')feedback?.update(value);
+      },
+    }):undefined;
+    const onTool=tools?AsyncResource.bind(event=>{
+      if(!nativeMuted&&wantsProgress&&(active()||event?.phase==='end'))tools.onTool(event);
+    }):undefined;
     const stopProgress=()=>{
       clearTimeout(timer);
       if(finished||ctl.signal.aborted){
@@ -886,11 +909,15 @@ export class Bridge {
         tracking?.pause();
       }
       if(ctl.signal.aborted)void tools?.close();
-      stopTyping?.();
-      stopTyping=undefined;
+      pauseTyping();
     };
     const recovered=()=>{
-      if(this.running===ctl&&this.retrying){this.retrying=false;tracking?.set('running');this.changed()}
+      if(this.running!==ctl||!this.retrying)return;
+      this.retrying=false;
+      tracking?.set('running');
+      feedback?.resume();
+      startTyping();
+      this.changed();
     };
     ctl.signal.addEventListener('abort',stopProgress,{once:true});
     const onApproval=async request=>{
@@ -920,24 +947,22 @@ export class Bridge {
     try{
       if(ctl.signal.aborted)return;
       this.log('turn_start');
-      startTyping();
       const result=await this.agent.run({cwd,threadId:this.id,text,signal:ctl.signal,
-        feishuFeedback,
+        feishuFeedback,wechatFeedback,
         onAnswerDelta:stream?value=>{
           if(!finished&&!this.closed&&!this.pending&&!ctl.signal.aborted&&this.running===ctl)stream.update(typeof value==='string'?cleanFeedback(value):value);
         }:undefined,
         onStage:feishuFeedback?event=>{
           if(!finished&&!this.closed&&!ctl.signal.aborted&&(!this.pending||event?.phase==='end'))tracking.stage(event);
         }:undefined,
-        onCommentary:feedback?value=>{
-          if(finished||this.closed||this.pending||ctl.signal.aborted||this.running!==ctl)return;
-          recovered();
-          feedback.update(value);
+        onAnswerReady:wechat?()=>{
+          answerReady=true;
+          clearTimeout(timer);
+          tools?.discardPending();
+          feedback?.close();
+          pauseTyping();
         }:undefined,
-        onAnswerReady:feedback?()=>feedback.close():undefined,
-        autoReview:this.autoReview,onReview,attachments,onTool:tools?event=>{
-          if(!finished&&!this.closed&&!this.pending&&!ctl.signal.aborted)tools.onTool(event);
-        }:undefined,
+        autoReview:this.autoReview,onReview,attachments,onTool,
         onSteerReady:send=>{
           if(finished||this.closed||ctl.signal.aborted||this.follow!==follow)return;
           follow.steer=send;
@@ -946,6 +971,9 @@ export class Bridge {
         onApproval,onProgress:recovered,onRetry:()=>{
           if(this.engine!=='codex'||this.running!==ctl||finished||ctl.signal.aborted||this.retrying)return;
           this.retrying=true;
+          tools?.finish('unknown');
+          pauseTyping();
+          feedback?.pause();
           stream?.hide();
           tracking?.set('retrying');
           this.log('codex_retry');
@@ -964,7 +992,7 @@ export class Bridge {
       if(tools)await tools.close();
       if(progress)await progress;
       if(ctl.signal.aborted||this.closed)return;
-      const reply=withReviewNotes(visibleReply(this.panels?cleanFeedback(String(result.text)):result.text)||'本轮没有可展示的文字答复。');
+      const reply=withReviewNotes(visibleReply(this.panels||wechat?cleanFeedback(String(result.text)):result.text)||'本轮没有可展示的文字答复。');
       this.#cacheResult(chatId,reply);
       // A failed send cannot invalidate a completed action. Only /结果 may resend it.
       try{
@@ -994,7 +1022,7 @@ export class Bridge {
       feedback?.close();
       this.feedback=undefined;
       if(tools)await tools.close();
-      this.tools=undefined;
+      this.stopNative=undefined;
       ctl.signal.removeEventListener('abort',stopProgress);
       follow.steer=null;
       await stream?.finish().catch(()=>{});

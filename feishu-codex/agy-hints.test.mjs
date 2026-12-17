@@ -4,6 +4,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
 import {Antigravity} from './antigravity.mjs';
+import {wechatAssistant} from './feedback.mjs';
 import {assistantFeedback} from './lark-assistant.mjs';
 
 // Local stdio peer. No sign-in, model, real tools, or Feishu calls.
@@ -34,6 +35,31 @@ async function peer() {
       assert.deepEqual(p.prompt[0],{type:'text',text:scenario});
       const hints=!['wechat','disabled'].includes(scenario);
       assert.equal(p.prompt.length,hints?2:1);
+      if(scenario.startsWith('wx-')){
+        const instructions=p.prompt[1].text;
+        assert.match(instructions,/微信私聊/);
+        assert.doesNotMatch(instructions,/飞书私聊|:Get\]\]/);
+        const typing=instructions.match(/\[\[AL:[a-f0-9]+:Typing\]\]/)[0];
+        const step=typing.replace(':Typing',':Progress');
+        const note=typing.replace(':Typing',':Note')+' 本次测试会多花点时间。';
+        chunk(typing+'\n',{},'other-session');
+        chunk(typing+'\n',{sessionUpdate:'agent_thought_chunk'});
+        if(scenario==='wx-mixed'){
+          chunk(typing.slice(0,8));chunk(typing.slice(8)+'\n'+note+'\n'+step);
+          tool('private-id','execute','in_progress');
+          change('private-id','completed');
+          tool('ignored','read','pending');
+          tool('secret','think','in_progress');
+        }
+        if(scenario==='wx-hidden'){
+          chunk(typing+'\n',{hidden:true});
+          chunk(note+'\n',{phase:'commentary'});
+          chunk(step+'\n',{content:{type:'text',text:step+'\n',annotations:{audience:['assistant']}}});
+        }
+        chunk('微信');chunk('答复');done();
+        chunk(typing+'\n');
+        continue;
+      }
       if(hints){
         const control=p.prompt[1];
         assert.deepEqual(Object.keys(control).sort(),['text','type']);
@@ -167,4 +193,22 @@ test('WeChat never receives Feishu controls, and disabling feedback keeps ACP pr
   assert.equal((await wx.run('wechat')).text,'直接回答');
   assert.equal((await other.run('disabled',{feishuFeedback:undefined,onStage:undefined})).text,'直接回答');
   assert.deepEqual([...wx.hints,...wx.events,...wx.previews,...other.events,...other.hints],[]);
+});
+
+test('WeChat ACP accepts only public leading controls and opaque tool stages in the live prompt',async t=>{
+  for(const scenario of ['wx-mixed','wx-hidden','wx-quiet']){
+    const h=harness(t,'wechat'),actions=[],tools=[];
+    const wechatFeedback=wechatAssistant({engine:'antigravity',typing:true,notes:true,progress:true,
+      request:(action,text)=>actions.push([action,text])});
+    assert.deepEqual(await h.run(scenario,{threadId:'local',wechatFeedback,onTool:event=>tools.push(event)}),
+      {text:'微信答复',threadId:'local'});
+    assert.deepEqual([...h.events,...h.hints,...h.previews],[]);
+    if(scenario==='wx-mixed'){
+      assert.deepEqual(actions,[['Typing',''],['Note','本次测试会多花点时间。'],['Progress','']]);
+      assert.equal(tools.length,2);
+      assert.match(tools[0].id,/^[a-f0-9-]{36}$/);
+      assert.deepEqual(tools[0],{id:tools[0].id,name:'运行命令',phase:'start'});
+      assert.deepEqual(tools[1],{...tools[0],phase:'end',status:'completed'});
+    }else assert.deepEqual([...actions,...tools],[]);
+  }
 });

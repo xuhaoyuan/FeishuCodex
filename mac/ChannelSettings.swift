@@ -40,69 +40,136 @@ extension Channel {
     return true
 }
 
-struct SetupCard:View {
-    @ObservedObject var m:Model
-    @State private var preview=false
-    var selectionHint:String {
-        if m.busy {return "任务结束后可切换"}
-        if m.config == nil {return "选择处理飞书消息的智能体"}
-        if m.engineDirty {return "尚未应用 · 当前为 "+m.activeEngine.title}
+struct SetupCard: View {
+    @ObservedObject var m: Model
+    let channel: Channel
+    @State private var preview = false
+    @State private var copyFailed = false
+
+    init(m: Model, channel: Channel = .feishu) {
+        self.m = m
+        self.channel = channel
+    }
+
+    private var wechat: Bool { channel == .wechat }
+    private var engine: Engine { wechat ? m.wx.engine : m.engine }
+    private var bound: Bool { m.configured(channel) }
+    private var busy: Bool { wechat ? m.wx.busy : m.busy }
+    private var locked: Bool { wechat ? m.wx.locked : m.isLocked }
+    private var copied: Bool { wechat ? m.wx.copied : m.copiedSetup }
+    private var pending: Bool { bound && engine != m.channelEngine(channel) }
+    var recommendsAI: Bool {
+        if !bound || pending { return true }
+        if wechat { return m.wx.report?.ready == false || !m.wx.issue.isEmpty }
+        return m.needsSetup || !m.issue.isEmpty
+    }
+    private var selectionHint: String {
+        if busy { return "任务结束后可切换" }
+        if !bound { return "选择处理" + channel.title + "消息的智能体" }
+        if pending { return "尚未应用 · 当前为 " + m.channelEngine(channel).title }
         return "切换智能体不会转移会话"
     }
-    var body:some View{
-        VStack(alignment:.leading,spacing:12){
-            HStack(spacing:11) {
-                Label("飞书",systemImage:"paperplane.fill").font(.headline)
-                Image(systemName:"arrow.right").foregroundStyle(.secondary)
-                Picker("智能体",selection:Binding(get:{m.engine},set:{selection in
-                    guard selection != m.engine else {return}
-                    m.engine=selection
-                    m.copiedSetup=false
-                    m.issue="";m.info=""
-                    if m.config?.paths == m.paths || m.paths == Paths() { m.check() }
-                })) {
-                    ForEach(Engine.allCases) { engine in
-                        Text(engine.title).tag(engine)
-                    }
-                }.pickerStyle(.segmented).labelsHidden().frame(width:232)
-                    .disabled(m.busy || m.isLocked)
-                Spacer(minLength:6)
-                Text(selectionHint).font(.callout)
-                    .foregroundColor(m.engineDirty && m.config != nil ? ink : .secondary)
+    private var nextStep: String {
+        if copied {
+            return "打开能操作这台 Mac 的 AI 对话，按 ⌘V 粘贴并发送。\n" +
+                (wechat ? "按提示完成登录，再回到这里扫码并确认微信账号。" : "按提示完成登录，再回到这里核对飞书账号并绑定。")
+        }
+        return "把指令粘贴给你已有的、能操作这台 Mac 的 AI。\n" +
+            "没装 " + engine.title + " CLI 也可以，AI 会帮你检查并安装。"
+    }
+
+    private func choose(_ selection: Engine) {
+        guard selection != engine, !busy, !locked else { return }
+        preview = false
+        copyFailed = false
+        if wechat {
+            m.wx.engine = selection
+            m.wx.copied = false
+            m.wx.report = nil
+            m.wx.check(projects: m.projects)
+        } else {
+            m.engine = selection
+            m.copiedSetup = false
+            m.issue = ""
+            m.info = ""
+            if m.config?.paths == m.paths || m.paths == Paths() { m.check() }
+        }
+    }
+
+    private var copyButton: some View {
+        Button {
+            copyFailed = !m.copySetup(channel: channel)
+            if copyFailed { preview = true }
+        } label: {
+            Label(copied ? "再次复制" : "复制指令给 AI", systemImage: copied ? "checkmark" : "doc.on.doc")
+        }.fixedSize()
+            .help("只复制所选渠道和智能体的配置指令，不会自动发送")
+            .accessibilityIdentifier("setup.copy." + String(channel.id))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            HStack(spacing: 11) {
+                Label(channel.title, systemImage: channel.symbol).font(.headline)
+                Image(systemName: "arrow.right").foregroundStyle(.secondary)
+                Picker(channel.title + "智能体", selection: Binding(get: { engine }, set: choose)) {
+                    ForEach(Engine.allCases) { option in Text(option.title).tag(option) }
+                }.pickerStyle(.segmented).labelsHidden().frame(width: 236)
+                    .disabled(busy || locked)
+                Spacer(minLength: 6)
+                Text(selectionHint).font(.callout).foregroundColor(pending ? ink : .secondary)
             }
             Divider()
-            HStack(spacing:13) {
-                Mark(icon:"sparkles",tint:ink,size:39)
-                VStack(alignment:.leading,spacing:5) {
-                    Text("一句话配置").font(.system(size:17,weight:.semibold))
-                    Text(m.copiedSetup ? "已复制。粘贴给本机 AI，按提示授权后回到这里检查连接。" :
-                            "把指令发给能操作这台 Mac 的 AI，检查环境并配置 "+m.engine.title+"。")
-                        .fixedSize(horizontal:false,vertical:true).font(.callout).foregroundColor(.secondary)
+            if recommendsAI {
+                HStack(spacing: 14) {
+                    Mark(icon: "sparkles", tint: .blue, size: 42)
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 8) {
+                            Text(copied ? "指令已复制，粘贴给 AI" : "让 AI 帮你接入")
+                                .font(.system(size: 17, weight: .semibold))
+                            if !copied {
+                                Text("推荐").font(.callout.weight(.medium)).foregroundStyle(.blue)
+                                    .padding(.horizontal, 7).padding(.vertical, 2)
+                                    .background(Color.blue.opacity(0.12), in: Capsule())
+                            }
+                        }
+                        Text(nextStep).font(.callout).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true).lineSpacing(2)
+                    }
+                    Spacer(minLength: 0)
+                    copyButton.buttonStyle(.borderedProminent).tint(.blue).controlSize(.large)
                 }
-                Spacer(minLength:8)
-                Button{m.copySetup()}label:{
-                    Label(m.copiedSetup ? "再次复制":"复制配置指令",systemImage:m.copiedSetup ? "checkmark":"doc.on.doc")
-                }.buttonStyle(.borderedProminent).controlSize(.large)
             }
-            HStack(spacing:16){
-                Button(preview ? "收起指令":"查看指令"){preview.toggle()}.buttonStyle(.link)
-                if let url=bundle.url(forResource:"AI-SETUP",withExtension:"md"){
-                    Button("查看配置规则"){NSWorkspace.shared.open(url)}.buttonStyle(.link)
+            HStack(spacing: 14) {
+                if !recommendsAI { copyButton }
+                Button(preview ? "收起指令" : "查看指令") { preview.toggle() }.buttonStyle(.link)
+                if let url = bundle.url(forResource: "AI-SETUP", withExtension: "md") {
+                    Button("查看配置规则") { NSWorkspace.shared.open(url) }.buttonStyle(.link)
                 }
-                Spacer()
-                if m.config==nil {
-                    Button("直接在本机配置"){if validAlternatePath(m) {m.beginSetup()}}.disabled(m.isLocked || m.busy)
-                }else{
-                    Text("指令不包含账号、密钥或工作区路径").foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                if !wechat && !bound {
+                    Button("直接在本机配置") { if validAlternatePath(m) { m.beginSetup() } }
+                        .disabled(locked || busy)
+                } else if wechat && bound && !m.wx.expired && m.wx.dirty {
+                    Button("应用更改") { m.wx.check(.apply, projects: m.projects) }
+                        .disabled(locked || busy)
+                } else {
+                    Text(copied && !recommendsAI ? "已复制，粘贴给本机 AI" : "指令不含账号、密钥和项目路径")
+                        .foregroundStyle(.secondary)
                 }
             }.font(.callout)
-            if preview {
-                Text(Setup.prompt(for:m.engine)).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
-                    .font(.callout).lineSpacing(3).padding(12).frame(maxWidth:.infinity,alignment:.leading)
-                    .background(.background,in:RoundedRectangle(cornerRadius:8))
+            if copyFailed {
+                Text("无法访问剪贴板，请手动复制下方指令。").foregroundColor(.orange).font(.callout)
             }
-        }.padding(17).background(LinearGradient(colors:[ink.opacity(0.10),teal.opacity(0.055)],startPoint:.topLeading,endPoint:.bottomTrailing),in:RoundedRectangle(cornerRadius:14))
-            .overlay(RoundedRectangle(cornerRadius:14).strokeBorder(ink.opacity(0.15),lineWidth:0.8))
+            if preview {
+                Text(Setup.instruction(channel: channel, engine: engine)).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true).font(.callout).lineSpacing(3)
+                    .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.background, in: RoundedRectangle(cornerRadius: 8))
+            }
+        }.padding(17)
+            .background(LinearGradient(colors: [channel.tint.opacity(0.10), teal.opacity(0.045)], startPoint: .topLeading, endPoint: .bottomTrailing), in: RoundedRectangle(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(channel.tint.opacity(0.18), lineWidth: 0.8))
     }
 }
 struct AgentSetupRow:View {
@@ -248,6 +315,7 @@ struct GlobalSettings: View {
                         ))
                     }.padding(.horizontal, 18).padding(.vertical, 16)
                 }
+                Panel { SleepPreference(control: m.sleepControl).padding(18) }
                 if !loginError.isEmpty {
                     Text(loginError).font(.callout).foregroundColor(.orange)
                 }

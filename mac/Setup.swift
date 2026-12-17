@@ -4,11 +4,21 @@ import Darwin
 
 /// This text deliberately includes no machine-specific path, login, diagnostics or event data.
 enum Setup {
-    static func prompt(for engine:Engine) -> String {
-        "请帮我配置这台 Mac 上的 AgentLink，将飞书绑定到 " + engine.title + "。在「应用程序」或「~/Applications」中找到 AgentLink.app，先校验应用签名完整性并阅读包内 Contents/Resources/AI-SETUP.md，按规则检查、补齐依赖、启动并验证。优先复用已有机器人，保护原有配置和凭据。需要我登录、确认或审批时再提醒我。"
+    static func instruction(channel: Channel, engine: Engine) -> String {
+        let access = channel == .wechat
+            ? "仅连接本人微信，二维码和验证码由我在本机处理。"
+            : "优先复用本人的飞书机器人，未确认前不要新建。"
+        return "请在这台 Mac 上配置 AgentLink，让" + channel.title + "连接 " + engine.title +
+            "。在应用程序目录找到 AgentLink.app，先校验签名完整性，再按包内 Contents/Resources/AI-SETUP.md 的" +
+            channel.title + "步骤操作。检查 Node.js 和 " + engine.title +
+            " CLI，缺失时从官方来源协助安装。保留原有配置和项目，不输出凭据。" + access +
+            "登录、授权和绑定由我确认，完成后请核验连接。"
     }
-    static func wechatPrompt(for engine:Engine) -> String {
-        "请帮我配置这台 Mac 上的 AgentLink，让本人微信连接 "+engine.title+"。找到已安装的 AgentLink.app，校验签名并按包内 Contents/Resources/AI-SETUP.md 的微信步骤检查和启动。保留飞书及现有项目，二维码、验证码和授权只由我在本机处理，不输出凭据。"
+    static func prompt(for engine: Engine) -> String {
+        instruction(channel: .feishu, engine: engine)
+    }
+    static func wechatPrompt(for engine: Engine) -> String {
+        instruction(channel: .wechat, engine: engine)
     }
     static let ticket = file("setup-request.json")
     struct Request: Codable { let requestedAt: Int64; let engine:Engine?; var wechat:Bool? }
@@ -118,23 +128,30 @@ enum Setup {
 
 @MainActor extension Model {
     var damagedConfig:Bool {config==nil && fm.fileExists(atPath:file("settings.json").path)}
-    func copySetup(_ board:NSPasteboard = .general) {
+    @discardableResult
+    func copySetup(_ board: NSPasteboard = .general, channel: Channel = .feishu) -> Bool {
+        let selection = channel == .wechat ? wx.engine : engine
+        let text = Setup.instruction(channel: channel, engine: selection)
         board.clearContents()
-        copiedSetup=board.setString(Setup.prompt(for:engine),forType:.string)
-        if !copiedSetup {issue="无法访问剪贴板，请点「查看指令」手动复制。"}
+        let copied = board.setString(text, forType: .string)
+        copiedSetup = channel == .feishu && copied
+        wx.copied = channel == .wechat && copied
+        return copied
     }
     func handleSetupRequest(){
         guard !isLocked,!wx.locked,!terminating,let request=Setup.claim() else{return}
         if request.wechat==true {
             showWechat()
             guard !wx.bound else {return}
-            wx.engine=request.engine ?? wx.engine
+            if let engine = request.engine, engine != wx.engine { wx.copied = false; wx.engine = engine }
             wx.check(.pair,projects:projects)
             return
         }
         showSetup()
         if let selected=request.engine {
-            if config==nil {engine=selected}
+            if config==nil {
+                if engine != selected { copiedSetup = false; engine = selected }
+            }
             else if activeEngine != selected {
                 info="当前已绑定 "+activeEngine.title+"。请在设置中选择 "+selected.title+" 并确认更换。"
                 return
