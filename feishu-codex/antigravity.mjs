@@ -1,7 +1,9 @@
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
 import { isAbsolute, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
+import { searchRow } from './session-search.mjs';
 
 class AgentError extends Error {
   constructor(message) { super('Antigravity ' + message); }
@@ -80,6 +82,58 @@ function describe(tool, cwd) {
   // The bridge also rejects descriptions too large or sensitive to show on one card.
   return {kind:'edit', cwd, command:JSON.stringify({...(diffs.length ? {diffs} : {}),
     ...(Object.keys(raw).length ? {input:raw} : {})}, null, 2)};
+}
+
+// ACP separates agent_message_chunk from thought, tool and notice events.
+// Preview only text for the user during the one live session/prompt.
+function showAnswer(turn, text) {
+  try { Promise.resolve(turn.onAnswerDelta(text)).catch(()=>{}); } catch {}
+}
+function clearAnswer(turn) {
+  if (!turn.onAnswerDelta) return;
+  if (turn.previewed) showAnswer(turn,'');
+  turn.onAnswerDelta = null;
+}
+function restricted(part) {
+  const mod=part.moderation;
+  const audience=part.annotations?.audience;
+  return (audience != null && (!Array.isArray(audience) || !audience.includes('user'))) ||
+    part.hidden === true || part.delivery != null || part.questions != null ||
+    (mod != null && (mod.moderated !== false || (mod.display != null && mod.display.mode !== 'show')));
+}
+function privateChunk(part) {
+  return (part.phase != null && part.phase !== 'final_answer') || part.toolCallId != null || restricted(part);
+}
+
+function appendAnswer(turn, text) {
+  if (!text) return;
+  turn.text += text;
+  if (!turn.onAnswerDelta) return;
+  if (turn.text.length > 128000) return clearAnswer(turn);
+  if (turn.previewed || text.trim()) {
+    turn.previewed=true;
+    showAnswer(turn,turn.text);
+  }
+}
+function flushFeedback(turn) {
+  if (!turn.pendingText) return;
+  turn.pendingText=false;
+  appendAnswer(turn,turn.feishuFeedback.flush());
+}
+
+// Never forward ACP IDs, titles, paths or arguments to a presentation callback.
+const stages=new Map([
+  ['execute','运行命令'],['edit','修改文件'],['move','修改文件'],['delete','修改文件'],
+  ['read','检查文件'],['search','检查文件'],['fetch','查询资料'],['view_image','查看图片'],
+]);
+function reportStage(turn, stage, phase) {
+  try { Promise.resolve(turn.onStage({...stage,phase})).catch(()=>{}); } catch {}
+}
+function endStage(turn, toolId) {
+  const stage=turn.active.get(toolId);
+  if (!stage) return;
+  turn.active.delete(toolId);
+  reportStage(turn,stage,'end');
 }
 
 class Connection {
@@ -164,19 +218,45 @@ class Connection {
   }
   update(u) {
     if (u?.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text' &&
-        (u.content.annotations?.audience == null || u.content.annotations.audience.includes('user')) &&
-        typeof u.content.text === 'string') this.turn.text += u.content.text;
+        typeof u.content.text === 'string' && u.content.text) {
+      const turn=this.turn, audience=u.content.annotations?.audience;
+      if (audience != null && (!Array.isArray(audience) || !audience.includes('user'))) return;
+      // Only public chunks may enter the final text, even without a preview observer.
+      if (this.permission || privateChunk(u) || privateChunk(u.content)) return clearAnswer(turn);
+      if (!turn.feishuFeedback) return appendAnswer(turn,u.content.text);
+      turn.pendingText=true;
+      return appendAnswer(turn,turn.feishuFeedback.chunk(u.content.text));
+    }
     if ((u?.sessionUpdate === 'current_mode_update' && u.currentModeId !== 'default') ||
         (u?.sessionUpdate === 'config_option_update' &&
           u.configOptions?.some(x=>x.id==='mode' && x.currentValue!=='default')))
       return this.cancel(error('权限模式变化，已中断任务。'));
     if (!['tool_call','tool_call_update'].includes(u?.sessionUpdate) || !validId(u.toolCallId)) return;
     const previous = this.calls.get(u.toolCallId);
-    this.calls.set(u.toolCallId,{...previous,...u});
+    const tool={...previous,...u};
+    this.calls.set(u.toolCallId,tool);
     if (!previous && this.turn.onProgress) {
       const progress=this.turn.onProgress;
       Promise.resolve().then(()=>progress('正在处理…')).catch(()=>{});
     }
+    const turn=this.turn, toolId=u.toolCallId;
+    if (!turn.onStage && !turn.feishuFeedback) return;
+    if (tool.status==='completed' || tool.status==='failed' || tool.status==='cancelled' || restricted(tool)) {
+      turn.finished.add(toolId);
+      return endStage(turn,toolId);
+    }
+    if (tool.status==='pending') return endStage(turn,toolId);
+    // Some peers report an initial tool_call without a status. An explicit
+    // pending state or a permission request alone never starts execution.
+    if (this.permission || turn.finished.has(toolId) || turn.active.has(toolId) ||
+        !(u.status==='in_progress' || (u.status==null && u.sessionUpdate==='tool_call'))) return;
+    const name=stages.get(tool.kind);
+    if (!name) return;
+    flushFeedback(turn);
+    if (!turn.onStage) return;
+    const stage={id:randomUUID(),name};
+    turn.active.set(toolId,stage);
+    reportStage(turn,stage,'start');
   }
   approve(id,p) {
     const options = Array.isArray(p?.options) ? p.options : [];
@@ -199,6 +279,7 @@ class Connection {
     let detail;
     try { detail=describe(tool,this.cwd); } catch { return decline(); }
     if (!detail) return decline();
+    endStage(turn,toolId);
     this.calls.set(toolId,tool);
     const finish = result => {
       if (this.permission?.finish !== finish) return;
@@ -223,29 +304,38 @@ class Connection {
     this.capabilities=hello.agentCapabilities || {};
     this.session=this.capabilities.sessionCapabilities || {};
   }
-  async list(expected, existingIds) {
+  async list(expected, existingIds, search=false) {
     if (!supported(this.session.list)) throw error('当前 CLI 不支持核对会话目录，请更新 agy。');
     const found=new Map(), seen=new Set();
-    let cursor;
+    // ACP controls its own page size. Keep the existing 20-page bound and
+    // cap keyword searches by rows scanned, including rejected workspaces.
+    let cursor, remaining=500;
     for(let i=0;i<20;i++){
       const page=await this.request('session/list',{cwd:this.cwd,cursor});
       if(!Array.isArray(page.sessions)) throw error('会话列表格式无效。');
-      for(const item of page.sessions) {
+      const entries=search?page.sessions.slice(0,remaining):page.sessions;
+      if(search)remaining-=entries.length;
+      for(const item of entries) {
         if (!validId(item?.sessionId)) continue;
         existingIds?.add(item.sessionId);
         if (!sameProject(item,this.cwd)) {
           if (item.sessionId === expected) throw error('会话或工作目录不匹配。');
           continue;
         }
-        const title = present(item.title) ? item.title.replace(/\s+/g,' ').slice(0,80) : '未命名会话';
-        found.set(item.sessionId,{id:item.sessionId,title,cwd:this.cwd,
-          updatedAt:Math.floor((Date.parse(item.updatedAt)||0)/1000)});
+        const updatedAt=Math.floor((Date.parse(item.updatedAt)||0)/1000);
+        if(search){
+          if(item.archived!==true && !found.has(item.sessionId))
+            found.set(item.sessionId,searchRow(item.sessionId,this.cwd,updatedAt,item.title,item.preview));
+        }else{
+          const title = present(item.title) ? item.title.replace(/\s+/g,' ').slice(0,80) : '未命名会话';
+          found.set(item.sessionId,{id:item.sessionId,title,cwd:this.cwd,updatedAt});
+        }
       }
       cursor=page.nextCursor;
       if (!present(cursor)) break;
       // Before a fork, an already listed ID must never be accepted as its result.
       if (existingIds && (seen.has(cursor) || i===19)) throw error('会话清单不完整，无法核对分支。');
-      if (seen.has(cursor) || (!existingIds && (expected ? found.has(expected) : found.size>=100))) break;
+      if (seen.has(cursor) || (search ? remaining===0 : !existingIds && (expected ? found.has(expected) : found.size>=100))) break;
       seen.add(cursor);
     }
     return [...found.values()].sort((a,b)=>b.updatedAt-a.updatedAt);
@@ -282,7 +372,7 @@ class Connection {
         !sameProject({cwd:this.cwd,...info},this.cwd)) throw error('会话或工作目录不匹配。');
     return {sessionId,info};
   }
-  async prompt({threadId,text,onApproval,onProgress}) {
+  async prompt({threadId,text,onApproval,onProgress,onAnswerDelta,feishuFeedback,onStage}) {
     const {sessionId,info}=await this.open(threadId);
     const modes=[info.modes?.currentModeId,info.configOptions?.find(x=>x.id==='mode')?.currentValue]
       .filter(x=>x!=null);
@@ -292,12 +382,23 @@ class Connection {
         throw error('无法确认默认权限模式。');
     }
     // Ignore replayed content and permission requests until our own prompt begins.
-    const turn=this.turn={sessionId,onApproval,onProgress,text:''};
-    const answer=await this.request('session/prompt',{sessionId,prompt:[{type:'text',text}]},4*3600000);
-    if (answer.stopReason !== 'end_turn') throw error(answer.stopReason === 'cancelled'
-      ? '任务已中断。' : '回复未完成，请在本机确认任务状态。');
-    if (!turn.text.trim()) throw error('本轮没有可展示的回复。');
-    return {threadId:sessionId,text:turn.text.trim()};
+    const turn=this.turn={sessionId,onApproval,onProgress,onAnswerDelta,feishuFeedback,onStage,
+      text:'',active:new Map(),finished:new Set()};
+    const prompt=[{type:'text',text}];
+    if (feishuFeedback) prompt.push({type:'text',text:feishuFeedback.instructions});
+    try {
+      const answer=await this.request('session/prompt',{sessionId,prompt},4*3600000);
+      if (answer.stopReason !== 'end_turn') throw error(answer.stopReason === 'cancelled'
+        ? '任务已中断。' : '回复未完成，请在本机确认任务状态。');
+      flushFeedback(turn);
+      if (!turn.text.trim()) throw error('本轮没有可展示的回复。');
+      return {threadId:sessionId,text:turn.text.trim()};
+    } catch (e) {
+      clearAnswer(turn);
+      throw e;
+    } finally {
+      for (const toolId of turn.active.keys()) endStage(turn,toolId);
+    }
   }
   async close() {
     if (this.closing) return this.exited;
@@ -317,9 +418,11 @@ class Connection {
 
 export class Antigravity {
   #active=new Set();
-  constructor({bin}={}) {
+  #feishu;
+  constructor({bin,channel}={}) {
     if (!present(bin) || !isAbsolute(bin)) throw error('需要指定 agy 的绝对路径。');
     this.bin=bin;
+    this.#feishu=channel==='feishu';
   }
   async #withServer(dir,signal,action) {
     let rpc,abort;
@@ -341,8 +444,9 @@ export class Antigravity {
       if (rpc) { await rpc.close();this.#active.delete(rpc); }
     }
   }
-  async list(cwd) {
-    return this.#withServer(cwd,AbortSignal.timeout(60000),rpc=>rpc.list().then(rows=>rows.slice(0,100)));
+  async list(cwd,{search=false}={}) {
+    return this.#withServer(cwd,AbortSignal.timeout(60000),rpc=>search===true
+      ?rpc.list(undefined,undefined,true):rpc.list().then(rows=>rows.slice(0,100)));
   }
   async fork(cwd,threadId) {
     const signal=AbortSignal.timeout(90000);
@@ -358,10 +462,13 @@ export class Antigravity {
       return id;
     });
   }
-  async run({cwd,threadId,text,onApproval,onProgress,signal}) {
+  async run({cwd,threadId,text,onApproval,onProgress,onAnswerDelta,feishuFeedback,onStage,signal}) {
     if(!present(text)) throw error('请提供任务内容。');
     return this.#withServer(cwd,signal??new AbortController().signal,
-      rpc=>rpc.prompt({threadId,text,onApproval,onProgress}));
+      rpc=>rpc.prompt({threadId,text,onApproval,onProgress,
+        feishuFeedback:this.#feishu ? feishuFeedback : undefined,
+        onStage:this.#feishu && typeof onStage==='function' ? onStage : undefined,
+        onAnswerDelta:this.#feishu&&typeof onAnswerDelta==='function'?onAnswerDelta:undefined}));
   }
   async close() { await Promise.all([...this.#active].map(rpc=>rpc.close())); }
 }

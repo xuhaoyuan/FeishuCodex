@@ -5,6 +5,10 @@ import {openSync,closeSync,constants,fstatSync,readSync} from 'node:fs';
 import {Inbox,fileTypes,inspectFile} from './inbox.mjs';
 import {taskProgress} from './progress.mjs';
 import {taskFeedback} from './feedback.mjs';
+import {assistantFeedback,cleanFeedback} from './lark-assistant.mjs';
+import {answerStream,testStream} from './lark-stream.mjs';
+import {searchSessions} from './session-search.mjs';
+import {LarkPanels,browse,dashboard,shortcuts,deliver,trackTurn,shortcutsByLabel,searchView} from './lark-chat.mjs';
 import {basename,extname,isAbsolute,resolve,sep} from 'node:path';
 import {idString as wechatMessageId} from './wechat.mjs';
 
@@ -36,6 +40,13 @@ const help=({engine,channel,routeName})=>[
     '/测试审批　试用文字审批，不会执行命令或发送文件',
     '核对操作后，直接复制审批消息末尾的「批准 口令」或「拒绝 口令」整行发送。也可引用原消息回复「批准」或「拒绝」。5 分钟内有效。',
   ]:[
+    '/菜单　打开快捷操作卡片，选择会话、工作区或查看状态',
+    '/搜索 关键词　搜索当前项目的会话标题和列表预览，支持多个关键词',
+    '/流式 开启 或 /流式 关闭　设置回答正文的实时显示',
+    '/测试流式　使用模拟文字验证流式卡片，不调用智能体',
+    '/进度 自动 或 /进度 关闭　由助手按需选择表情和长任务进度卡',
+    ...(engine==='codex'?['可发送截图或普通文件，再补充问题。用 /清理附件 清除本机缓存。']:[]),
+    '可引用本次连接内同一对话的消息追问。审批和指令请单独操作。',
     '/文件 相对路径　取回项目内的构建包、图片或报告',
     '/测试审批　试用审批卡片，不会执行命令或发送文件',
     '收到审批卡片时，请核对内容再点「批准一次」或「拒绝」。5 分钟后自动拒绝。',
@@ -97,9 +108,12 @@ function threadsFor(state,channel,engine){
 }
 
 export class Bridge {
+  #generation=0;
+  #turn;
   #lastResult;
   #expiry;
   #clearResult(){
+    this.#generation++;
     clearTimeout(this.#expiry);
     this.#lastResult=this.#expiry=undefined;
   }
@@ -119,7 +133,7 @@ export class Bridge {
     catch{this.log('send_error')}
   }
   constructor({owner,projects,store,engine,agent,channel='feishu',lark,transport=lark,
-    botId,boundAt,acquire,reviewStore,inboxBase,groupMs,progressOptions,feedbackOptions,log=()=>{},changed=()=>{},timeout=300000,progressDelay=5000}) {
+    botId,boundAt,acquire,reviewStore,inboxBase,groupMs,progressOptions,feedbackOptions,log=()=>{},changed=()=>{},timeout=300000,progressDelay}) {
     const wechat=channel==='wechat';
     const identityOK=wechat?(
       /^[\w.+-]{1,256}@im\.wechat$/.test(owner)&&/^[\w.+-]{1,256}@im\.bot$/.test(botId)&&
@@ -127,7 +141,7 @@ export class Bridge {
     ):channel==='feishu'&&/^ou_[\w-]+$/.test(owner);
     if(!identityOK||!projects.length||typeof engine!=='string'||!Object.hasOwn(engineNames,engine)||
        !agent||!transport)throw Error('bad setup');
-    Object.assign(this,{owner,projects,store,engine,agent,channel,transport,boundAt,acquire,log,changed,timeout,progressDelay});
+    Object.assign(this,{owner,projects,store,engine,agent,channel,transport,boundAt,acquire,log,changed,timeout,progressDelay:progressDelay??5000});
     const previousState=store.read();
     const scope=wechat?tag(JSON.stringify([owner,botId,boundAt])):undefined;
     this.autoReview=false;
@@ -152,6 +166,12 @@ export class Bridge {
       this.feedbackOptions=feedbackOptions;
       this.inbox=new Inbox({base:inboxBase,transport,suspect,groupMs,log,
         scope:()=>JSON.stringify([scope,this.engine,this.project.cwd,this.id])});
+    }else if(transport.panels===true){
+      this.panels=new LarkPanels(transport,log);
+      this.larkProgressDelay=progressDelay;
+      this.progressOptions=progressOptions;
+      this.inbox=new Inbox({base:inboxBase,channel,transport,suspect,groupMs,log,
+        scope:()=>JSON.stringify([owner,this.engine,this.project.cwd,this.id])});
     }
     this.chain=Promise.resolve();
     this.routing=0;
@@ -226,9 +246,14 @@ export class Bridge {
     this.menu=null;
     return true;
   }
-  async say(s,archive=false,runId){
+  async say(s,archive=false,runId,replyTo){
     const text=visibleReply(s);
     if(!text)throw Error('empty reply');
+    if(this.panels&&archive){
+      await deliver(this.transport,text,replyTo,(id,part)=>this.inbox.remember([{id,text:part}]));
+      this.log('reply_sent');
+      return;
+    }
     const chars=Array.from(text);
     for(let i=0;i<chars.length;i+=2500){
       const part=chars.slice(i,i+2500).join('');
@@ -239,6 +264,10 @@ export class Bridge {
   }
   receive(m){
     if(m?.kind==='approval')return this.receiveDecision(m);
+    if(m?.kind==='panel'){
+      if(!this.panels||this.closed||m.senderId!==this.owner)return;
+      return this.#enqueue(()=>this.#click(m));
+    }
     if(!m||m.senderId!==this.owner||!Number.isSafeInteger(m.createTime)||
        Date.now()-m.createTime>180000||m.createTime>Date.now()+30000)return;
     const wechat=this.channel==='wechat';
@@ -246,11 +275,26 @@ export class Bridge {
       if(m.chatId!==this.owner||m.createTime<this.boundAt||typeof m.text!=='string'||
          (m.kind!=null&&!['text','quotedApproval','input'].includes(m.kind))||
          typeof m.messageId!=='string'||!/^[^\s\x00-\x1f]{1,512}$/.test(m.messageId))return;
-    }else if(m.chatType!=='p2p'||m.senderType!=='user'||m.rawContentType!=='text'||
-       !/^oc_[\w-]+$/.test(m.chatId)||!/^om_[\w-]+$/.test(m.messageId)||typeof m.content!=='string')return;
+    }else{
+      if(m.chatType!=='p2p'||m.senderType!=='user'||!/^oc_[\w-]+$/.test(m.chatId)||
+          !/^om_[\w-]+$/.test(m.messageId)||typeof m.content!=='string')return;
+      if(m.kind==='attachment'){
+        if(!this.panels||!['image','file'].includes(m.rawContentType)||m.media?.type!==m.rawContentType)return;
+      }else if(m.kind==='unsupported'){if(!this.panels)return}
+      else if(m.kind!=null||!(m.rawContentType==='text'||this.panels&&m.rawContentType==='post'))return;
+    }
     const text=(wechat?m.text:m.content).trim(), key=tag(m.messageId);
-    if((!text&&!(wechat&&m.kind==='input'&&m.media?.length))||this.s.seen.includes(key)||this.closed)return;
+    if((!text&&!(wechat?m.kind==='input'&&m.media?.length:m.kind))||this.s.seen.includes(key)||this.closed)return;
     this.s.seen.push(key);this.s.seen=this.s.seen.slice(-1000);this.save();
+    if(this.panels){
+      if(m.kind==='unsupported')return this.#enqueue(()=>this.say('这条消息的格式暂不支持，未执行。请单独发送文字、截图或文件。'));
+      const rich=m.rawContentType==='post'||m.parentId!=null||m.kind==='attachment';
+      if(rich&&(shortcutsByLabel.has(text)||/^(?:\/|批准|拒绝|approve|deny)/i.test(text)||['帮助','状态','停止','项目','会话'].includes(text)))
+        return this.#enqueue(()=>this.say('指令或审批请单独发送纯文字。引用和富文本不会触发操作。'));
+      const cmd=rich?text:shortcutsByLabel.get(text)??text;
+      return this.route(cmd,m.chatId,m.createTime,undefined,{messageId:m.messageId,text:cmd,
+        kind:rich?'input':'text',media:m.media?[m.media]:[],ref:m.parentId!=null?{parentId:m.parentId}:undefined});
+    }
     // Even a malformed or stale quote must never fall through to a prompt or command.
     const quote=wechat&&m.kind==='quotedApproval' ? {id:wechatMessageId(m.replyToId)} : undefined;
     return this.route(text,m.chatId,m.createTime,quote,wechat?m:null);
@@ -262,17 +306,19 @@ export class Bridge {
       const control=/^\/|^(批准|拒绝|approve|deny)(?:\s|$)|^(帮助|状态|停止|项目|会话)$/i.test(text);
       if(message&&(message.kind==='input'||(this.inbox.busy&&!control&&!quote))){
         if(this.engine!=='codex'&&message.media?.some(x=>!x.voice_item?.text))
-          return this.say('图片和文件输入需要在微信连接设置中选择 Codex。');
+          return this.say('图片和文件输入需要在'+channelNames[this.channel]+'连接设置中选择 Codex。');
         // Downloads run outside the control queue. Approval and stop must stay responsive.
         return this.inbox.push(message,(prepared,signal)=>this.#enqueue(()=>{
-          if(!this.closed&&!signal.aborted)
+          if(!this.closed&&!signal.aborted){
+            if(this.engine!=='codex'&&prepared.attachments?.length)return this.say('引用包含附件，请改用 Codex 或单独粘贴文字。');
             return this.#dispatch(prepared.text,chatId,createdAt,undefined,prepared);
+          }
         }),msg=>this.say(msg));
       }
       if(message&&this.inbox.busy&&/^\/(?:切换|use|新建|new|继续|resume|分支|文件|file|测试审批|自动审批|清理附件)(?:\s|$)/i.test(text))
         return this.say('正在接收附件，请稍后再操作。发 /停止 可取消接收。');
       const records=message&&!control?[{id:message.messageId,text}]:[];
-      return this.#dispatch(text,chatId,createdAt,quote,{records});
+      return this.#dispatch(text,chatId,createdAt,quote,{records,replyTo:this.panels?message?.messageId:undefined});
     });
   }
   #enqueue(fn){
@@ -292,9 +338,63 @@ export class Bridge {
     p.finish(m.decision==='approve');
     return true;
   }
+  async #panel(chatId,view,fallback,id,extra={}){
+    const context={generation:this.#generation,token:this.#turn,pending:this.pending?.nonce,...extra};
+    if(await this.panels.show(chatId,view,context,id))this.log(id?'panel_updated':'panel_sent');
+    else if(!this.closed)return this.say(fallback);
+  }
+  #browse(chatId,list,page,id){
+    const view=browse({...list,page,name:this.project.name,clip:short,
+      current:list.projects?this.s.idx+1:this.id});
+    return this.#panel(chatId,view,list.fallback,id,{list,until:list.until});
+  }
+  async #click(m){
+    if(this.closed)return;
+    const context=this.panels.take(m);
+    if(!context)return;
+    const {messageId,chatId,action}=m;
+    const stale=()=>this.say('这张卡片已失效，未执行操作。发 /状态 查看当前任务。');
+    if(context.expired)return stale();
+    if(action==='stop'){
+      if((!context.token||context.token!==this.#turn)&&
+         (!context.pending||context.pending!==this.pending?.nonce))return stale();
+      const result=this.cancel();
+      if(!['turn','approval'].includes(result))return stale();
+      if(context.generation!=null)return this.#panel(chatId,{title:'已请求停止',subtitle:'正在结束本轮任务。',tone:'grey'},
+        '已发出中断请求。',messageId);
+      return;
+    }
+    const input={panelId:messageId};
+    if(action==='query'){
+      if(context.generation!==this.#generation||this.activity!=='idle'||this.inbox.busy||
+         (context.list&&context.list.menu!==this.menu))return stale();
+      if(typeof m.query!=='string'||!m.query.trim())return;
+      return this.#dispatch(context.list?.sectionOnly?'/分区':'/搜索',chatId,m.createTime,undefined,
+        {...input,searchTerm:m.query.trim()});
+    }
+    const command=({search:'/搜索',status:'/状态',help:'/菜单',projects:'/项目',sessions:'/会话',section:'/分区',commands:'/指令',
+                    new:'/新建',result:'/结果'})[action];
+    if(action==='commands'||(action==='result'&&context.generation===this.#generation&&this.activity==='idle')){
+      await this.#dispatch(command,chatId,m.createTime);
+      return this.#dispatch('/状态',chatId,Date.now(),undefined,input);
+    }
+    if(command&&action!=='new'&&action!=='result')return this.#dispatch(command,chatId,m.createTime,undefined,input);
+    if(context.generation!==this.#generation||this.activity!=='idle'||this.inbox.busy)return stale();
+    if(command)return this.#dispatch(command,chatId,m.createTime,undefined,input);
+    const list=context.list;
+    if(!list||Date.now()>=list.until||(!list.projects&&list.menu!==this.menu))return stale();
+    const [name,num]=action.split(':');
+    if(name==='page')return this.#browse(chatId,list,Number(num),messageId);
+    if(name==='pick')return this.#dispatch((list.projects?'/切换 ':'/继续 ')+num,chatId,m.createTime,undefined,input);
+  }
+  #confirmation(chatId,input,title,text){
+    if(!input.panelId)return this.say(text);
+    return this.#panel(chatId,{title,subtitle:safeText(text),tone:'green',
+      actions:[{action:'status',label:'查看状态'},{action:'sessions',label:'最近会话'}]},text,input.panelId);
+  }
   async #dispatch(text,chatId,createdAt,quote,input={}) {
     if(this.closed)return;
-    if(this.channel==='wechat'&&Date.now()-createdAt>180000){
+    if(this.inbox&&Date.now()-createdAt>180000){
       if(input.attachments)return this.say('附件处理时间过长，本批没有执行。请重新发送。');
       return;
     }
@@ -319,7 +419,8 @@ export class Bridge {
     }
     const words=text.match(/^\/([^\s]+)(?:\s+([\s\S]+))?$/);
     const cmd=input.attachments?'':words?resolveCommand(words[1].toLowerCase()):['帮助','状态','停止','项目','会话'].includes(text)?text:'';
-    const arg=words?.[2]?.trim()||'';
+    // Text from a form is always a search term. It never enters command parsing.
+    const arg=input.searchTerm??words?.[2]?.trim()??'';
     if(this.s.projectReset){
       const navigate=['状态','帮助','项目','切换'].includes(cmd);
       await this.say('上次选择的项目已从清单移除，已切回默认工作区「'+this.project.name+'」。'+
@@ -340,7 +441,9 @@ export class Bridge {
     if(/^(批准|拒绝|approve|deny)(?:\s|$)/i.test(text))return this.say(this.channel==='wechat'
       ?'请核对原审批消息，复制末尾带口令的一整行直接发送。'
       :'请附上本次审批口令。');
-    if(cmd==='帮助'||cmd==='start')return this.say(help(this));
+    if(this.panels&&['菜单','menu','帮助','start'].includes(cmd))
+      return this.#panel(chatId,shortcuts(this.engineName),help(this),input.panelId);
+    if(cmd==='帮助'||cmd==='start'||(cmd==='指令'&&this.panels))return this.say(help(this));
     if(cmd==='自动审批'&&this.reviewStore){
       if(!arg)return this.say('微信 Codex · '+this.reviewLabel+'。\n发 /自动审批 开启 或 /自动审批 关闭 可保存设置。');
       if(!['开启','关闭'].includes(arg))return this.say('请发 /自动审批 开启 或 /自动审批 关闭。');
@@ -353,7 +456,7 @@ export class Bridge {
       return this.say('当前微信绑定的 Codex 自动审批已'+arg+'，重启后保留。'+
         (enabled?'需要人工确认的命令仍会发给你。':'需要审批的命令会发给你确认。'));
     }
-    if(cmd==='反馈'&&this.inbox&&this.engine==='codex'){
+    if(cmd==='反馈'&&this.channel==='wechat'&&this.engine==='codex'){
       if(arg&&!['开启','关闭'].includes(arg))return this.say('请发 /反馈 开启 或 /反馈 关闭。');
       if(arg){
         const next={...this.s,taskFeedback:arg==='开启'};
@@ -363,7 +466,24 @@ export class Bridge {
       return this.say('微信文字反馈已'+(this.s.taskFeedback===false?'关闭':'开启')+
         '。只转发 Codex 针对当前任务写的进展说明。用 /进度 可单独控制原生进度。');
     }
-    if(cmd==='进度'&&this.inbox&&this.engine==='codex'){
+    if(cmd==='流式'&&this.panels){
+      if(arg&&!['开启','关闭'].includes(arg))return this.say('请发 /流式 开启 或 /流式 关闭。');
+      if(arg){
+        const next={...this.s,larkStream:arg==='开启'};
+        this.store.write(next);this.s=next;
+      }
+      return this.say('飞书流式回复已'+(this.s.larkStream===false?'关闭':'开启')+'。从下次任务生效。进度卡片可用 /进度 单独设置。');
+    }
+    if(cmd==='进度'&&this.panels){
+      if(arg&&!['自动','开启','关闭'].includes(arg))return this.say('请发 /进度 自动 或 /进度 关闭。');
+      if(arg){
+        const next={...this.s,larkProgress:arg!=='关闭'};
+        this.store.write(next);this.s=next;
+      }
+      return this.say(this.s.larkProgress===false?'飞书表情和进度卡已关闭。发 /进度 自动 可恢复。':
+        '飞书反馈已设为自动。助手按需用表情确认，耗时操作才可能显示进度卡。发 /进度 关闭 可静音。');
+    }
+    if(cmd==='进度'&&this.channel==='wechat'&&this.engine==='codex'){
       if(arg&&!['开启','关闭'].includes(arg))return this.say('请发 /进度 开启 或 /进度 关闭。');
       if(arg){
         const next={...this.s,toolProgress:arg==='开启'};
@@ -375,13 +495,21 @@ export class Bridge {
     if(cmd==='清理附件'&&this.inbox){
       if(this.activity!=='idle'||this.inbox.busy)return this.say('请等当前任务结束后再清理。');
       this.inbox.clear();
-      return this.say('已清除当前微信绑定的临时附件和引用缓存。项目文件和 Codex 会话未改动。');
+      return this.say('已清除当前'+channelNames[this.channel]+'绑定的临时附件和引用缓存。项目文件和 Codex 会话未改动。');
     }
-    if(cmd==='状态')return this.say(this.routeName+(this.engine==='codex'?' · '+this.reviewLabel:'')+'\n'+(this.engine==='antigravity'?'本机分组 ':'渠道分区 ')+this.sectionName+'\nMac 已连接 · '+this.project.name+'\n会话 '+(this.id?this.id.slice(-8):'新对话')+'\n'+
+    if(cmd==='状态'){
+      const fallback=this.routeName+(this.engine==='codex'?' · '+this.reviewLabel:'')+'\n'+(this.engine==='antigravity'?'本机分组 ':'渠道分区 ')+this.sectionName+'\nMac 已连接 · '+this.project.name+'\n会话 '+(this.id?this.id.slice(-8):'新对话')+'\n'+
       (this.inbox?.busy?'正在接收附件\n':'')+
       ({approval:'等待审批',running:'任务执行中',retrying:'Codex 正在重连，请勿重复发送任务。可发 /停止 中断。',stopping:'正在中断',uploading:'文件上传中',idle:'空闲'})[this.activity]+
       (this.follow?.count?'\n本轮已收到 '+this.follow.count+' 条补充，待交给助手 '+this.follow.queue.length+' 条。':'')+
-      (this.activity==='idle'&&this.#lastResult?.chatId===chatId&&this.#lastResult.until>Date.now()?'\n发 /结果 取回上一条答复。':'\n发 /帮助 查看用法。'));
+      (this.activity==='idle'&&this.#lastResult?.chatId===chatId&&this.#lastResult.until>Date.now()?'\n发 /结果 取回上一条答复。':'\n发 /帮助 查看用法。');
+      if(!this.panels)return this.say(fallback);
+      const known=this.menu?.rows.find(x=>x.id===this.id)??(this.selected?.id===this.id?this.selected:null);
+      return this.#panel(chatId,dashboard({engine:this.engineName,project:short(this.project.name),section:this.sectionName,
+        session:this.id?(known?.title?short(known.title):'已关联'):'新对话',activity:this.activity,review:this.engine==='codex'?this.reviewLabel:'',
+        queued:this.follow?.queue.length,receiving:this.inbox.busy,
+        canRecall:this.#lastResult?.chatId===chatId&&this.#lastResult.until>Date.now()}),fallback,input.panelId);
+    }
     if(cmd==='停止'){
       return this.say(({receiving:'已取消附件接收。',idle:'当前没有运行中的任务。',uploading:'文件已经开始上传，无法撤回。',approval:'已取消本次审批。',turn:'已发出中断请求，待处理消息已清空。'})[this.cancel()]);
     }
@@ -406,6 +534,19 @@ export class Bridge {
       return this.say('还有任务在进行，这条消息没有执行。可以发 /状态 或 /停止。');
     }
     if(cmd==='结果')return this.#recall(chatId);
+    if(cmd==='测试流式'&&this.panels){
+      if(arg||!input.replyTo||this.inbox.busy)return this.say('请在空闲时单独发送 /测试流式。');
+      const ctl=this.running=new AbortController();
+      this.#turn={};this.activeSince=Date.now();this.changed();
+      this.job=testStream({transport:this.transport,chatId,replyTo:input.replyTo,log:this.log,signal:ctl.signal})
+        .catch(async error=>{
+          if(ctl.signal.aborted)return;
+          this.log(error?.definite?'stream_unavailable':'stream_uncertain');
+          if(!this.closed&&!ctl.signal.aborted&&error?.definite)
+            await this.say('流式卡片未能完成，请检查飞书卡片写入权限。').catch(()=>this.log('send_error'));
+        }).finally(()=>{this.#turn=undefined;this.running=null;this.changed()});
+      return;
+    }
     if(cmd==='测试审批'){
       this.activeSince=Date.now();
       this.job=this.ask(chatId,this.channel==='wechat'?'这次测试不会执行命令或发送文件。':
@@ -414,13 +555,15 @@ export class Bridge {
     }
     if(cmd==='项目'){
       const list=this.projects.map((p,i)=>[p.name,i]).filter(([n])=>n.toLowerCase().includes(arg.toLowerCase()));
-      return this.say(list.length?['当前项目 · '+this.project.name,...list.map(([name,i])=>(i+1)+'  '+name),'发 /切换 编号 或 /切换 项目名'].join('\n'):'没有匹配的项目。');
+      const fallback=list.length?['当前项目 · '+this.project.name,...list.map(([name,i])=>(i+1)+'  '+name),'发 /切换 编号 或 /切换 项目名'].join('\n'):'没有匹配的项目。';
+      if(!this.panels||!list.length)return this.say(fallback);
+      return this.#browse(chatId,{projects:true,rows:list.map(([title,i])=>({title,number:i+1})),fallback,until:Date.now()+600000},0,input.panelId);
     }
     if(cmd==='切换'){
       const idx=/^\d+$/.test(arg)?Number(arg)-1:this.projects.findIndex(p=>p.name.toLowerCase()===arg.toLowerCase());
       if(!this.#setProject(idx))return this.say('未找到项目，请先发 /项目。');
       this.log('project_changed');
-      return this.say('已切换到 '+this.project.name+'\n'+(this.id?'继续该项目上次对话。':'下一条消息会开启新对话。')+'发 /会话 可选择历史记录。');
+      return this.#confirmation(chatId,input,'工作区已切换','已切换到 '+this.project.name+'\n'+(this.id?'继续该项目上次对话。':'下一条消息会开启新对话。')+'发 /会话 可选择历史记录。');
     }
     if(cmd==='分支'){
       if(this.engine!=='antigravity')return this.say('Codex 检测到空闲会话被占用时会尝试自动分支。发 /新建 可从空白对话开始。');
@@ -442,24 +585,42 @@ export class Bridge {
       return this.say(copied?'已创建 Antigravity CLI 分支。原对话保留，下一条消息会从新分支继续。':
         '未能确认可用的 CLI 分支，保留原对话。请检查 agy 版本与登录状态，或发 /新建。');
     }
-    if(cmd==='新建'){this.#clearResult();delete this.threads[this.project.cwd];this.menu=null;this.save();this.log('thread_new');return this.say('下一条消息会开启新的 '+this.engineName+' 对话。')}
-    if(cmd==='会话'||cmd==='分区'){
+    if(cmd==='新建'){this.#clearResult();delete this.threads[this.project.cwd];this.menu=null;this.save();this.log('thread_new');return this.#confirmation(chatId,input,'新会话','下一条消息会开启新的 '+this.engineName+' 对话。')}
+    const searching=this.panels&&(cmd==='搜索'||cmd==='search');
+    if(searching&&!arg){
+      return this.#panel(chatId,searchView(short(this.project.name),this.engineName),
+        '发 /搜索 关键词 可在当前项目里查找会话，多个关键词用空格分隔。',input.panelId);
+    }
+    if(cmd==='会话'||cmd==='分区'||searching){
+      const search=!!(this.panels&&arg);
+      if(search&&(arg.length>128||Array.from(arg).length>64||hidden.test(arg)||/[\r\n\t]/.test(arg)||suspect.test(arg)||
+         /(?:批准|拒绝|approve|deny)\s+[0-9a-f]{8}\b/i.test(arg)))
+        return this.say('请用 /搜索 加 1 至 64 字的关键词，避免包含凭据、审批口令或换行。');
       this.menu=null;
       const sectionOnly=cmd==='分区';
       const local=sectionOnly && this.engine==='antigravity';
       const known=local?new Set([this.id,...(this.s.agentLinkGroups?.[this.sectionName]?.[this.project.cwd]??[])]):null;
-      const rows=(await this.agent.list(this.project.cwd,{sectionOnly})).filter(x=>x.cwd===this.project.cwd &&
-        (!local || known.has(x.id)) && x.title.toLowerCase().includes(arg.toLowerCase())).slice(0,20);
+      const candidates=(await this.agent.list(this.project.cwd,search?{sectionOnly,search:true}:{sectionOnly}))
+        .filter(x=>x.cwd===this.project.cwd&&(!local||known.has(x.id)));
+      const matches=search?searchSessions(candidates,arg):candidates.filter(x=>x.title.toLowerCase().includes(arg.toLowerCase()));
+      const rows=matches.slice(0,search?50:20);
       if(this.closed)return;
       this.menu={rows,cwd:this.project.cwd,until:Date.now()+600000};
       const source=sectionOnly?this.sectionName:this.engine==='antigravity'?'Antigravity CLI':this.engineName;
-      return this.say(rows.length?[this.project.name+' · '+source+' 最近会话',...rows.map((x,i)=>(i+1)+'  '+short(x.title)+(x.id===this.id?'（当前）':'')),'10 分钟内发 /继续 编号'].join('\n'):'没有匹配的 '+source+' 对话。可以直接发消息开启新对话。');
+      const fallback=rows.length?[this.project.name+' · '+source+' 最近会话',...rows.map((x,i)=>(i+1)+'  '+short(x.title)+(x.id===this.id?'（当前）':'')),'10 分钟内发 /继续 编号'].join('\n'):'没有匹配的 '+source+' 对话。可以直接发消息开启新对话。';
+      if(!this.panels)return this.say(fallback);
+      if(!rows.length&&search)return this.#panel(chatId,{...searchView(short(this.project.name),source,'没有匹配的会话，请换个关键词'),
+        title:'没有匹配的会话'},'没有找到匹配的会话。请换个关键词重新搜索。',input.panelId,{list:{menu:this.menu,sectionOnly}});
+      if(!rows.length)return this.#panel(chatId,{title:'没有匹配的会话',subtitle:short(this.project.name)+' · '+source,
+        note:'可新建会话，或查看该项目下的近期记录。',actions:[{label:'新建会话',action:'new'},{label:'查看全部',action:'sessions'},
+          {label:'返回状态',action:'status'}]},fallback,input.panelId);
+      return this.#browse(chatId,{rows,source,search,sectionOnly,total:matches.length,fallback,menu:this.menu,until:this.menu.until},0,input.panelId);
     }
     if(cmd==='继续'){
       const row=/^[1-9]\d?$/.test(arg)&&this.menu?.rows[Number(arg)-1];
       if(!row||this.menu.cwd!==this.project.cwd||Date.now()>this.menu.until)return this.say('请先发 /会话，再选择列表中的编号。');
-      this.remember(row.id);this.#clearResult();this.menu=null;this.log('thread_selected');
-      return this.say('已选中「'+short(row.title)+'」。下一条消息会接着聊，请避免在电脑上同时运行这段对话。');
+      this.remember(row.id);this.selected={id:row.id,title:short(row.title)};this.#clearResult();this.menu=null;this.log('thread_selected');
+      return this.#confirmation(chatId,input,'已切换会话','已选中「'+short(row.title)+'」。下一条消息会接着聊，请避免在电脑上同时运行这段对话。');
     }
     if(cmd==='文件')return this.file(arg,chatId);
     if(cmd)return this.say('不认识这条指令。发 /帮助 查看用法。');
@@ -519,7 +680,7 @@ export class Bridge {
     try{
       while(!this.closed&&!f.signal.aborted){
         f.records=[...input.records||[]];
-        const completed=await invoke(()=>this.run(text,chatId,ctl,f,input.attachments));
+        const completed=await invoke(()=>this.run(text,chatId,ctl,f,input.attachments,input.replyTo));
         f.steer=null;
         if(f.sending)await f.sending;
         if(completed)this.inbox?.remember(f.records);
@@ -541,6 +702,7 @@ export class Bridge {
           const more=f.queue.shift();
           text+='\n'+more.text;
           input.records.push(...more.input.records);
+          input.replyTo=more.input.replyTo;
           invoke=more.run;
         }
         if(suspect.test(text)){
@@ -679,10 +841,22 @@ export class Bridge {
       finally{this.uploading=false;this.changed()}
     }).catch(()=>{this.log('file_error');return this.say('文件发送失败。')}).catch(()=>this.log('send_error'));
   }
-  async run(text,chatId,ctl,follow,attachments){
+  async run(text,chatId,ctl,follow,attachments,replyTo){
     const cwd=this.project.cwd;
     const wechat=this.channel==='wechat';
-    let progress,stopTyping,finished=false,branched=false;
+    let progress,stopTyping,finished=false,branched=false,outcome='未完成';
+    const ticket=this.#turn={};
+    const stream=this.panels&&this.s.larkStream!==false?answerStream({
+      transport:this.transport,replyTo,chatId,suspect,log:this.log,signal:ctl.signal,
+      settle:this.progressOptions?.streamDelay,interval:this.progressOptions?.streamInterval
+    }):undefined;
+    const tracking=this.panels?trackTurn({panels:this.panels,chatId,messageId:replyTo,engine:this.engineName,
+      project:short(this.project.name),delay:this.larkProgressDelay,token:ticket,enabled:this.s.larkProgress!==false,
+      interval:this.progressOptions?.interval}):undefined;
+    const feishuFeedback=tracking&&this.s.larkProgress!==false?assistantFeedback(this.engine,action=>{
+      if(!finished&&!this.closed&&!this.pending&&!ctl.signal.aborted&&this.running===ctl&&this.#turn===ticket)
+        tracking.request(action);
+    }):undefined;
     const tools=this.tools=wechat&&this.engine==='codex'&&this.s.toolProgress!==false&&this.transport.progress
       ?taskProgress(this.transport,this.log,this.progressOptions):undefined;
     const feedback=this.feedback=wechat&&this.engine==='codex'&&this.transport.feedback
@@ -697,23 +871,26 @@ export class Bridge {
       if(status==='timedOut'||status==='aborted')reviewNotes.add('有操作的自动审核未完成。如仍需要该操作，请确认是否继续。');
     };
     const withReviewNotes=msg=>[msg,...reviewNotes].join('\n\n');
-    const timer=setTimeout(()=>{
-      if(finished||this.closed||this.pending||ctl.signal.aborted||(wechat&&!this.retrying))return;
-      progress=this.say(this.retrying?'Codex 正在重连，发 /状态 查看进度。':'正在处理…').catch(()=>this.log('send_error'));
-    },this.progressDelay);
+    const timer=wechat?setTimeout(()=>{
+      if(finished||this.closed||this.pending||ctl.signal.aborted||!this.retrying)return;
+      progress=this.say('Codex 正在重连，发 /状态 查看进度。').catch(()=>this.log('send_error'));
+    },this.progressDelay):undefined;
     const startTyping=()=>{
       if(wechat&&!finished&&!this.closed&&!this.pending&&!ctl.signal.aborted)
         stopTyping=this.transport.startTyping?.();
     };
     const stopProgress=()=>{
       clearTimeout(timer);
-      if(finished||ctl.signal.aborted)feedback?.close();
+      if(finished||ctl.signal.aborted){
+        feedback?.close();
+        tracking?.pause();
+      }
       if(ctl.signal.aborted)void tools?.close();
       stopTyping?.();
       stopTyping=undefined;
     };
     const recovered=()=>{
-      if(this.running===ctl&&this.retrying){this.retrying=false;this.changed()}
+      if(this.running===ctl&&this.retrying){this.retrying=false;tracking?.set('running');this.changed()}
     };
     ctl.signal.addEventListener('abort',stopProgress,{once:true});
     const onApproval=async request=>{
@@ -723,6 +900,8 @@ export class Bridge {
       if(finished||this.closed||ctl.signal.aborted||(!edit&&kind!=='command')||
          typeof command!=='string'||!command.trim()||typeof dir!=='string'||!isAbsolute(dir)||/[\n\t]/.test(dir))return false;
       tools?.finish('unknown');
+      stream?.hide();
+      tracking?.set('approval');
       feedback?.pause();
       stopProgress();
       if(progress)await progress;
@@ -736,13 +915,20 @@ export class Bridge {
           (edit?'\n修改内容\n':'\n命令\n')+command;
       try{
         return await this.ask(chatId,detail.length+purpose.length<=1800?detail+purpose:detail,kind);
-      }finally{feedback?.resume();startTyping()}
+      }finally{tracking?.set('running');feedback?.resume();startTyping()}
     };
     try{
       if(ctl.signal.aborted)return;
       this.log('turn_start');
       startTyping();
       const result=await this.agent.run({cwd,threadId:this.id,text,signal:ctl.signal,
+        feishuFeedback,
+        onAnswerDelta:stream?value=>{
+          if(!finished&&!this.closed&&!this.pending&&!ctl.signal.aborted&&this.running===ctl)stream.update(typeof value==='string'?cleanFeedback(value):value);
+        }:undefined,
+        onStage:feishuFeedback?event=>{
+          if(!finished&&!this.closed&&!ctl.signal.aborted&&(!this.pending||event?.phase==='end'))tracking.stage(event);
+        }:undefined,
         onCommentary:feedback?value=>{
           if(finished||this.closed||this.pending||ctl.signal.aborted||this.running!==ctl)return;
           recovered();
@@ -760,6 +946,8 @@ export class Bridge {
         onApproval,onProgress:recovered,onRetry:()=>{
           if(this.engine!=='codex'||this.running!==ctl||finished||ctl.signal.aborted||this.retrying)return;
           this.retrying=true;
+          stream?.hide();
+          tracking?.set('retrying');
           this.log('codex_retry');
         },onFork:newId=>{
           ctl.signal.throwIfAborted();
@@ -776,17 +964,27 @@ export class Bridge {
       if(tools)await tools.close();
       if(progress)await progress;
       if(ctl.signal.aborted||this.closed)return;
-      const reply=withReviewNotes(visibleReply(result.text)||'本轮没有可展示的文字答复。');
+      const reply=withReviewNotes(visibleReply(this.panels?cleanFeedback(String(result.text)):result.text)||'本轮没有可展示的文字答复。');
       this.#cacheResult(chatId,reply);
       // A failed send cannot invalidate a completed action. Only /结果 may resend it.
-      try{await this.say(reply,true,tools?.runId);this.log('result_delivered')}
-      catch{this.log('send_error')}
+      try{
+        const live=await stream?.finish(reply);
+        if(ctl.signal.aborted||this.closed)return;
+        if(live){
+          this.inbox.remember([{id:live.messageId,text:live.part}]);
+          if(live.rest.trim())await this.say(live.rest,true);
+          else this.log('reply_sent');
+        }else await this.say(reply,true,tools?.runId,replyTo);
+        this.log('result_delivered');outcome='已完成';
+      }
+      catch{this.log('send_error');outcome='答复未确认送达，可发 /结果'}
       return true;
     }catch(e){
       finished=true;
       stopProgress();
       if(progress)await progress;
       if(tools)await tools.close();
+      await stream?.finish().catch(()=>{});
       this.log(ctl.signal.aborted?'turn_cancelled':e.code==='writer_busy'?'writer_busy':'turn_error');
       const msg=ctl.signal.aborted?'任务已中断。':e.name==='TimeoutError'?'任务已超时。':/^(Codex |Antigravity |当前账号或项目|所选会话|会话正忙)/.test(e.message)?e.message:'本次处理未完成。请发 /状态 检查或 /新建 后重试。';
       await this.say((branched?'已切到新分支，原记录保留。\n':'')+
@@ -799,8 +997,11 @@ export class Bridge {
       this.tools=undefined;
       ctl.signal.removeEventListener('abort',stopProgress);
       follow.steer=null;
+      await stream?.finish().catch(()=>{});
+      this.#turn=undefined;
+      tracking?.end(ctl.signal.aborted?'已停止':outcome);
       this.pending?.finish(false);this.retrying=false;this.manualFallback=false;
     }
   }
-  async close(){this.closed=true;this.inbox?.close();this.#clearResult();this.pending?.finish(false);this.running?.abort();await this.agent.close()}
+  async close(){this.closed=true;this.panels?.clear();this.inbox?.close();this.#clearResult();this.pending?.finish(false);this.running?.abort();await this.agent.close()}
 }

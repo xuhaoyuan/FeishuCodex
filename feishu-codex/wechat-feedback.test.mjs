@@ -101,7 +101,7 @@ test('WeChat refreshes native typing at five seconds without generating canned u
   assert.equal(start.ilink_user_id,owner);
   assert.equal(start.typing_ticket,config.typing_ticket);
   assert.equal(start.context_token,undefined);
-  assert.equal(start.base_info.bot_agent,'AgentLink/1.7.3');
+  assert.equal(start.base_info.bot_agent,'AgentLink/1.9.1');
   const before=Date.now();
   await until(()=>h.statuses().length===2,6500);
   assert.ok(Date.now()-before>=4500);
@@ -263,17 +263,18 @@ test('shutdown cancels native typing once, even during an active task',async t=>
   assert.deepEqual(h.statuses(),[1,2]);
 });
 
-test('Feishu keeps its existing delayed progress and never requests native WeChat typing',async t=>{
+test('Feishu remains quiet without panels and never requests native WeChat typing',async t=>{
   const messages=[],turn=deferred();
   const b=new Bridge({owner:'ou_me',channel:'feishu',projects:[{name:'unit',cwd}],engine:'codex',
     transport:{startTyping(){assert.fail('unexpected WeChat typing')},async send(s){messages.push(s)}},
     store:{read:()=>null,write:()=>{}},agent:{run:()=>turn.promise,async close(){}},progressDelay:5});
   t.after(()=>b.close());
   await b.route('hello','oc_dm');
-  await until(()=>messages.length===1);
+  await sleep(25);
+  assert.deepEqual(messages,[]);
   turn.resolve({text:'完成',threadId:'demo'});
   await b.job;
-  assert.deepEqual(messages,['正在处理…','完成']);
+  assert.deepEqual(messages,['完成']);
 });
 
 test('a retry still explains the delay without sending the ordinary progress bubble',async t=>{

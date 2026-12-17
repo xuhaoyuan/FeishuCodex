@@ -2,9 +2,11 @@
 
 在个人微信或飞书里私聊自己的机器人，让 Mac 上的 Codex 或 Antigravity 回答问题、修改文件或运行命令。两个渠道可以单独启用，也可以同时运行。例如用微信连接 Codex，用飞书连接 Antigravity。
 
-[下载 AgentLink 1.7.3（Apple 芯片）](https://github.com/xuhaoyuan/FeishuCodex/releases/download/v1.7.3/AgentLink-1.7.3-arm64.dmg) · [发布记录](https://github.com/xuhaoyuan/FeishuCodex/releases) · [使用指南](GUIDE.md) · [AI 配置规则](mac/AI-SETUP.md)
+[下载 AgentLink 1.9.1（Apple 芯片）](https://github.com/xuhaoyuan/FeishuCodex/releases/download/v1.9.1/AgentLink-1.9.1-arm64.dmg) · [发布记录](https://github.com/xuhaoyuan/FeishuCodex/releases) · [使用指南](GUIDE.md) · [AI 配置规则](mac/AI-SETUP.md)
 
 <img src="mac/QuickPanel.png" width="326" alt="AgentLink 菜单栏快捷面板，显示飞书和微信的连接状态、智能体、工作区和暂停按钮">
+
+**1.9.1 新增飞书会话搜索、流式回复和输入框快捷菜单。** 普通问答可以直接回复。交办任务时，助手会按需选择表情和长任务进度卡。
 
 ## 准备 Mac
 
@@ -50,7 +52,17 @@
 | 事件配置 | `im.message.receive_v1` |
 | 回调配置 | 新版「卡片回传交互」`card.action.trigger` |
 | 私聊收发 | `im:message.p2p_msg:readonly` 和 `im:message:send_as_bot` |
-| 文件传回（可选） | `im:resource` |
+| 收发文件和图片（可选） | `im:resource` |
+| 表情提示（可选） | `im:message.reactions:write_only` 或涵盖该操作的已有权限 |
+| 流式预览（可选） | 应用身份的 `cardkit:card:write` |
+
+**悬浮菜单**　可在飞书机器人后台添加「最近会话」「搜索会话」「选择项目」「任务状态」「更多操作」五项。每项选择「发送文字消息」，发送内容与菜单名完全相同。没有配置菜单时，直接发 `/菜单`。
+
+**查找会话**　发 `/搜索` 打开搜索框，或发 `/搜索 登录 页面` 查找当前项目中同时匹配两个词的会话。用 `/分区 登录 页面` 限定在当前渠道的分组内。点「继续」选中对话，再发问题。
+
+**查看答复**　流式预览默认开启，空闲时可发 `/测试流式` 验证。发 `/流式 关闭` 或 `/流式 开启` 控制后续任务，与 `/进度` 独立。快速完成、没有可预览正文或明确无法创建卡片时，仍回复富文本或文字。未确认送达时，发 `/结果` 取回已完成的答复。
+
+引用当前连接的消息可继续追问。使用 Codex 时还可以发截图和文件。发 `/进度 关闭` 静音，`/进度 自动` 恢复。详见[飞书聊天](GUIDE.md#飞书聊天)。
 
 ## 试用与日常操作
 

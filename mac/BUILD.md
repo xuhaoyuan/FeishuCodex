@@ -1,6 +1,6 @@
-# 构建 AgentLink 1.7.3
+# 构建 AgentLink 1.9.1
 
-本文对应 AgentLink 1.7.3（构建号 20）。本地构建和生成更新包都不会上传文件。
+本文对应 AgentLink 1.9.1（构建号 26）。本地构建和生成更新包都不会上传文件。
 
 面向 Apple 芯片 Mac，最低系统版本为 macOS 13。保留源码包中 `mac/` 与 `feishu-codex/` 两个同级目录。以下命令从包含这两个目录的源码根目录运行。
 
@@ -82,6 +82,6 @@ Codex 使用 `approvalPolicy=on-request`，保留 `workspace-write` 沙箱和网
 
 1. 更新 `mac/Info.plist` 的 `CFBundleShortVersionString` 和 `CFBundleVersion`，保持现有更新源、公钥、应用标识。版本号使用三段式，构建号严格递增。
 2. 运行 `bash mac/test.sh`，确认测试通过，再提交并推送源码。使用存有原有密钥的发布 Mac 运行 `bash mac/release.sh`。脚本读取钥匙串中的专用 EdDSA 密钥，检查公钥一致，重新构建应用，对 DMG 与更新清单签名并验证，最后打印产物目录。
-3. 用与版本一致的标签（例如 `v1.7.3`）新建 GitHub Release 草稿，上传同一次生成的 DMG、`appcast.xml` 和 `SHA256SUMS`。核对资产后发布为最新正式版。发布后检查签名与下载地址，用旧版本实测升级。只发布标签或缺少清单时，客户端无法更新。
+3. 用与版本一致的标签（例如 `v1.9.1`）新建 GitHub Release 草稿，上传同一次生成的 DMG、`appcast.xml` 和 `SHA256SUMS`。核对资产后发布为最新正式版。发布后检查签名与下载地址，用旧版本实测升级。只发布标签或缺少清单时，客户端无法更新。
 
 不要在提交、构建日志或发布文件中包含私钥。独立分发的派生版本需要使用自己的密钥、更新源及应用标识。Sparkle 签名用于校验更新清单与安装包，Apple Developer ID 签名与公证需要另外办理。

@@ -178,3 +178,17 @@ test('Feishu never forwards WeChat media or status events',async t=>{
   assert.equal((await h.run({text:'events'})).text,'ok');
   assert.deepEqual(h.events,[]);
 });
+
+test('Feishu accepts prepared local pictures and files, reports only named stages and keeps manual review',async t=>{
+  const h=harness(t,{channel:'feishu'}),stages=[];
+  const attachments=media.slice(0,2).map(x=>({...x,channel:'feishu'}));
+  await h.run({text:'events',attachments,onStage:s=>stages.push(s),autoReview:true});
+  const calls=h.calls(),start=calls.find(x=>x.method==='turn/start');
+  assert.deepEqual(start.params.input,[{type:'text',text:'events'},expected[0]]);
+  assert.equal(calls.find(x=>x.method==='thread/start').params.approvalsReviewer,'user');
+  assert(stages.some(x=>x.name==='测试'));
+  assert.doesNotMatch(JSON.stringify(stages),/secret|private|npm|gradlew/);
+  assert.deepEqual(h.events,[]);
+  await assert.rejects(h.run({text:'invalid',attachments:[{...media[2],channel:'feishu'}]}),/附件/);
+  await assert.rejects(h.run({text:'invalid',attachments:[media[0]]}),/附件/);
+});

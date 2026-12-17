@@ -316,6 +316,11 @@ test('health contains status only and changes on heartbeat and completed turns',
   assert.deepEqual(Object.keys(result).sort(),['updatedAt','pid','connection','activity','engine','project','projectIndex','projectRequestAt','projectRequestOK','lastEvent','lastError','lastMessageAt','lastResultAt'].sort());
   assert(result.lastMessageAt>0&&result.lastResultAt>=result.lastMessageAt);
   assert.equal(result.activity,'idle');
+  for(const event of ['panel_sent','panel_updated','panel_failed','panel_update_failed']){
+    mon.log(event);assert.equal(health().lastEvent,event);
+    assert.equal(health().lastResultAt,result.lastResultAt);
+    assert.equal(health().lastError,'');
+  }
   mon.log('privatemessage');
   assert.equal(health().lastEvent,'status');
   mon.log('stopping');assert.equal(health().connection,'offline');
@@ -381,27 +386,20 @@ test('fast job sends only its result and ignores internal progress events',async
   assert.deepEqual(messages,['完成']);
 });
 
-test('slow job sends one delayed status, then delivers the answer in order',async t=>{
+test('a slow Feishu answer without panels never gets a canned progress message',async t=>{
   t.mock.timers.enable({apis:['setTimeout']});
   const {cfg,msg,bridge,messages}=fixture(t);
-  const task=Promise.withResolvers(),sent=Promise.withResolvers();
+  const task=Promise.withResolvers();
   cfg.agent.run=()=>task.promise;
-  cfg.lark.send=async text=>{
-    if(text==='正在处理…')await sent.promise;
-    messages.push(text);
-  };
   await msg('慢任务');
-  t.mock.timers.tick(5000);
-  t.mock.timers.tick(30000);
-  task.resolve({text:'完成',threadId:'one'});
-  await Promise.resolve();
+  t.mock.timers.tick(35000);
   assert.deepEqual(messages,[]);
-  sent.resolve();
+  task.resolve({text:'完成',threadId:'one'});
   await bridge.job;
-  assert.deepEqual(messages,['正在处理…','完成']);
+  assert.deepEqual(messages,['完成']);
 });
 
-test('early approval permanently cancels the timer and keeps the complete command',async t=>{
+test('early approval keeps the complete command without a progress bubble',async t=>{
   t.mock.timers.enable({apis:['setTimeout']});
   const {cfg,msg,bridge,messages,cwd}=fixture(t,{progressDelay:25});
   const approved=Promise.withResolvers();
@@ -420,14 +418,10 @@ test('early approval permanently cancels the timer and keeps the complete comman
   assert.deepEqual(messages,['完成']);
 });
 
-test('progress failure never suppresses approval, completion or a later error',async t=>{
+test('silent turns preserve approval, completion and a later error',async t=>{
   t.mock.timers.enable({apis:['setTimeout']});
   const {cfg,msg,bridge,messages}=fixture(t,{progressDelay:20});
   const triggered=Promise.withResolvers();
-  cfg.lark.send=async text=>{
-    messages.push(text);
-    if(text==='正在处理…')throw Error('status unavailable');
-  };
   bridge.ask=async()=>{messages.push('approval');return true};
   cfg.agent.run=async x=>{
     await triggered.promise;
@@ -436,11 +430,11 @@ test('progress failure never suppresses approval, completion or a later error',a
   };
   await msg('等待审批');
   t.mock.timers.tick(20);triggered.resolve();await bridge.job;
-  assert.deepEqual(messages,['正在处理…','approval','完成']);
+  assert.deepEqual(messages,['approval','完成']);
   cfg.agent.run=async()=>{throw Error('Codex failed')};
   await msg('模拟错误');await bridge.job;
   t.mock.timers.tick(10000);
-  assert.deepEqual(messages.slice(3),['Codex failed']);
+  assert.deepEqual(messages.slice(2),['Codex failed']);
 });
 
 test('stop prevents a later progress message even while the child is winding down',async t=>{

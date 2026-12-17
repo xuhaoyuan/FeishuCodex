@@ -3,7 +3,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 // iLink wire version and the identity of this host application are independent.
-const baseInfo = {channel_version:'2.4.10', bot_agent:'AgentLink/1.7.3'};
+const baseInfo = {channel_version:'2.4.10', bot_agent:'AgentLink/1.9.1'};
 const typingInterval = 5000;
 const ageLimit = 180000;
 const contextLifetime = 4 * 3600000;

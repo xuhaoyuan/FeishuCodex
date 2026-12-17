@@ -92,6 +92,8 @@ const EVENTS = new Set([
   'wechat_quote_no_receipt','wechat_quote_invalid','wechat_quote_mismatch','wechat_quote_matched',
   'review_enabled','review_disabled','review_unreadable','review_active','review_manual',
   'review_approved','review_denied','review_timed_out','review_aborted',
+  'stream_started','stream_updated','stream_finished','stream_close_failed','stream_unavailable','stream_uncertain',
+  'panel_sent','panel_updated','panel_failed','panel_update_failed',
   'card_sent','card_updated','test_requested','test_approved','test_declined',
 ]);
 
@@ -132,6 +134,7 @@ export function monitor(base, { now = Date.now, pid = process.pid } = {}) {
     if (code === 'wechat_retry') connection = 'connecting';
     if (['stopping','restart_requested','wechat_expired','wechat_error'].includes(code)) connection = 'offline';
     if (code === 'owner_message') lastMessageAt = at;
+    if (['panel_sent','panel_updated'].includes(code) && lastError==='send_error') lastError='';
     if (['result_delivered','result_recalled','file_sent'].includes(code)) lastResultAt = at;
     if (ERRORS.has(code)) lastError = code;
     if (['ready','wechat_connected','result_delivered', 'result_recalled', 'thread_new', 'thread_selected', 'thread_forked', 'project_changed','card_sent'].includes(code))
@@ -235,7 +238,7 @@ export async function serve({channel,base,readConfig,createTransport}) {
     transport = createTransport(cfg, whileActive);
     bridge = new Bridge({ owner: cfg.owner, projects: cfg.projects, channel,
       botId:cfg.botId, boundAt:cfg.boundAt, acquire, transport,
-      inboxBase:channel==='wechat'?base:undefined,
+      inboxBase:base,
       reviewStore:channel==='wechat'&&binding.engine==='codex'?storeState(resolve(base,'codex-review.json')):undefined,
       store: storeState(resolve(base, 'state.json')), ...binding, log:whileActive, changed:update });
     bind(bridge);

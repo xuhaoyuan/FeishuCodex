@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { isAbsolute, normalize } from 'node:path';
 import { createInterface } from 'node:readline';
+import { searchRow } from './session-search.mjs';
 
 // The server evaluates eligible requests. Never synthesize an approval locally.
 const manual = Object.freeze({approvalPolicy:'on-request',approvalsReviewer:'user'});
@@ -172,7 +173,8 @@ const sections = {wechat:'WechatCodex',feishu:'FeishuCodex'};
 // path, URL or JSON object embedded in the user's text as a media request.
 function userInput(text, attachments, wechat, steering=false) {
   if (typeof text!=='string' || !text.trim()) throw new Error('请提供任务内容');
-  if (!Array.isArray(attachments) || attachments.length>32 || (!wechat && attachments.length))
+  if (!Array.isArray(attachments) || attachments.length>32 || attachments.some(a=>
+      wechat?a?.channel==='feishu':a?.channel!=='feishu'||!['file','image'].includes(a.kind)))
     throw new Error('Codex 附件列表无效，未提交任务。');
   const input=[steering ? {type:'text',text,text_elements:[]} : {type:'text',text}];
   for (const attachment of attachments) {
@@ -270,9 +272,21 @@ function validateThread(info,cwd,original,forked,requested) {
   return {id:thread.id,forked,review};
 }
 
-async function openThread(rpc, cwd, threadId, allowFork, signal, review) {
+// developerInstructions replaces the configured instructions. If we cannot
+// read the effective project setting, keep the normal turn unmodified.
+async function feedbackInstructions(rpc, cwd, feedback) {
+  if (typeof feedback?.instructions !== 'string' || !feedback.instructions.trim() ||
+      typeof feedback.commentary !== 'function') return;
+  const {config} = await rpc.call('config/read',{cwd,includeLayers:false},1000).catch(()=>null) || {};
+  if (!config || typeof config !== 'object' || Array.isArray(config)) return;
+  const existing = config.developer_instructions;
+  if (existing != null && typeof existing !== 'string') return;
+  return existing ? existing + '\n\n' + feedback.instructions : feedback.instructions;
+}
+
+async function openThread(rpc, cwd, threadId, allowFork, signal, review, developerInstructions) {
   const params = {
-    cwd, ...review, sandbox: 'workspace-write',
+    cwd, ...review, sandbox: 'workspace-write', developerInstructions,
     config: { 'sandbox_workspace_write.network_access': false, 'sandbox_workspace_write.writable_roots': [] },
   };
   if(!threadId){
@@ -302,15 +316,80 @@ async function openThread(rpc, cwd, threadId, allowFork, signal, review) {
   return validateThread(info,cwd,threadId,false,review);
 }
 
-function execute(rpc, { threadId, cwd, input, wechat, onTool, onCommentary, onAnswerReady, review, onReview, onApproval, onProgress, onRetry, onSteerReady, signal }) {
+// Deltas carry no phase. Only an explicit terminal assistant item can open
+// a live preview. The existing completed-turn path remains authoritative.
+function answerPreview(emit) {
+  let id, shown = '', previewed = false, complete = false, closed = false;
+  const excluded = new Set();
+  function close() {
+    if (closed) return;
+    closed = true;
+    if (previewed) emit('');
+  }
+  function append(delta) {
+    if (!delta) return;
+    if (shown.length + delta.length > 128000) return close();
+    shown += delta;
+    if (previewed || delta.trim()) {
+      previewed = true;
+      emit(shown);
+    }
+  }
+  function publish(text) {
+    if (!text.startsWith(shown)) return close();
+    append(text.slice(shown.length));
+  }
+  function observe(item, stage, approving) {
+    if (closed || typeof item?.id !== 'string' || !item.id.trim() || item.id.length > 512) return;
+    if (stage === 'snapshot' && item.id !== id) return;
+    if (item.type !== 'agentMessage' || approving || item.phase !== 'final_answer') {
+      if (item.id === id) return close();
+      // Some providers first supply the phase on item/completed. Wait for the
+      // verified whole text in that case, never replay the preceding deltas.
+      if (stage === 'start' && item.phase == null && item.type === 'agentMessage' && !approving) return;
+      if (excluded.size >= 4096) return close();
+      excluded.add(item.id);
+      return;
+    }
+    if (excluded.has(item.id)) return;
+    if (id && id !== item.id) return close();
+    id = item.id;
+    if (stage === 'start') {
+      if (complete) return;
+      if (typeof item.text === 'string' && item.text) publish(item.text);
+      return;
+    }
+    if (typeof item.text !== 'string' || !item.text.trim() || (complete && item.text !== shown)) return close();
+    complete = true;
+    if (stage !== 'snapshot') publish(item.text);
+    else if (!item.text.startsWith(shown)) close();
+  }
+  return {
+    observe, close,
+    hide(itemId) { if (id && itemId === id) close(); },
+    delta(p, approving) {
+      if (!id || closed || complete || p.itemId !== id) return;
+      if (approving || (p.phase != null && p.phase !== 'final_answer') ||
+          typeof p.delta !== 'string') return close();
+      append(p.delta);
+    },
+    verify(text) {
+      if (shown && !text.startsWith(shown.trim())) close();
+    },
+  };
+}
+
+function execute(rpc, { threadId, cwd, input, wechat, onTool, onStage, onCommentary, onAnswerReady, onAnswerDelta, review, onReview, onApproval, onProgress, onRetry, onSteerReady, signal }) {
   return new Promise((resolve, reject) => {
     let turnId, done = false, approving = false, lastProgress = 0;
     let retryReported = false, awaitingProgress = false;
-    let commentaryOpen = wechat && typeof onCommentary === 'function';
+    let commentaryOpen = typeof onCommentary === 'function';
+    const startedAt = Date.now();
     const seenCommentary = new Set();
     const early = [];
     const reviewCompleted='item/autoApprovalReview/completed';
     const answers = new Map();
+    const hidden = new Set();
     const pendingSteers = new Set();
     const tools = new Map();
     function steer(message, attachments=[]) {
@@ -333,20 +412,34 @@ function execute(rpc, { threadId, cwd, input, wechat, onTool, onCommentary, onAn
     function report(callback, ...args) {
       try { Promise.resolve(callback?.(...args)).catch(() => {}); } catch {}
     }
+    const preview = typeof onAnswerDelta === 'function' ? answerPreview(text=>report(onAnswerDelta,text)) : null;
+    // A hidden item stays hidden even if a later snapshot omits its flags.
+    // Apply this before both preview and final-answer collection on either channel.
+    function visible(message, id) {
+      if (hidden.has(id)) return false;
+      const mod=message.moderation;
+      if (message.hidden !== true && message.delivery == null && message.questions == null &&
+          (mod == null || (mod.moderated === false && (mod.display == null || mod.display.mode === 'show')))) return true;
+      hidden.add(id);
+      answers.delete(id);
+      preview?.hide(id);
+      return false;
+    }
     // Match server IDs only within this validated turn. The channel gets a
     // fresh opaque ID and a fixed label, never a command, path or tool output.
+    const observer=wechat?onTool:onStage;
     function toolStarted(item) {
-      if (!wechat || !onTool || typeof item?.id!=='string' || !item.id || item.id.length>512 ||
+      if (!observer || typeof item?.id!=='string' || !item.id || item.id.length>512 ||
           typeof item.type!=='string' || tools.has(item.id) || tools.size>=4096) return;
       const name=stageName(item);
       if (!name) return;
       const tool={id:randomUUID(),name,type:item.type};
       tools.set(item.id,tool);
-      report(onTool,{id:tool.id,phase:'start',name,status:'unknown'});
+      report(observer,{id:tool.id,phase:'start',name,status:'unknown'});
     }
     function toolEnded(key,tool,status) {
       tools.set(key,null); // prevent duplicate notifications from restarting this tool
-      report(onTool,{id:tool.id,phase:'end',name:tool.name,status});
+      report(observer,{id:tool.id,phase:'end',name:tool.name,status});
     }
     function progress(status) {
       awaitingProgress = false;
@@ -361,14 +454,16 @@ function execute(rpc, { threadId, cwd, input, wechat, onTool, onCommentary, onAn
       rpc.handle = rpc.onFailure = undefined;
       signal.removeEventListener('abort', abort);
       report(onSteerReady, null);
-      if (error) return reject(error);
+      if (error) { preview?.close(); return reject(error); }
       const reply = [...answers.values()].join('\n\n').trim();
+      preview?.verify(reply);
       if (!reply) return reject(new Error('Codex 本轮结束但未返回可展示的答复'));
       // turn/completed may arrive before the last turn/steer reply on stdio.
       // Keep reading responses until it settles, without accepting new input.
       Promise.all(pendingSteers).then(() => resolve({ threadId, text: reply }), reject);
     }
     async function abort() {
+      preview?.close();
       if (turnId) {
         try { await rpc.call('turn/interrupt', { threadId, turnId }, 3000); } catch {}
       }
@@ -395,11 +490,7 @@ function execute(rpc, { threadId, cwd, input, wechat, onTool, onCommentary, onAn
           seenCommentary.has(item.id)) return;
       // A hidden or paused item cannot reappear via a duplicate completion.
       seenCommentary.add(item.id);
-      const moderation = item.moderation;
-      if (approving || item.delivery != null || item.questions != null ||
-          typeof item.text !== 'string' || !item.text.trim() ||
-          (moderation != null && (moderation.moderated !== false ||
-            (moderation.display != null && moderation.display.mode !== 'show')))) return;
+      if (approving || typeof item.text !== 'string' || !item.text.trim()) return;
       if (awaitingProgress) progress('正在生成回复');
       report(onCommentary, item.text.trim());
     }
@@ -415,9 +506,7 @@ function execute(rpc, { threadId, cwd, input, wechat, onTool, onCommentary, onAn
       }
       if (item.phase != null && item.phase !== 'final_answer') return;
       if (item.phase === 'final_answer') commentaryOpen = false;
-      if (item.moderation?.moderated || ['hide', 'block'].includes(item.moderation?.display?.mode)) {
-        answers.delete(item.id);
-      } else if (typeof item.text === 'string') {
+      if (typeof item.text === 'string') {
         answers.set(item.id, item.text);
         if (awaitingProgress && item.text.trim()) progress('正在生成回复');
       }
@@ -430,7 +519,8 @@ function execute(rpc, { threadId, cwd, input, wechat, onTool, onCommentary, onAn
         return;
       }
       if (!turnId) {
-        if (id != null || method===reviewCompleted || (method === 'error' && p.willRetry === true) ||
+        if (id != null || method===reviewCompleted || ((preview || commentaryOpen) && method==='turn/moderationMetadata') ||
+            (method === 'error' && p.willRetry === true) ||
             ['item/started', 'item/completed', 'item/agentMessage/delta', 'turn/completed'].includes(method))
           early.push(packet);
         return;
@@ -440,12 +530,40 @@ function execute(rpc, { threadId, cwd, input, wechat, onTool, onCommentary, onAn
         // Drop queued progress before pending steers and sidebar updates drain.
         if (wechat) report(onAnswerReady);
         if (signal.aborted) return finish(signal.reason);
-        for (const item of p.turn.items || []) itemCompleted(item);
+        for (const item of p.turn.items || []) {
+          if (item?.type === 'agentMessage' && !visible(item,item.id)) continue;
+          preview?.observe(item,'snapshot',approving);
+          itemCompleted(item);
+        }
         if (p.turn.status !== 'completed')
           return finish(new Error(p.turn.status === 'interrupted' ? 'Codex 任务已中断' : 'Codex 任务执行失败'));
         return finish();
       }
       if (p.turnId !== turnId || signal.aborted) return;
+      if (!wechat && commentaryOpen) {
+        // Delayed completions cannot issue cosmetic actions after approval,
+        // moderation, or the beginning of a final answer. Older servers have
+        // no completion timestamp, but still require the exact live turn.
+        const delta=method==='item/agentMessage/delta';
+        const message=(method==='item/started'||method==='item/completed') && p.item?.type==='agentMessage';
+        if ((method==='turn/moderationMetadata' && p.metadata!=null) ||
+            (message && (p.item.phase==='final_answer' || (method==='item/completed' && p.item.phase==null))) ||
+            (delta && p.phase==='final_answer')) commentaryOpen=false;
+        const at=p.completedAtMs, now=Date.now();
+        const expired=method==='item/completed' && at!==undefined &&
+          (!Number.isSafeInteger(at) || at<Math.max(startedAt-2000,now-30000) || at>now+2000);
+        if ((message || delta) && (approving || expired) && seenCommentary.size<1024)
+          seenCommentary.add(delta ? p.itemId : p.item.id);
+      }
+      if ((method === 'item/started' || method === 'item/completed') &&
+          p.item?.type === 'agentMessage' && !visible(p.item,p.item.id)) return;
+      if (method === 'item/agentMessage/delta' && !visible(p,p.itemId)) return;
+      if (preview) {
+        if (method === 'item/started') preview.observe(p.item,'start',approving);
+        if (method === 'item/completed') preview.observe(p.item,'complete',approving);
+        if (method === 'item/agentMessage/delta') preview.delta(p,approving);
+        if (method === 'turn/moderationMetadata' && p.metadata != null) preview.close();
+      }
       if (method===reviewCompleted && review===automatic) {
         // Notifications are final outcomes, never permission to retry a command.
         const status=p.review?.status;
@@ -476,7 +594,10 @@ function execute(rpc, { threadId, cwd, input, wechat, onTool, onCommentary, onAn
       if (done) return;
       if (typeof turn?.id !== 'string' || !turn.id) return finish(new Error('Codex 未返回本轮标识'));
       turnId = turn.id;
-      if (turn.status != null && turn.status !== 'inProgress') commentaryOpen = false;
+      if (turn.status != null && turn.status !== 'inProgress') {
+        commentaryOpen = false;
+        preview?.close();
+      }
       for (const packet of early) handle(packet);
       early.length = 0;
       if (!done && !signal.aborted && (turn.status == null || turn.status === 'inProgress'))
@@ -519,7 +640,7 @@ export class Codex {
       this.#active.delete(rpc);
     }
   }
-  async list(cwd,{sectionOnly=false}={}) {
+  async list(cwd,{sectionOnly=false,search=false}={}) {
     return this.#withServer(cwd, AbortSignal.timeout(60000), async (rpc, dir) => {
       const params=listParams(dir);
       if(sectionOnly){
@@ -528,26 +649,45 @@ export class Codex {
         if(!section?.id)return [];
         params.sectionId=section.id;
       }
-      const { data } = await rpc.call('thread/list',params);
-      return data.filter(t => t.cwd === dir && t.id && (!sectionOnly || t.section?.id===params.sectionId))
-        .sort((a, b) => b.updatedAt - a.updatedAt)
-        .map(t => ({ id: t.id, title: (t.name || t.preview || '未命名会话').replace(/\s+/g, ' ').slice(0, 80),
-          updatedAt: t.updatedAt, cwd: dir }));
+      const rows=[], ids=new Set(), seen=new Set();
+      for(let page=0;page<(search===true?5:1);page++){
+        const {data,nextCursor}=await rpc.call('thread/list',params);
+        for(const t of data.slice(0,params.limit)){
+          if(t?.cwd!==dir || !t.id || t.archived===true || (sectionOnly&&t.section?.id!==params.sectionId))continue;
+          if(search===true){
+            if(ids.has(t.id))continue;
+            ids.add(t.id);
+            rows.push(searchRow(t.id,dir,t.updatedAt,t.name,t.preview));
+          }else{
+            rows.push({id:t.id,title:(t.name||t.preview||'未命名会话').replace(/\s+/g,' ').slice(0,80),
+              updatedAt:t.updatedAt,cwd:dir});
+          }
+        }
+        if(typeof nextCursor!=='string'||!nextCursor.trim()||seen.has(nextCursor))break;
+        seen.add(nextCursor);
+        params.cursor=nextCursor;
+      }
+      return rows.sort((a,b)=>b.updatedAt-a.updatedAt);
     });
   }
-  async run({ cwd, threadId, text, attachments=[], onTool, onCommentary, onAnswerReady, autoReview, onReview, onApproval, onProgress, onRetry, onSteerReady, signal, onFork }) {
+  async run({ cwd, threadId, text, attachments=[], onTool, onStage, onCommentary, feishuFeedback, onAnswerReady, onAnswerDelta, autoReview, onReview, onApproval, onProgress, onRetry, onSteerReady, signal, onFork }) {
     const wechat=this.section===sections.wechat;
     const input=userInput(text,attachments,wechat);
     const limit = AbortSignal.timeout(4 * 3600000);
     const cancel = signal ? AbortSignal.any([signal, limit]) : limit;
     return this.#withServer(cwd, cancel, async (rpc, dir) => {
       const requested=wechat && autoReview===true ? automatic : manual;
-      const {id,forked,review}=await openThread(rpc,dir,threadId,!!this.section,cancel,requested);
+      const instructions=this.section===sections.feishu ? await feedbackInstructions(rpc,dir,feishuFeedback) : undefined;
+      cancel.throwIfAborted();
+      const {id,forked,review}=await openThread(rpc,dir,threadId,!!this.section,cancel,requested,instructions);
       cancel.throwIfAborted();
       if(requested===automatic)onReview?.(review===automatic?'active':'manual');
       if(forked) await onFork?.(id);
       cancel.throwIfAborted();
-      const answer=await execute(rpc,{threadId:id,cwd:dir,input,wechat,onTool,onCommentary,onAnswerReady,review,onReview,onApproval,onProgress,onRetry,onSteerReady,signal:cancel});
+      const answer=await execute(rpc,{threadId:id,cwd:dir,input,wechat,onTool,onStage,onAnswerReady,
+        onCommentary:wechat ? onCommentary : instructions ? text=>feishuFeedback.commentary(text) : undefined,
+        onAnswerDelta:this.section===sections.feishu?onAnswerDelta:undefined,
+        review,onReview,onApproval,onProgress,onRetry,onSteerReady,signal:cancel});
       if(forked) answer.forked=true;
       // A fresh thread may not be persisted until after its first turn.
       if(this.section && (!threadId||forked) && !cancel.aborted){
