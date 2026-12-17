@@ -521,6 +521,26 @@ struct QuickPanel:View {
     }
 }
 
+extension Health {
+    func reviewIndicator(channel:Channel,engine:Engine)->(text:String,active:Bool)? {
+        switch (channel,engine) {
+        case (.feishu,.codex):return ("飞书 · 人工审批",false)
+        case (.feishu,.antigravity):return nil
+        case (.wechat,.codex):
+            guard let auto=codexAutoReview else{return nil}
+            return (auto ? "微信 · 已开启自动审核":"微信 · 已关闭自动审核",auto)
+        case (.wechat,.antigravity):
+            switch antigravityReview {
+            case "preferred":return ("微信 · 优先使用 Auto，待下轮确认",false)
+            case "active":return ("微信 · 最近一轮使用 Auto",true)
+            case "manual":return ("微信 · Auto 已关闭，使用默认审批",false)
+            case "fallback":return ("微信 · Auto 不可用，最近一轮使用默认审批",false)
+            default:return nil
+            }
+        }
+    }
+}
+
 struct QuickChannel:View {
     @ObservedObject var m:Model
     let channel:Channel
@@ -542,11 +562,9 @@ struct QuickChannel:View {
         }
         return m.channelTone(channel)
     }
-    private var reviewText:String? {
-        guard m.online(channel),m.channelEngine(channel) == .codex else{return nil}
-        if !wechat {return "飞书 · 人工审批"}
-        guard let auto=m.wx.health.codexAutoReview else{return nil}
-        return auto ? "微信 · 已开启自动审核":"微信 · 已关闭自动审核"
+    private var review:(text:String,active:Bool)? {
+        guard m.online(channel) else{return nil}
+        return m.heartbeat(channel).reviewIndicator(channel:channel,engine:m.channelEngine(channel))
     }
     private var agentMenu:some View {
         Menu {
@@ -560,7 +578,7 @@ struct QuickChannel:View {
                     else {Text(e.title)}
                 }
             }
-            if let reviewText {Divider();Text(reviewText)}
+            if let review {Divider();Text(review.text)}
         }label:{Text(m.channelEngine(channel).title)}
         .fixedSize().disabled(locked).help("切换"+channel.title+"的智能体")
     }
@@ -576,10 +594,10 @@ struct QuickChannel:View {
                         }
                     }.contentShape(Rectangle())
                 }.buttonStyle(.plain).help("打开"+channel.title+"连接设置")
-                if let reviewText {
-                    Image(systemName:wechat && m.wx.health.codexAutoReview==true ? "checkmark.shield.fill":"shield")
+                if let review {
+                    Image(systemName:review.active ? "checkmark.shield.fill":"shield")
                         .font(.callout).foregroundStyle(.secondary)
-                        .help(reviewText).accessibilityLabel(reviewText)
+                        .help(review.text).accessibilityLabel(review.text)
                 }
                 Spacer(minLength:0)
                 if dirty || needsSetup {

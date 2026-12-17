@@ -9,10 +9,10 @@ import {Bridge,storeState} from './bridge.mjs';
 import {bindAgent,monitor,workspaceLocks} from './main.mjs';
 import {readSetup} from './wechat-main.mjs';
 
-function fixture(t){
+function fixture(t,project='demo'){
   const base=realpathSync(mkdtempSync(join(tmpdir(),'agentlink-test-')));
   t.after(()=>rmSync(base,{recursive:true,force:true}));
-  const locks=join(base,'locks'),cwd=join(base,'demo');
+  const locks=join(base,'locks'),cwd=join(base,project);
   mkdirSync(cwd);
   const config={
     owner:'local_user@im.wechat',botId:'local_bot@im.bot',token:'private_fake_token',
@@ -123,7 +123,7 @@ async function simulatedWorker(quoted){
 }
 
 for(const quoted of [true,false])test('isolated worker handles '+(quoted?'quoted approval':'fallback code')+' and result, persists clean state, exits 23 on expiry',t=>{
-  const {config,base,locks}=fixture(t),home=join(base,'wx');
+  const {config,base,locks}=fixture(t,quoted?'offer-auto-expect-auto':'demo'),home=join(base,'wx');
   const program=fileURLToPath(new URL('./wechat-main.mjs',import.meta.url));
   const result=spawnSync(process.execPath,['--input-type=module','-e',
     'await ('+simulatedWorker.toString()+')('+quoted+')',program],{
@@ -135,6 +135,9 @@ for(const quoted of [true,false])test('isolated worker handles '+(quoted?'quoted
   const data=name=>readFileSync(join(home,name),'utf8');
   const health=JSON.parse(data('health.json'));
   assert.equal(health.engine,'antigravity');
+  assert.equal(health.antigravityReview,quoted?'active':'fallback');
+  assert.equal(health.codexAutoReview,undefined);
+  assert.match(data('service.log'),quoted?/review_active/:/review_manual/);
   assert.equal(health.connection,'offline');assert.equal(health.lastError,'wechat_expired');
   assert.match(data('service.log'),/wechat_connected.*approval_requested.*approval_granted.*result_delivered.*wechat_expired/s);
   assert.deepEqual(readdirSync(locks),[]);

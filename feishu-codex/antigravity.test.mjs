@@ -19,6 +19,14 @@ if (process.argv[2] === 'acp') {
   const copy=join(cwd,'branch');
   const send=x=>console.log(JSON.stringify({jsonrpc:'2.0',...x}));
   let sessionId, promptId, scenario, approvals=0, mode='default';
+  const offersAuto=cwd.includes('offer-auto');
+  const modeConfig=()=>[{id:'mode',type:'select',options:[{value:'default'},{value:'auto'}],currentValue:mode}];
+  const modeInfo=()=>{
+    if(!offersAuto)return {modes:{currentModeId:mode}};
+    mode=cwd.includes('already')?'auto':'default';
+    return {modes:{currentModeId:mode,availableModes:[{id:'default'},{id:'auto'}]},
+      ...(!cwd.includes('modes-only')?{configOptions:modeConfig()}:{})};
+  };
   const update=(u,sid=sessionId)=>send({method:'session/update',params:{sessionId:sid,update:u}});
   const chunk=(text,type='agent_message_chunk',sid=sessionId)=>update({sessionUpdate:type,content:{type:'text',text}},sid);
   const done=(stopReason='end_turn')=>send({id:promptId,result:{stopReason}});
@@ -40,7 +48,7 @@ if (process.argv[2] === 'acp') {
   for await(const line of createInterface({input:process.stdin})){
     const {id,method,params:p,result,error,jsonrpc}=JSON.parse(line);
     assert.equal(jsonrpc,'2.0');
-    if(forkTest&&method)appendFileSync(join(cwd,'trace'),method+(p.sessionId?' '+p.sessionId:'')+'\n');
+    if((forkTest||offersAuto)&&method)appendFileSync(join(cwd,'trace'),method+(p.sessionId?' '+p.sessionId:'')+'\n');
     const ok=(value={})=>send({id,result:value});
     if(method==='initialize'){
       assert.equal(p.protocolVersion,1);
@@ -71,7 +79,7 @@ if (process.argv[2] === 'acp') {
       assert.deepEqual(p,{cwd,mcpServers:[]});
       sessionId='new';
       mode='auto';
-      ok(cwd.includes('no-mode')?{sessionId}:{sessionId,modes:{currentModeId:mode}});
+      ok(cwd.includes('no-mode')?{sessionId}:{sessionId,...modeInfo()});
     }else if(method==='session/resume'||method==='session/load'){
       assert.equal(method,load?'session/load':'session/resume');
       assert.equal(p.cwd,cwd);assert.deepEqual(p.mcpServers,[]);
@@ -84,13 +92,27 @@ if (process.argv[2] === 'acp') {
         chunk('prior answer');
         ask(command);
       }
-      ok({modes:{currentModeId:mode}});
+      ok(modeInfo());
+    }else if(method==='session/set_config_option'){
+      assert.ok(offersAuto);
+      assert.deepEqual(p,{sessionId,configId:'mode',value:'auto'});
+      mode='auto';
+      if(cwd.includes('switch-error')){send({id,error:{code:-32602,message:'private'}});continue;}
+      if(cwd.includes('no-ack')){ok();continue;}
+      if(cwd.includes('conflict'))update({sessionUpdate:'current_mode_update',currentModeId:'plan'});
+      ok({configOptions:modeConfig()});
     }else if(method==='session/set_mode'){
+      if(cwd.includes('modes-only')&&p.modeId==='auto'){
+        mode=p.modeId;
+        update({sessionUpdate:'current_mode_update',currentModeId:mode});
+        ok();continue;
+      }
       assert.deepEqual(p,{sessionId,modeId:'default'});
+      if(cwd.includes('restore-failed')){ok({currentModeId:'auto'});continue;}
       mode=p.modeId;
       ok({});
     }else if(method==='session/prompt'){
-      assert.equal(mode,'default');assert.equal(p.sessionId,sessionId);
+      assert.equal(mode,cwd.includes('expect-auto')?'auto':'default');assert.equal(p.sessionId,sessionId);
       assert.equal(p.prompt[0].type,'text');
       scenario=p.prompt[0].text;promptId=id;
       if(scenario==='wechat_edit'){
@@ -109,6 +131,11 @@ if (process.argv[2] === 'acp') {
       if(scenario==='silent'){done();continue;}
       if(scenario==='failed'){chunk('private fragment');done('refusal');continue;}
       if(scenario==='mode'){update({sessionUpdate:'current_mode_update',currentModeId:'auto'});continue;}
+      if(scenario==='changed'){update({sessionUpdate:'current_mode_update',currentModeId:'plan'});continue;}
+      if(scenario==='changed_config'){
+        update({sessionUpdate:'config_option_update',configOptions:[{id:'mode',currentValue:'default'}]});
+        continue;
+      }
       if(scenario==='config'){
         update({sessionUpdate:'config_option_update',configOptions:[{id:'mode',currentValue:'auto'}]});
         continue;
@@ -223,6 +250,44 @@ if (process.argv[2] === 'acp') {
         {threadId:'recent',text:'hello world'});
       assert.equal(prompts,0);
     }
+  });
+  test('WeChat selects advertised Auto on new, resume and load, without approving outstanding requests',async()=>{
+    const wx=new Antigravity({bin,channel:'wechat'});
+    for(const name of ['new','resume','load-only','already','modes-only']){
+      const here=dir('offer-auto-expect-auto-'+name),reviews=[],requests=[];
+      const result=await wx.run({cwd:here,text:'no',threadId:['resume','load-only'].includes(name)?'recent':undefined,
+        autoReview:true,onReview:s=>reviews.push(s),onApproval:detail=>{requests.push(detail);return false}});
+      assert.deepEqual(reviews,['active']);
+      assert.equal(result.text,'denied');
+      assert.deepEqual(requests,[{kind:'command',cwd:here,command:'echo demo'}]);
+      assert.equal(trace(here).filter(x=>x.startsWith('session/set_')).length,name==='already'?0:1);
+      assert.equal(trace(here).filter(x=>x.startsWith('session/prompt')).length,1);
+    }
+  });
+  test('unsupported or unconfirmed Auto uses Default, and a failed restore never submits a prompt',async()=>{
+    const wx=new Antigravity({bin,channel:'wechat'});
+    for(const name of ['no-mode','unadvertised','offer-auto-switch-error','offer-auto-no-ack','offer-auto-conflict']){
+      const here=dir(name),reviews=[];
+      const answer=await wx.run({cwd:here,text:'hello',autoReview:true,onReview:s=>reviews.push(s)});
+      assert.equal(answer.text,'hello world');
+      assert.deepEqual(reviews,['manual']);
+      if(name.startsWith('offer-auto'))assert.deepEqual(trace(here).slice(-2),['session/set_mode new','session/prompt new']);
+    }
+    const here=dir('offer-auto-no-ack-restore-failed');
+    await assert.rejects(wx.run({cwd:here,text:'hello',autoReview:true}),/无法确认默认权限模式/);
+    assert.ok(!trace(here).some(x=>x.startsWith('session/prompt')));
+  });
+  test('Auto stays scoped to the WeChat preference and a mid-turn mode change cancels it',async()=>{
+    for(const channel of ['wechat','feishu']){
+      const worker=new Antigravity({bin,channel}),reviews=[];
+      const here=dir('offer-auto-already');
+      await worker.run({cwd:here,text:'hello',autoReview:channel==='feishu',onReview:s=>reviews.push(s)});
+      assert.deepEqual(reviews,[]);
+      assert.deepEqual(trace(here).slice(-2),['session/set_mode new','session/prompt new']);
+    }
+    const wx=new Antigravity({bin,channel:'wechat'});
+    for(const text of ['changed','changed_config'])
+      await assert.rejects(wx.run({cwd:dir('offer-auto-expect-auto'),text,autoReview:true}),/权限模式变化/);
   });
   test('missing, cross-root, multi-root and unverified sessions fail closed',async()=>{
     for(const threadId of ['wrong','multiple','stale',''])await assert.rejects(run('hello',{threadId}),/^Error: Antigravity /);

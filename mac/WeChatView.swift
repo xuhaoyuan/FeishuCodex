@@ -66,6 +66,10 @@ struct WeChatPane: View {
                         Text(wx.bound ? "向微信机器人发送 /状态 检查连接。" :
                             "手机微信需支持 ClawBot 插件。扫码授权后，回到这台 Mac 核对账号。")
                         Text(wx.engine.connectionHint)
+                        if wx.engine == .antigravity {
+                            Text("微信默认优先使用 Auto。CLI 可直接修改文件、执行安全命令，需要你确认时会发来审批消息。空闲时在微信私聊发送 /自动审批 关闭 可切回默认审批。")
+                                .textSelection(.enabled)
+                        }
                         Text(Channel.wechat.approvalHint)
                         Text("仅处理绑定微信本人的私聊。微信和飞书共用工作区清单，各自续聊。发送 /会话 可选择同一项目的历史。")
                         if !ready {

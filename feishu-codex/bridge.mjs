@@ -1,6 +1,6 @@
 import {AsyncResource} from 'node:async_hooks';
 import {createHash,randomBytes} from 'node:crypto';
-import {existsSync,realpathSync,readFileSync,statSync,writeFileSync,renameSync} from 'node:fs';
+import {existsSync,lstatSync,realpathSync,readFileSync,statSync,writeFileSync,renameSync} from 'node:fs';
 import {openSync,closeSync,constants,fstatSync,readSync} from 'node:fs';
 import {Inbox,fileTypes,inspectFile} from './inbox.mjs';
 import {taskProgress} from './progress.mjs';
@@ -31,7 +31,8 @@ const help=({engine,channel,routeName})=>[
   '/状态　查看工作区、会话和进度',
   '/结果　取回最近一次答复，30 分钟内有效',
   ...(channel==='wechat'?[
-    ...(engine==='codex'?['/自动审批　查看设置，可加「开启」或「关闭」。仅对当前微信绑定生效，切换项目或重启后保留。']:[]),
+    '/自动审批　查看设置，可加「开启」或「关闭」。按微信绑定和智能体分别保存，切换项目或重启后保留。',
+    ...(engine==='antigravity'?['默认优先使用 Antigravity Auto，允许直接修改文件及运行安全命令。需要你确认的操作仍会发来审批。']:[]),
     '发截图、语音、日志或文件即可提问。多图可连续发送，再补一句问题。引用旧消息可以接着问。',
     '/文件 相对路径　取回项目内的日志、图片、报告或构建包，单个最多 30 MB',
     '/清理附件　清除当前微信绑定的本地附件和引用缓存',
@@ -93,7 +94,12 @@ const commandMap={help:'帮助',status:'状态',new:'新建',stop:'停止',proje
 const resolveCommand=(word)=>Object.hasOwn(commandMap,word)?commandMap[word]:word;
 export function storeState(path) {
   return {
-    read:()=>existsSync(path)?JSON.parse(readFileSync(path,'utf8')):null,
+    read:(missing=null)=>{
+      const entry=lstatSync(path,{throwIfNoEntry:false});
+      if(!entry)return missing;
+      if(!entry.isFile())throw Error('invalid_state_file');
+      return JSON.parse(readFileSync(path,'utf8'));
+    },
     write:x=>{const t=path+'.'+randomBytes(6).toString('hex');writeFileSync(t,JSON.stringify(x),{mode:0o600,flag:'wx'});renameSync(t,path)}
   };
 }
@@ -145,11 +151,17 @@ export class Bridge {
     const previousState=store.read();
     const scope=wechat?tag(JSON.stringify([owner,botId,boundAt])):undefined;
     this.autoReview=false;
-    if(wechat&&engine==='codex'&&reviewStore){
+    if(wechat&&reviewStore){
       this.reviewStore=reviewStore;
+      // Preserve the original Codex preference format. Even a copied preference
+      // file cannot opt another binding or engine into automatic review.
+      this.reviewScope=engine==='codex'?scope:tag(JSON.stringify([scope,engine]));
       try{
-        const pref=reviewStore.read();
-        this.autoReview=pref?.scope===scope&&pref.enabled===true;
+        const missing=Symbol();
+        const pref=reviewStore.read(missing);
+        if(pref===missing)this.autoReview=engine==='antigravity';
+        else if(pref?.scope===this.reviewScope&&typeof pref.enabled==='boolean')this.autoReview=pref.enabled;
+        else log('review_unreadable');
       }catch{log('review_unreadable')}
     }
     this.s=previousState && previousState.scope===scope ? previousState : {idx:0,threads:{},seen:[],scope};
@@ -179,8 +191,18 @@ export class Bridge {
   get project(){return this.projects[this.s.idx]}
   get id(){return this.threads[this.project.cwd]}
   get engineName(){return engineNames[this.engine]}
+  get antigravityReview(){
+    if(this.channel!=='wechat'||this.engine!=='antigravity')return;
+    return this.autoReview?(this.lastReview??'preferred'):'manual';
+  }
   get reviewLabel(){
     if(this.channel!=='wechat')return '按需审批';
+    if(this.engine==='antigravity')return {
+      preferred:'优先使用 Auto，待下一轮确认',
+      active:'最近一轮使用 Auto，必要时请你确认',
+      manual:'Auto 已关闭，使用默认审批',
+      fallback:'Auto 不可用，最近一轮使用默认审批',
+    }[this.antigravityReview];
     if(!this.autoReview)return '按需人工审批';
     return this.manualFallback?'本轮转人工审批':'自动审批已开启，必要时请你确认';
   }
@@ -445,14 +467,19 @@ export class Bridge {
       return this.#panel(chatId,shortcuts(this.engineName),help(this),input.panelId);
     if(cmd==='帮助'||cmd==='start'||(cmd==='指令'&&this.panels))return this.say(help(this));
     if(cmd==='自动审批'&&this.reviewStore){
-      if(!arg)return this.say('微信 Codex · '+this.reviewLabel+'。\n发 /自动审批 开启 或 /自动审批 关闭 可保存设置。');
+      if(!arg)return this.say('微信 '+this.engineName+' · '+this.reviewLabel+'。\n'+
+        (this.antigravityReview==='fallback'?'请在 Mac 上检查 Antigravity CLI 版本、账号权限和终端沙箱。\n':'')+
+        '发 /自动审批 开启 或 /自动审批 关闭 可保存设置。');
       if(!['开启','关闭'].includes(arg))return this.say('请发 /自动审批 开启 或 /自动审批 关闭。');
       if(this.activity!=='idle')return this.say('当前任务的审批方式未变。请在任务结束后切换。');
       const enabled=arg==='开启';
-      try{this.reviewStore.write({scope:this.s.scope,enabled})}
+      try{this.reviewStore.write({scope:this.reviewScope,enabled})}
       catch{return this.say('未能保存设置，审批方式未变。')}
       this.autoReview=enabled;
+      this.lastReview=undefined;
       this.log(enabled?'review_enabled':'review_disabled');
+      if(this.engine==='antigravity')return this.say('当前微信绑定的 Antigravity 已保存设置，重启后保留。'+
+        (enabled?'下轮优先使用 Auto，可直接修改文件、执行安全命令。需要确认的操作仍会发给你。':'已关闭 Auto，使用默认审批。'));
       return this.say('当前微信绑定的 Codex 自动审批已'+arg+'，重启后保留。'+
         (enabled?'需要人工确认的命令仍会发给你。':'需要审批的命令会发给你确认。'));
     }
@@ -492,7 +519,7 @@ export class Bridge {
       return this.say('已清除当前'+channelNames[this.channel]+'绑定的临时附件和引用缓存。项目文件和 Codex 会话未改动。');
     }
     if(cmd==='状态'){
-      const fallback=this.routeName+(this.engine==='codex'?' · '+this.reviewLabel:'')+'\n'+(this.engine==='antigravity'?'本机分组 ':'渠道分区 ')+this.sectionName+'\nMac 已连接 · '+this.project.name+'\n会话 '+(this.id?this.id.slice(-8):'新对话')+'\n'+
+      const fallback=this.routeName+(this.engine==='codex'||this.channel==='wechat'?' · '+this.reviewLabel:'')+'\n'+(this.engine==='antigravity'?'本机分组 ':'渠道分区 ')+this.sectionName+'\nMac 已连接 · '+this.project.name+'\n会话 '+(this.id?this.id.slice(-8):'新对话')+'\n'+
       (this.inbox?.busy?'正在接收附件\n':'')+
       ({approval:'等待审批',running:'任务执行中',retrying:'Codex 正在重连，请勿重复发送任务。可发 /停止 中断。',stopping:'正在中断',uploading:'文件上传中',idle:'空闲'})[this.activity]+
       (this.follow?.count?'\n本轮已收到 '+this.follow.count+' 条补充，待交给助手 '+this.follow.queue.length+' 条。':'')+
@@ -857,9 +884,11 @@ export class Bridge {
       ?taskFeedback({...this.feedbackOptions,enabled:this.s.taskFeedback!==false,log:this.log,
         filter:feedbackText,send:(value,signal)=>this.transport.feedback(value,signal)}):undefined;
     const reviewNotes=new Set();
+    this.lastReview=undefined;
     const onReview=status=>{
       if(!this.autoReview||this.closed||finished||ctl.signal.aborted||!Object.hasOwn(reviewEvents,status))return;
-      this.manualFallback=status==='manual';
+      if(this.engine==='antigravity')this.lastReview=status==='active'?'active':'fallback';
+      else this.manualFallback=status==='manual';
       this.log(reviewEvents[status]);
       if(status==='denied')reviewNotes.add('有操作未通过自动审核。请核对本轮说明，若仍需要该操作，请说明具体授权范围。');
       if(status==='timedOut'||status==='aborted')reviewNotes.add('有操作的自动审核未完成。如仍需要该操作，请确认是否继续。');

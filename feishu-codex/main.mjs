@@ -123,6 +123,7 @@ export function monitor(base, { now = Date.now, pid = process.pid } = {}) {
       projectIndex: bridge?.s.idx ?? -1, projectRequestAt, projectRequestOK,
       engine: bridge?.engine, project, lastEvent, lastError, lastMessageAt, lastResultAt,
       codexAutoReview: bridge?.channel==='wechat' && bridge.engine==='codex' ? bridge.autoReview : undefined,
+      antigravityReview: bridge?.antigravityReview,
     });
   }
   function log(value) {
@@ -239,7 +240,7 @@ export async function serve({channel,base,readConfig,createTransport}) {
     bridge = new Bridge({ owner: cfg.owner, projects: cfg.projects, channel,
       botId:cfg.botId, boundAt:cfg.boundAt, acquire, transport,
       inboxBase:base,
-      reviewStore:channel==='wechat'&&binding.engine==='codex'?storeState(resolve(base,'codex-review.json')):undefined,
+      reviewStore:channel==='wechat'?storeState(resolve(base,binding.engine+'-review.json')):undefined,
       store: storeState(resolve(base, 'state.json')), ...binding, log:whileActive, changed:update });
     bind(bridge);
     heartbeat = setInterval(update, 15000);

@@ -1,8 +1,8 @@
-# AgentLink 1.10.0 使用指南
+# AgentLink 1.10.1 使用指南
 
 在个人微信或飞书里私聊自己的机器人，由 Mac 上的 Codex 或 Antigravity 处理任务。可以只开一个渠道，也可以两个一起用。每个人在自己的 Mac 上登录、绑定和使用。
 
-[下载 AgentLink 1.10.0（Apple 芯片）](https://github.com/xuhaoyuan/FeishuCodex/releases/download/v1.10.0/AgentLink-1.10.0-arm64.dmg) · [查看发布说明和校验文件](https://github.com/xuhaoyuan/FeishuCodex/releases/tag/v1.10.0)
+[下载 AgentLink 1.10.1（Apple 芯片）](https://github.com/xuhaoyuan/FeishuCodex/releases/download/v1.10.1/AgentLink-1.10.1-arm64.dmg) · [查看发布说明和校验文件](https://github.com/xuhaoyuan/FeishuCodex/releases/tag/v1.10.1)
 
 ## 安装与升级
 
@@ -146,7 +146,13 @@ Mac 需保持登录、联网和唤醒。AgentLink 主动连接消息服务，无
 
 如果任务已完成但没看到答复，发 `/结果` 取回文字。当前渠道只在内存里保留上一条经过过滤的答复，最多 30 分钟。开始下一次任务、切换工作区或对话、重启该渠道服务时都会清空。这个指令不会重新执行操作、重新发送文件或恢复旧审批。微信「结果已提交微信」表示接口已接受请求，手机显示情况请以微信聊天为准。
 
-**Codex 按需审批**　微信和飞书都会使用 `on-request` 和 `workspace-write`。在沙箱允许的范围内，Codex 可运行命令、修改或删除工作区文件，无需逐步确认。沙箱内命令默认不能联网。超出沙箱权限的命令需要申请。接续已有会话时也会应用该设置，可能延续到该会话的后续轮次。请核对工作区和会话。Antigravity 仍使用自身的审批策略。
+**Codex 按需审批**　微信和飞书都会使用 `on-request` 和 `workspace-write`。在沙箱允许的范围内，Codex 可运行命令、修改或删除工作区文件，无需逐步确认。沙箱内命令默认不能联网。超出沙箱权限的命令需要申请。接续已有会话时也会应用该设置，可能延续到该会话的后续轮次。请核对工作区和会话。
+
+**微信 Antigravity 自动审核（1.10.1 起）**　首次绑定和升级已有绑定都优先使用 [Antigravity 原生 Auto](https://antigravity.google/docs/ide/extensions/acp/)。它可直接修改文件和运行安全命令，也可能读取工作区外的文件并执行部分工作区外的修改。请先核对[账号和权限设置](https://antigravity.google/docs/agent-settings/)。CLI 仍要求确认的操作会发到微信。用 `/文件` 发回文件仍需逐个确认。飞书 Antigravity 保持默认审批。
+
+- 在微信发 `/自动审批` 查看偏好，空闲时发 `/自动审批 关闭` 回到默认审批，发 `/自动审批 开启` 恢复优先 Auto。每个微信绑定的 Antigravity 与 Codex 分开保存选择，切换项目和重启后保留。
+- 发一条任务后用 `/状态` 或菜单栏盾牌核对最近一轮。显示「优先使用 Auto」表示还没有核实本轮模式。看到「Auto 不可用」时，该轮已回到默认审批。请核对 CLI 版本、账号资格和终端沙箱。本机更严格的权限规则仍可能要求审批。
+- 1.10.0 的微信 Antigravity 固定使用默认审批，无法用微信指令切换。升级到 1.10.1 后无需重新绑定。
 
 **微信 Codex 自动审核**　发 `/自动审批` 查看设置。空闲时发 `/自动审批 开启` 或 `/自动审批 关闭`。开启后由 Codex 自动审核符合条件的操作，仍需本人确认的命令会发到微信。设置仅对当前微信绑定生效，切换项目或重启后保留，重新绑定后默认由本人审批。飞书继续由本人审批。将项目文件传回聊天始终需要逐个确认。
 

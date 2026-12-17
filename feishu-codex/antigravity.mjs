@@ -42,6 +42,24 @@ function failedRpc(code) {
   return error('请求失败，请检查本机 CLI 登录和连接。');
 }
 
+// Only the local ACP peer can offer and select Auto. A CLI flag that bypasses
+// permissions would also suppress requests which require the owner's decision.
+function modeOptions(info) {
+  return Array.isArray(info.configOptions) ? info.configOptions.filter(x=>x?.id==='mode') : [];
+}
+function modeValues(info) {
+  return [info.modes?.currentModeId,info.currentModeId,info.modeId,
+    ...modeOptions(info).map(x=>x.currentValue)].filter(x=>x!=null);
+}
+function autoMethod(info) {
+  const options=modeOptions(info), modes=info.modes?.availableModes;
+  if (modes!=null && (!Array.isArray(modes) || !modes.some(m=>m?.id==='auto'))) return;
+  if (options.length) {
+    if (options.length===1 && Array.isArray(options[0].options) &&
+        options[0].options.some(o=>o?.value==='auto')) return 'session/set_config_option';
+  } else if (modes) return 'session/set_mode';
+}
+
 // Describe structured inputs in full. A tool title alone is never a permission request.
 function describe(tool, cwd) {
   if (tool.status != null && !['pending','in_progress'].includes(tool.status)) return;
@@ -201,8 +219,11 @@ class Connection {
       if (id != null) {
         if (method === 'session/request_permission') this.approve(id,p);
         else this.send({id,error:{code:-32601,message:'Unsupported client method'}});
-      } else if (method === 'session/update' && this.turn && p?.sessionId === this.turn.sessionId) {
-        this.update(p.update);
+      } else if (method === 'session/update' && p?.sessionId) {
+        if (this.turn?.sessionId === p.sessionId) this.update(p.update);
+        else if (this.setting?.sessionId === p.sessionId &&
+            ['current_mode_update','config_option_update'].includes(p.update?.sessionUpdate))
+          this.setting.values.push(...modeValues(p.update));
       }
       return;
     }
@@ -234,9 +255,9 @@ class Connection {
       turn.pendingText=true;
       return appendAnswer(turn,turn.hints.chunk(u.content.text));
     }
-    if ((u?.sessionUpdate === 'current_mode_update' && u.currentModeId !== 'default') ||
+    if ((u?.sessionUpdate === 'current_mode_update' && u.currentModeId !== this.turn.mode) ||
         (u?.sessionUpdate === 'config_option_update' &&
-          u.configOptions?.some(x=>x.id==='mode' && x.currentValue!=='default')))
+          u.configOptions?.some(x=>x.id==='mode' && x.currentValue!==this.turn.mode)))
       return this.cancel(error('权限模式变化，已中断任务。'));
     if (!['tool_call','tool_call_update'].includes(u?.sessionUpdate) || !validId(u.toolCallId)) return;
     const previous = this.calls.get(u.toolCallId);
@@ -380,17 +401,41 @@ class Connection {
         !sameProject({cwd:this.cwd,...info},this.cwd)) throw error('会话或工作目录不匹配。');
     return {sessionId,info};
   }
-  async prompt({threadId,text,onApproval,onProgress,onAnswerDelta,hints,onStage,wechat}) {
+  async setMode(sessionId,method,mode) {
+    const setting=this.setting={sessionId,values:[]};
+    try {
+      const result=await this.request(method,method==='session/set_config_option'
+        ? {sessionId,configId:'mode',value:mode} : {sessionId,modeId:mode});
+      if (result.sessionId!=null && result.sessionId!==sessionId) return false;
+      const values=[...setting.values,...modeValues(result)];
+      // ACP set_mode may acknowledge with {}. Require explicit evidence for Auto.
+      return (mode==='default' || values.length>0) && values.every(v=>v===mode);
+    } finally { this.setting=null; }
+  }
+  async selectMode(sessionId,info,preferAuto) {
+    const current=modeValues(info);
+    const method=preferAuto && autoMethod(info);
+    if (method) {
+      if (current.length && current.every(v=>v==='auto')) return 'auto';
+      try {
+        if (await this.setMode(sessionId,method,'auto')) return 'auto';
+      } catch (e) {
+        if (this.failure) throw e;
+      }
+      // A failed or unconfirmed switch may have changed the peer. Restore
+      // Default before the single prompt, even when it was the initial mode.
+    } else if (current.length && current.every(v=>v==='default')) return 'default';
+    if (!await this.setMode(sessionId,'session/set_mode','default'))
+      throw error('无法确认默认权限模式。');
+    return 'default';
+  }
+  async prompt({threadId,text,onApproval,onProgress,onAnswerDelta,hints,onStage,wechat,autoReview,onReview}) {
     const {sessionId,info}=await this.open(threadId);
-    const modes=[info.modes?.currentModeId,info.configOptions?.find(x=>x.id==='mode')?.currentValue]
-      .filter(x=>x!=null);
-    if (!modes.length || modes.some(mode=>mode!=='default')) {
-      const set=await this.request('session/set_mode',{sessionId, modeId:'default'});
-      if ((set.currentModeId ?? set.modeId ?? 'default')!=='default')
-        throw error('无法确认默认权限模式。');
-    }
+    const preferAuto=wechat && autoReview===true;
+    const mode=await this.selectMode(sessionId,info,preferAuto);
+    if (preferAuto) onReview?.(mode==='auto'?'active':'manual');
     // Ignore replayed content and permission requests until our own prompt begins.
-    const turn=this.turn={sessionId,onApproval,onProgress,onAnswerDelta,hints,onStage,wechat,
+    const turn=this.turn={sessionId,mode,onApproval,onProgress,onAnswerDelta,hints,onStage,wechat,
       text:'',active:new Map(),finished:new Set()};
     const prompt=[{type:'text',text}];
     if (hints) prompt.push({type:'text',text:hints.instructions});
@@ -470,12 +515,12 @@ export class Antigravity {
       return id;
     });
   }
-  async run({cwd,threadId,text,onApproval,onProgress,onAnswerDelta,feishuFeedback,wechatFeedback,onStage,onTool,onAnswerReady,signal}) {
+  async run({cwd,threadId,text,onApproval,onProgress,onAnswerDelta,feishuFeedback,wechatFeedback,onStage,onTool,onAnswerReady,signal,autoReview,onReview}) {
     if(!present(text)) throw error('请提供任务内容。');
     const feishu=this.#channel==='feishu',wechat=this.#channel==='wechat';
     const stage=feishu?onStage:wechat&&wechatFeedback?onTool:undefined;
     return this.#withServer(cwd,signal??new AbortController().signal,
-      rpc=>rpc.prompt({threadId,text,onApproval,onProgress,wechat,
+      rpc=>rpc.prompt({threadId,text,onApproval,onProgress,wechat,autoReview,onReview,
         hints:feishu?feishuFeedback:wechat?wechatFeedback:undefined,
         onStage:typeof stage==='function'?stage:undefined,
         onAnswerDelta:feishu&&typeof onAnswerDelta==='function'?onAnswerDelta:undefined})

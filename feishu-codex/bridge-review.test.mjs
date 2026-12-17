@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync,readFileSync,statSync,realpathSync} from 'node:fs';
+import {mkdtempSync,rmSync,readFileSync,statSync,realpathSync,writeFileSync,symlinkSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Bridge,storeState} from './bridge.mjs';
@@ -76,6 +76,63 @@ test('different binding, engine and channel never inherit the preference',async 
     const x=h.create(other);
     assert.equal(x.bridge.autoReview,false);
     if(other.engine||other.channel)assert.equal(x.health().codexAutoReview,undefined);
+    await x.bridge.close();
+  }
+});
+
+test('WeChat Antigravity prefers Auto by default, reports the negotiated mode and keeps opt-out across restarts',async t=>{
+  const h=fixture(t),reviewStore=storeState(join(h.root,'antigravity-review.json'));
+  const create=options=>h.create({engine:'antigravity',reviewStore,...options});
+  const first=create({agent:{async run(a){
+    assert.equal(a.autoReview,true);
+    a.onReview(a.text==='supported'?'active':'manual');
+    return {threadId:'demo',text:'ok'};
+  },async close(){}}});
+  assert.equal(first.health().antigravityReview,'preferred');
+  assert.equal(first.health().codexAutoReview,undefined);
+  await first.send('/帮助');
+  assert.match(first.sent.at(-1),/自动审批/);
+  await first.send('/自动审批 关闭',{senderId:'other@im.wechat'});
+  await first.send('/自动审批 关闭',{kind:'quotedApproval',replyToId:'777'});
+  assert.equal(reviewStore.read(),null);
+  await first.send('unsupported');
+  await first.bridge.job;
+  assert.equal(first.health().antigravityReview,'fallback');
+  await first.send('/自动审批');
+  assert.match(first.sent.at(-1),/Antigravity.*Auto 不可用/);
+  await first.send('supported');
+  await first.bridge.job;
+  assert.equal(first.health().antigravityReview,'active');
+  await first.send('/状态');
+  assert.match(first.sent.at(-1),/最近一轮使用 Auto/);
+  await first.send('/自动审批 关闭');
+  assert.equal(first.health().antigravityReview,'manual');
+  await first.bridge.close();
+  const next=create();
+  await next.send('/切换 2');
+  await next.send('hello');
+  await next.bridge.job;
+  assert.equal(next.calls[0].autoReview,false);
+  await next.send('/自动审批 开启');
+  assert.equal(next.health().antigravityReview,'preferred');
+  assert.equal(h.reviewStore.read(),null);
+  await next.bridge.close();
+  for(const [opts,expected] of [[{},true],[{boundAt:h.boundAt+1},false],[{engine:'codex'},false]]){
+    const x=create(opts);
+    assert.equal(x.bridge.autoReview,expected);
+    await x.bridge.close();
+  }
+});
+
+test('only a missing Antigravity preference selects Auto by default, invalid data falls back to manual',async t=>{
+  const h=fixture(t),path=join(h.root,'antigravity-review.json'),reviewStore=storeState(path);
+  for(const value of ['null','{','{}','{"enabled":true}',undefined]){
+    if(value===undefined){
+      rmSync(path);symlinkSync(join(h.root,'missing'),path);
+    }else writeFileSync(path,value);
+    const x=h.create({engine:'antigravity',reviewStore});
+    assert.equal(x.health().antigravityReview,'manual');
+    assert.match(x.events(),/review_unreadable/);
     await x.bridge.close();
   }
 });

@@ -368,7 +368,23 @@ struct SetupTests {
             readout.codexAutoReview=value
             let decoded=try JSONDecoder().decode(Health.self,from:JSONEncoder().encode(readout))
             precondition(decoded.codexAutoReview==value)
+            precondition(decoded.reviewIndicator(channel:.wechat,engine:.codex)?.active==value)
+            precondition(decoded.reviewIndicator(channel:.wechat,engine:.antigravity)==nil)
         }
+        let modes=[("preferred","待下轮确认"),("active","最近一轮使用 Auto"),
+                   ("manual","Auto 已关闭"),("fallback","Auto 不可用")]
+        for (mode,hint) in modes {
+            readout.antigravityReview=mode
+            readout.codexAutoReview=mode != "active"
+            let decoded=try JSONDecoder().decode(Health.self,from:JSONEncoder().encode(readout))
+            let indicator=decoded.reviewIndicator(channel:.wechat,engine:.antigravity)
+            precondition(indicator?.text.contains(hint)==true && indicator?.active == (mode=="active"))
+            precondition(decoded.reviewIndicator(channel:.wechat,engine:.codex)?.active==readout.codexAutoReview)
+            precondition(decoded.reviewIndicator(channel:.feishu,engine:.antigravity)==nil)
+            precondition(decoded.reviewIndicator(channel:.feishu,engine:.codex)?.active==false)
+        }
+        readout.antigravityReview="unknown"
+        precondition(readout.reviewIndicator(channel:.wechat,engine:.antigravity)==nil)
         m.config=cfg;m.config?.enabled=true;m.enabled=true;m.needsSetup=false
         m.config?.projects=[Project(name:String(repeating:"超长工作区-Workspace",count:12),cwd:project.cwd)]
         m.health.projectIndex=0

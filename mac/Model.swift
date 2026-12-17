@@ -69,6 +69,7 @@ struct Health:Codable,Equatable {
     var engine:Engine?
     var connection="offline", activity="idle", project="", lastEvent="", lastError=""
     var codexAutoReview:Bool?
+    var antigravityReview:String?
     var projectIndex:Int?, projectRequestAt:Int64?, projectRequestOK:Bool?
     var lastMessageAt:Int64 = 0, lastResultAt:Int64 = 0
     var taskText:String? {
@@ -85,7 +86,7 @@ struct Health:Codable,Equatable {
     var canInterrupt:Bool {hasTask && activity != "stopping" && activity != "uploading"}
 }
 let eventText=[
-    "review_enabled":"已开启 Codex 自动审核","review_disabled":"已关闭 Codex 自动审核",
+    "review_enabled":"已设置为优先自动审核","review_disabled":"已关闭自动审核",
     "review_unreadable":"未能读取自动审核设置，使用人工审批",
     "review_active":"本轮使用自动审核","review_manual":"本轮使用人工审批",
     "review_approved":"自动审核已通过","review_denied":"自动审核未通过",
