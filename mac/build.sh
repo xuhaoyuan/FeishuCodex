@@ -1,10 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")"
-dest="${BUILD_DIR:-$(mktemp -d /private/tmp/FeishuCodex.XXXXXXXX)}"
+dest="${BUILD_DIR:-$(mktemp -d /private/tmp/AgentLink.XXXXXXXX)}"
 mkdir -p "$dest"
-appdir="$dest/FeishuCodex.app"
-if [[ -e "$appdir" ]]; then echo "构建目录已有 FeishuCodex.app，请使用空目录" >&2; exit 1; fi
+appdir="$dest/AgentLink.app"
+if [[ -e "$appdir" ]]; then echo "构建目录已有 AgentLink.app，请使用空目录" >&2; exit 1; fi
 app="$appdir/Contents"
 resources="$app/Resources"
 sparkle="$(bash sparkle.sh)"
@@ -13,19 +13,30 @@ ditto --norsrc --noextattr "$sparkle/Sparkle.framework" "$app/Frameworks/Sparkle
 cp -X "$sparkle/LICENSE" "$resources/Licenses/Sparkle.txt"
 cp -X Info.plist "$app/"
 cp -X icon/AppIcon.icns icon/Status.png icon/Status@2x.png AI-SETUP.md "$resources/"
-cp -X ../feishu-codex/{main,bridge,codex,lark}.mjs "$resources/Bridge/"
+cp -X ../feishu-codex/{main,bridge,codex,antigravity,lark,wechat,wechat-main,feedback,inbox,media,progress,voice}.mjs "$resources/Bridge/"
+mkdir -p "$resources/Bridge/vendor/silk-wasm"
+cp -X ../feishu-codex/vendor/silk-wasm/{index.mjs,silk.wasm,LICENSE,LICENSE.SILK,LICENSE.wav-file-decoder,NOTICE.md} "$resources/Bridge/vendor/silk-wasm/"
 for f in "$resources/Bridge/"*.mjs; do node --check "$f"; done
 larkdir="${LARK_DIR:-$(npm root -g)/@larksuite/cli}"
 node -e 'if(require(process.argv[1]).version!=="1.0.0") process.exit(1)' "$larkdir/package.json"
 cp -X "$larkdir/LICENSE" "$resources/Licenses/lark-cli.txt"
+chmod 644 "$resources/Licenses/lark-cli.txt"
 cp -X "$larkdir/bin/lark-cli" "$app/Helpers/lark-cli"
 chmod 755 "$app/Helpers/lark-cli"
 swiftc -swift-version 5 -target arm64-apple-macosx13.0 -module-cache-path ../swift-cache -O -whole-module-optimization \
   -F "$sparkle" -framework Sparkle -Xlinker -rpath -Xlinker '@executable_path/../Frameworks' \
-  App.swift Model.swift Doctor.swift Authorize.swift Setup.swift Views.swift -o "$app/MacOS/FeishuCodex"
+  App.swift Model.swift WeChatModel.swift WeChatView.swift WeChatAuth.swift Doctor.swift Authorize.swift Setup.swift Channels.swift ChannelSettings.swift Views.swift -o "$app/MacOS/AgentLink"
 plutil -lint "$app/Info.plist"
 codesign --force --sign - --identifier local.feishu.codex.lark "$app/Helpers/lark-cli"
-codesign --force --sign - "$appdir"
+if [[ -n "${AGENTLINK_LOCAL_CERT_SHA1:-}" ]]; then
+  [[ "$AGENTLINK_LOCAL_CERT_SHA1" =~ ^[0-9a-fA-F]{40}$ ]] || { echo "Invalid signing certificate fingerprint" >&2; exit 1; }
+  req='identifier "local.feishu.codex.mac" and certificate leaf = H"'"$AGENTLINK_LOCAL_CERT_SHA1"'"'
+  codesign --force --sign "$AGENTLINK_LOCAL_CERT_SHA1" --keychain "$HOME/Library/Keychains/login.keychain-db" \
+    --timestamp=none "-r=designated => $req" "$appdir"
+  codesign --verify --strict "-R=$req" "$appdir"
+else
+  codesign --force --sign - "$appdir"
+fi
 codesign --verify --deep --strict --verbose=2 "$appdir"
 "$app/Helpers/lark-cli" --version
 du -sh "$appdir"

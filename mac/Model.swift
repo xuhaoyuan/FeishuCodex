@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import SwiftUI
+import Combine
 import Darwin
 
 let fm = FileManager.default
@@ -12,6 +13,7 @@ let bundle = Bundle.main
 let appVersion = bundle.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "1.0"
 let time: () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }
 let codexLink = URL(string:"https://developers.openai.com/codex/cli/")!
+let agyLink = URL(string:"https://antigravity.google/download/?os=macos")!
 let feishuLink = URL(string:"https://open.feishu.cn/app")!
 let iso = ISO8601DateFormatter()
 func file(_ n:String) -> URL {store.appendingPathComponent(n)}
@@ -33,6 +35,22 @@ struct Project: Codable, Identifiable, Equatable {
     var id:String {cwd}
     var display:String {(cwd as NSString).abbreviatingWithTildeInPath}
 }
+enum Engine:String,Codable,CaseIterable,Identifiable {
+    case codex, antigravity
+    var id:String { rawValue }
+    var title:String { self == .codex ? "Codex" : "Antigravity" }
+}
+struct Bindings: Codable {
+    var feishu: Engine
+}
+// Only the absence of bindings denotes pre-AgentLink data. Never silently pick
+// another engine on malformed or unsupported routes.
+extension KeyedDecodingContainer {
+    func decode(_ type:Bindings.Type, forKey key:Key) throws -> Bindings {
+        guard contains(key) else {return Bindings(feishu:.codex)}
+        return try Bindings(from:superDecoder(forKey:key))
+    }
+}
 struct Config:Codable {
     var owner:String
     var appId:String
@@ -41,45 +59,110 @@ struct Config:Codable {
     var projects:[Project]
     var node:String?
     var enabled:Bool?
+    var agy:String?
+    var bindings=Bindings(feishu:.codex)
+    var paths: Paths {Paths(node:node ?? "",codex:codex,lark:lark,agy:agy ?? "")}
 }
 struct Health:Codable,Equatable {
     var pid:Int32 = 0
     var updatedAt:Int64 = 0
+    var engine:Engine?
     var connection="offline", activity="idle", project="", lastEvent="", lastError=""
+    var codexAutoReview:Bool?
+    var projectIndex:Int?, projectRequestAt:Int64?, projectRequestOK:Bool?
     var lastMessageAt:Int64 = 0, lastResultAt:Int64 = 0
+    var taskText:String? {
+        switch activity {
+        case "idle":return nil
+        case "retrying":return "Codex 正在重连"
+        case "approval":return "等待审批"
+        case "stopping":return "中断中"
+        case "uploading":return "上传中"
+        default:return "执行中"
+        }
+    }
+    var hasTask:Bool {activity != "idle"}
+    var canInterrupt:Bool {hasTask && activity != "stopping" && activity != "uploading"}
 }
 let eventText=[
+    "review_enabled":"已开启 Codex 自动审核","review_disabled":"已关闭 Codex 自动审核",
+    "review_unreadable":"未能读取自动审核设置，使用人工审批",
+    "review_active":"本轮使用自动审核","review_manual":"本轮使用人工审批",
+    "review_approved":"自动审核已通过","review_denied":"自动审核未通过",
+    "review_timed_out":"自动审核超时","review_aborted":"自动审核已中止",
+    "followup_accepted":"已将补充消息交给当前任务","followup_deferred":"补充消息将在本轮结束后处理",
+    "followup_started":"开始处理补充消息","followup_uncertain":"暂时无法确认补充消息的处理状态",
+    "inbox_error":"附件接收失败","feedback_unavailable":"未能确认进度消息发送成功",
+    "progress_unavailable":"微信暂时无法显示工具进度",
+    "wechat_quote_matched":"已核对审批引用","wechat_quote_mismatch":"审批引用与当前请求不匹配",
+    "wechat_approval_no_receipt":"微信未返回审批消息编号，请使用备用口令",
+    "codex_retry":"Codex 正在重连","result_recalled":"已按请求取回上次回复",
+    "workspace_busy":"工作区正由另一个渠道使用",
+    "section_failed":"会话未能自动归入 Codex 分区，任务结果已保留",
+    "thread_forked":"已从最后完成的一轮分支续聊，原记录保留",
+    "manual_fork":"已切换到新建的 Antigravity CLI 分支",
+    "wechat_connected":"微信连接就绪","wechat_retry":"微信网络中断，正在重连",
+    "wechat_error":"微信连接异常，请检查网络或授权","wechat_expired":"微信授权已过期，请重新扫码",
     "starting":"正在连接飞书", "ready":"飞书连接就绪", "lark_ws_connected":"长连接已建立",
     "stopping":"服务已停止","restart_requested":"连接中断，准备重连","owner_message":"收到本人私聊",
-    "reply_sent":"已发送回复","turn_start":"开始处理任务","turn_completed":"Codex 已完成任务",
-    "turn_cancelled":"已中断任务","result_delivered":"结果已送达","thread_new":"已切换至新对话",
+    "reply_sent":"已发送回复","turn_start":"开始处理任务","turn_completed":"任务已完成",
+    "turn_cancelled":"已中断任务","result_delivered":"结果已提交飞书","thread_new":"已切换至新对话",
     "project_changed":"工作区已切换","project_reset":"已恢复默认工作区","thread_selected":"已选择对话",
     "approval_requested":"等待飞书审批","approval_granted":"已批准一次操作","approval_denied":"操作未获批准",
     "test_requested":"等待模拟审批","test_approved":"模拟审批已批准","test_declined":"模拟审批未通过",
     "card_failed":"审批卡片未送达，操作已拒绝","card_update_failed":"卡片状态未能更新，原卡片已失效",
     "file_sent":"已发送文件","uploading":"正在上传","stop_requested":"已请求中断",
-    "writer_busy":"会话被其他窗口占用。可在飞书发 /新建，或释放后重试。",
-    "turn_error":"Codex 任务失败，请查看飞书回复","route_error":"消息处理失败","send_error":"回复发送失败",
+    "writer_busy":"会话占用中，未能安全分支。请等待或发 /新建。",
+    "turn_error":"任务失败，请查看飞书回复","route_error":"消息处理失败","send_error":"回复发送失败",
     "file_error":"文件发送失败","lark_identity_mismatch":"飞书身份已变化，请重新绑定",
     "lark_ws_locked":"已有进程正在订阅此应用","lark_ws_timeout":"连接飞书超时",
     "lark_ws_disconnected":"飞书已断开","lark_ws_closed":"长连接已关闭",
     "startup_error":"服务未能启动，请检查连接设置"
 ]
+func activityText(_ code:String,wechat:Bool)->String? {
+    guard let text=eventText[code] else{return nil}
+    guard wechat else{return text}
+    switch code {
+    case "reply_sent":return "回复已提交微信"
+    case "result_delivered":return "结果已提交微信"
+    case "result_recalled":return "上次回复已提交微信"
+    default:return text.replacingOccurrences(of:"飞书",with:"微信")
+    }
+}
 struct Activity:Identifiable {let id:Int; let hour:String;let code:String;let text:String}
-struct Paths:Equatable {var node="",codex="",lark=""}
-func readEvents()->[Activity]{
-    guard let f=try? FileHandle(forReadingFrom:file("service.log")) else{return []}
+struct Paths:Equatable {var node="",codex="",lark="",agy=""}
+enum AppLocation {
+    static let validPaths = ["/Applications", home.appendingPathComponent("Applications").path].flatMap { dir in
+        ["AgentLink","FeishuCodex"].map { dir + "/" + $0 + ".app" }
+    }
+    static func larkPath(_ old:String,bundlePath:String) -> String {
+        let suffix="/Contents/Helpers/lark-cli"
+        guard validPaths.contains(bundlePath), validPaths.contains(where: {old == $0 + suffix}) else {return old}
+        return bundlePath + suffix
+    }
+    static func shouldUpdateLogin(_ item:[String:Any],bundlePath:String) -> Bool {
+        guard item["Label"] as? String == "local.feishu.codex.menu",
+              item["RunAtLoad"] as? Bool == true,
+              let args=item["ProgramArguments"] as? [String], args.count==5,
+              args==["/usr/bin/open","-gj",args[2],"--args","--login"],
+              validPaths.contains(args[2]), validPaths.contains(bundlePath) else {return false}
+        return args[2] != bundlePath
+    }
+}
+func readEvents(_ log:URL=file("service.log"),wechat:Bool=false)->[Activity]{
+    guard let f=try? FileHandle(forReadingFrom:log) else{return []}
     defer{try? f.close()}
     if let n=try? f.seekToEnd(){try? f.seek(toOffset:n>5000 ? n-5000:0)}
     guard let data=try? f.readToEnd() else{return []}
-    let format=DateFormatter();format.dateFormat="HH:mm:ss"
+    let format=DateFormatter();format.dateFormat="MM-dd HH:mm:ss"
     let parser=ISO8601DateFormatter();parser.formatOptions=[.withInternetDateTime,.withFractionalSeconds]
-    return String(decoding:data,as:UTF8.self).split(separator:"\n").reversed().compactMap{ line -> (String,String)? in
+    return String(decoding:data,as:UTF8.self).split(separator:"\n").reversed().compactMap{ line -> (String,String,String)? in
         let parts=line.split(separator:" ")
         guard parts.count==2, let date=parser.date(from:String(parts[0])),
-            eventText[String(parts[1])] != nil, !["lark_ws_connected","reply_sent"].contains(String(parts[1])) else{return nil}
-        return (format.string(from:date),String(parts[1]))
-    }.prefix(12).enumerated().map{Activity(id:$0.offset,hour:$0.element.0,code:$0.element.1,text:eventText[$0.element.1]!)}
+            !["lark_ws_connected","reply_sent"].contains(String(parts[1])),
+            let text=activityText(String(parts[1]),wechat:wechat) else{return nil}
+        return (format.string(from:date),String(parts[1]),text)
+    }.prefix(12).enumerated().map{Activity(id:$0.offset,hour:$0.element.0,code:$0.element.1,text:$0.element.2)}
 }
 func browse(_ path:URL){NSWorkspace.shared.activateFileViewerSelecting([path])}
 func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
@@ -89,7 +172,26 @@ func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
     return a.runModal() == .alertFirstButtonReturn
 }
 @MainActor final class Model:ObservableObject {
+    let wx=WeChatModel()
+    private var wxUpdates:AnyCancellable?
+    var anyBusy:Bool {busy || wx.busy}
+    var channelBusy:Bool {anyBusy || changing || wx.locked || selection != nil}
+    var connected:Bool {workerOnline || wx.online}
+    var appLabel:String {
+        if anyBusy {return busy ? activity:wx.label}
+        if workerOnline && wx.online {return "双渠道在线"}
+        if workerOnline {return "飞书在线"}
+        if wx.online {return "微信在线"}
+        if shownChannels.isEmpty {return "未启用"}
+        if shownChannels == [.wechat] {return wx.label}
+        return label
+    }
     @Published var tab=0
+    @Published var detail:ChannelSection = .connection
+    @Published var selection:ProjectSelection?
+    @Published var selectionMessage=""
+    @Published var selectionChannel:Channel?
+    @Published var selectionFailed=false
     @Published var health=Health()
     @Published var events:[Activity]=[]
     @Published var projects:[Project]=[]
@@ -99,15 +201,30 @@ func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
     @Published var enabled=false
     @Published var login=false
     @Published var paths=Paths()
+    @Published var engine:Engine = .codex
+    @Published private var verifiedEngine:Engine?
+    var activeEngine:Engine {config?.bindings.feishu ?? engine}
+    var engineReady:Bool {verifiedEngine == activeEngine || (report.engine == activeEngine && report.ready)}
+    var engineDirty:Bool {engine != activeEngine}
+    func applyEngine(_ e:Engine){
+        guard !isLocked,!busy,!terminating else{return}
+        engine=e
+        guard let cfg=config else {tab=2; return}
+        guard cfg.bindings.feishu != e else {return}
+        paths=cfg.paths
+        check(activate:cfg.enabled==true,apply:true,preservePause:true)
+    }
     @Published var issue=""
     @Published var info=""
     @Published var authState=""
+    @Published var agyAuthorizing=false
     @Published var needsSetup=false
     @Published var copiedSetup=false
     @Published var autoUpdates=false
     var setAutomaticChecks:(Bool)->Void = {_ in}
     var checkUpdates:()->Void = {}
     var setupInProgress=false
+    var showWechat:()->Void = {}
     var showSetup:()->Void = {}
     var config:Config?
     var worker:Process?
@@ -118,17 +235,9 @@ func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
     var timer:Timer?
     var terminating=false
     var workerOnline:Bool {health.connection=="online" && worker?.isRunning==true && time()-health.updatedAt<45000}
-    var busy:Bool {workerOnline && health.activity != "idle"}
+    var busy:Bool {workerOnline && health.hasTask}
     var liveName:String {health.project.isEmpty ? projects.first?.name ?? "尚未选择" : health.project}
-    var activity:String {
-        switch health.activity{
-        case "running":return "执行中"
-        case "approval":return "等待审批"
-        case "stopping":return "中断中"
-        case "uploading":return "上传中"
-        default:return workerOnline ? "空闲":"未运行"
-        }
-    }
+    var activity:String {health.taskText ?? (workerOnline ? "空闲":"未运行")}
     var label:String {
         if workerOnline {return busy ? activity : "已连接"}
         if changing {return "切换中"}
@@ -141,23 +250,34 @@ func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
     var recent:String {events.first.map{$0.hour+"  "+$0.text} ?? "暂无活动"}
     var problem:String {
         if !issue.isEmpty {return issue}
-        if !health.lastError.isEmpty {return eventText[health.lastError] ?? "连接异常，请检查飞书与 Codex"}
+        if !health.lastError.isEmpty {return eventText[health.lastError] ?? "连接异常，请检查飞书与智能体"}
         return ""
     }
     init(){
         config=decode(file("settings.json"),Config.self)
-        projects=config?.projects ?? [Project(name:"飞书工作区",cwd:home.appendingPathComponent("Projects/FeishuWorkspace").path)]
+        projects=config?.projects ?? wx.profile?.projects ?? [Project(name:"飞书工作区",cwd:home.appendingPathComponent("Projects/FeishuWorkspace").path)]
         if projects.isEmpty {projects=[Project(name:"飞书工作区",cwd:home.appendingPathComponent("Projects/FeishuWorkspace").path)]}
-        if let cfg=config {paths=Paths(node:cfg.node ?? "",codex:cfg.codex,lark:cfg.lark)}
+        if var cfg=config {
+            cfg.lark=AppLocation.larkPath(cfg.lark,bundlePath:bundle.bundleURL.path)
+            config=cfg; paths=cfg.paths; engine=cfg.bindings.feishu
+        }
         needsSetup=config==nil
-        tab=needsSetup ? 2:0
+        tab=0
+        wxUpdates=wx.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         login=fm.fileExists(atPath:userAgent.path)
         events=readEvents()
     }
     func begin(){
+        if login, let contents=try? Data(contentsOf:userAgent),
+           let item=try? PropertyListSerialization.propertyList(from:contents,format:nil) as? [String:Any],
+           AppLocation.shouldUpdateLogin(item,bundlePath:bundle.bundleURL.path) {
+            setLogin(true)
+        }
         timer=Timer.scheduledTimer(withTimeInterval:1,repeats:true){[weak self] _ in
             Task{@MainActor in self?.tick()}
         }
+        wx.begin(paths:paths,projects:projects)
+        if config==nil && wx.bound {return}
         if fm.fileExists(atPath:oldAgent.path) {
             issue="检测到旧版后台仍已安装。为避免重复监听，尚未启动新连接。"
             return
@@ -166,32 +286,49 @@ func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
         check(activate:config?.enabled==true)
     }
     func tick(){
+        wx.tick()
         if let p=worker,p.isRunning,let h=decode(file("health.json"),Health.self),h.pid==p.processIdentifier {
             if h != health {
                 health=h;events=readEvents()
-                if h.connection=="online" {issue="";nextTry=nil}
+                if h.connection=="online" {
+                    if issue=="服务心跳中断，请尝试重启连接" {issue=""}
+                    nextTry=nil
+                }
             }
             if time()-h.updatedAt>45000 && h.connection=="online" {issue="服务心跳中断，请尝试重启连接"}
         }
         if let when=nextTry, Date()>=when,worker==nil,enabled,!terminating,!checking,!changing {
             nextTry=nil;check(activate:true)
         }
+        reconcileProject()
         handleSetupRequest()
         refresh()
     }
-    func check(activate:Bool=false,apply:Bool=false,assist:Bool=false){
-        guard !checking,!changing else{return}
-        let target=paths
+    func check(activate:Bool=false,apply:Bool=false,assist:Bool=false,preservePause:Bool=false){
+        guard !checking,!changing,!terminating else{return}
+        // A reconnect or resume must use the saved binding, never an unsaved selection.
+        let saved=activate && !apply ? config:nil
+        let restoring=saved != nil
+        let selected=saved?.bindings.feishu ?? engine
+        let target=saved?.paths ?? paths
+        let keepDraft=restoring && (engineDirty || paths != target)
         checking=true;issue="";info=""
         DispatchQueue.global(qos:.userInitiated).async {
-            let result=Doctor.inspect(node:target.node,codex:target.codex,lark:target.lark,verify:true)
+            let result=Doctor.inspect(node:target.node,codex:target.codex,lark:target.lark,verify:true,agy:target.agy,engine:selected)
             DispatchQueue.main.async {
                 self.checking=false
                 guard !self.terminating else{return}
                 self.report=result
-                self.paths=Paths(node:result.node,codex:result.codex,lark:result.lark)
-                guard result.issues.isEmpty,result.codexReady,result.feishuReady,!result.owner.isEmpty,!result.appId.isEmpty else{
-                    self.issue=result.issues.first ?? "请完成飞书与 Codex 登录。"
+                if !keepDraft {
+                    self.paths=Paths(node:result.node.isEmpty ? target.node : result.node,
+                                     codex:result.codex.isEmpty ? target.codex : result.codex,
+                                     lark:result.lark.isEmpty ? target.lark : result.lark,
+                                     agy:result.agy.isEmpty ? target.agy : result.agy)
+                }
+                if selected==self.activeEngine && !keepDraft {self.verifiedEngine=result.ready ? selected:nil}
+                guard result.issues.isEmpty,result.ready,result.feishuReady,!result.owner.isEmpty,!result.appId.isEmpty else{
+                    self.issue=result.issues.first ?? "请完成飞书与智能体登录。"
+                    if preservePause && self.tab != 4 {self.navigate(2)}
                     self.needsSetup=self.config==nil
                     if assist {self.advanceSetup(result);return}
                     if activate && !apply && self.config?.enabled==true {
@@ -201,7 +338,7 @@ func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
                     return
                 }
                 let changed=self.config.map{$0.owner != result.owner || $0.appId != result.appId} ?? false
-                if changed && !apply {
+                if changed && (!apply || preservePause) {
                     self.issue="当前飞书账号与之前绑定的账号不同，请确认后重新连接。"
                     if self.worker==nil {self.enabled=false;self.nextTry=nil}
                     self.needsSetup=true;return
@@ -213,25 +350,32 @@ func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
                 if assist && self.config != nil {return}
                 guard !self.busy else {self.issue="请等待当前任务完成再应用设置。";return}
                 if changed {
-                    guard confirm("改绑当前飞书账号？","将解除原账号的访问权限，并清空项目列表和对话关联。项目文件和 Codex 历史不会删除。","更换账号") else{return}
+                    guard confirm("改绑当前飞书账号？","将解除原账号的访问权限，并清空项目列表和对话关联。项目文件和智能体历史不会删除。","更换账号") else{return}
                 }else if self.config==nil {
                     let who=result.name.isEmpty ? "用户尾号 "+String(result.owner.suffix(6)) : result.name
-                    guard confirm("允许本人从飞书发起任务？","\(who) · 应用尾号 \(result.appId.suffix(6))\n仅接受本人的私聊。Codex 可在选定的工作区修改文件和执行命令。请核对账号后确认。","绑定并启动") else{return}
+                    guard confirm("允许本人从飞书发起任务？","\(who) · 应用尾号 \(result.appId.suffix(6))\n仅接受本人的私聊。\(selected.title) 可在选定的工作区修改文件和执行命令。请核对账号后确认。","绑定并启动") else{return}
                     guard !self.damagedConfig,FeishuSetup.inspect(FeishuSetup.target) == .bound else{
                         self.issue="本机配置已变更，请重新检查连接。";return
                     }
                 }
-                self.apply(result,reset:changed)
+                if !restoring && self.engine != selected {self.issue="选择已变化，请重新检查。";return}
+                self.apply(result,reset:changed,enabled:!preservePause || activate,keepDraft:keepDraft)
             }
         }
     }
-    func apply(_ result:Report,reset:Bool=false){
+    func apply(_ result:Report,reset:Bool=false,enabled:Bool=true,keepDraft:Bool=false){
         let list=reset ? [Project(name:"飞书工作区",cwd:home.appendingPathComponent("Projects/FeishuWorkspace").path)]:projects
-        let cfg=Config(owner:result.owner,appId:result.appId,codex:result.codex,lark:result.lark,projects:list,node:result.node,enabled:true)
-        reconfigure(cfg,reset:reset)
+        let cfg=Config(owner:result.owner,appId:result.appId,
+                       codex:result.codex.isEmpty ? config?.codex ?? "" : result.codex,
+                       lark:result.lark,projects:list,node:result.node,enabled:enabled,
+                       agy:result.agy.isEmpty ? config?.agy : result.agy,bindings:Bindings(feishu:result.engine))
+        reconfigure(cfg,reset:reset,verified:result.engine,keepDraft:keepDraft)
     }
-    func reconfigure(_ cfg:Config,reset:Bool=false){
-        guard !busy,!changing,!terminating else{issue="请先等待任务结束。";return}
+    func reconfigure(_ cfg:Config,reset:Bool=false,verified:Engine?=nil,keepDraft:Bool=false){
+        // A task might have arrived while login and permissions were being checked.
+        if let p=worker, p.isRunning, let latest=decode(file("health.json"),Health.self),
+           latest.pid==p.processIdentifier {health=latest}
+        guard !busy,!changing,!terminating,(cfg.projects==projects || (!wx.busy && !wx.locked)) else{issue="请先等待任务结束。";return}
         do {
             try secureDir(store)
             if let p=cfg.projects.first, p.cwd==home.appendingPathComponent("Projects/FeishuWorkspace").path {
@@ -243,8 +387,14 @@ func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
                 do{
                     if reset && fm.fileExists(atPath:file("state.json").path){try fm.removeItem(at:file("state.json"))}
                     try write(cfg,file("settings.json"))
+                    let updatedProjects=self.projects != cfg.projects
                     self.config=cfg;self.projects=cfg.projects;self.needsSetup=false;self.changing=false
+                    if let verified {
+                        self.verifiedEngine=verified
+                        if !keepDraft {self.engine=verified;self.paths=cfg.paths}
+                    }
                     self.issue="";self.enabled=cfg.enabled==true
+                    if updatedProjects {self.wx.syncProjects(cfg.projects)}
                     if self.enabled {self.start()}
                 }catch{self.changing=false;self.issue="无法更新本机配置，请检查目录权限。"}
             }
@@ -272,8 +422,9 @@ func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
         p.executableURL=URL(fileURLWithPath:node)
         p.arguments=[bundle.resourceURL!.appendingPathComponent("Bridge/main.mjs").path]
         p.currentDirectoryURL=store
-        let search=([node,cfg.codex,cfg.lark].map{URL(fileURLWithPath:$0).deletingLastPathComponent().path}+["/opt/homebrew/bin","/usr/local/bin","/usr/bin","/bin","/usr/sbin","/sbin"]).joined(separator:":")
-        p.environment=["PATH":search,"USER":NSUserName(),"LOGNAME":NSUserName(),"HOME":home.path,"LANG":"zh_CN.UTF-8","TMPDIR":NSTemporaryDirectory(),"SHELL":"/bin/zsh","FEISHU_CODEX_HOME":store.path,"FEISHU_CODEX_PARENT":String(getpid())]
+        let selected=cfg.bindings.feishu == .codex ? cfg.codex : cfg.agy ?? ""
+        let search=([node,selected,cfg.lark].filter{!$0.isEmpty}.map{URL(fileURLWithPath:$0).deletingLastPathComponent().path}+["/opt/homebrew/bin","/usr/local/bin","/usr/bin","/bin","/usr/sbin","/sbin"]).joined(separator:":")
+        p.environment=["PATH":search,"USER":NSUserName(),"LOGNAME":NSUserName(),"HOME":home.path,"LANG":"zh_CN.UTF-8","TMPDIR":NSTemporaryDirectory(),"SHELL":"/bin/zsh","FEISHU_CODEX_HOME":store.path,"AGENTLINK_LOCK_DIR":file("locks").path,"FEISHU_CODEX_PARENT":String(getpid())]
         p.standardInput=FileHandle.nullDevice;p.standardOutput=FileHandle.nullDevice;p.standardError=FileHandle.nullDevice
         p.terminationHandler={ [weak self] proc in DispatchQueue.main.async{self?.ended(proc)} }
         do{
@@ -292,7 +443,7 @@ func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
         }
     }
     func interrupt(){
-        guard busy,health.activity != "uploading",health.activity != "stopping" else{return}
+        guard busy,health.canInterrupt else{return}
         do{try write(["pid":Int64(health.pid),"at":time()],file("stop-request.json"))}
         catch{issue="中断请求发送失败"}
     }
@@ -307,7 +458,7 @@ func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
         }catch{issue="无法更新登录项。请检查系统设置中的登录项。"}
     }
     func addProject(){
-        guard !busy,!changing,!checking else{return}
+        guard !channelBusy,!checking else{return}
         let panel=NSOpenPanel();panel.canChooseDirectories=true;panel.canChooseFiles=false;panel.allowsMultipleSelection=true
         panel.prompt="添加工作区"
         guard panel.runModal() == .OK else{return}
@@ -322,15 +473,15 @@ func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
             while list.contains(where:{$0.name.lowercased()==title.lowercased()}){title=name+" (\(count))";count+=1}
             list.append(Project(name:title,cwd:path.path))
         }
-        if var c=config {c.projects=list;reconfigure(c)} else {projects=list}
+        if var c=config {c.projects=list;reconfigure(c)} else {projects=list;wx.syncProjects(list)}
     }
     func remove(_ project:Project){
-        guard !busy,!changing,!checking,project.id != projects.first?.id,confirm("从清单移除「\(project.name)」？","此操作只修改可选工作区，不会删除项目文件。","移除") else{return}
+        guard !channelBusy,!checking,project.id != projects.first?.id,confirm("从清单移除「\(project.name)」？","两个渠道的清单都会移除这个项目。使用该项目的渠道会切回默认工作区，磁盘上的文件会保留。","移除") else{return}
         var list=projects;list.removeAll{$0.id==project.id}
-        if var c=config {c.projects=list;reconfigure(c)} else {projects=list}
+        if var c=config {c.projects=list;reconfigure(c)} else {projects=list;wx.syncProjects(list)}
     }
     func shutdown(){
-        terminating=true;timer?.invalidate();authProcess?.terminate()
+        terminating=true;timer?.invalidate();authProcess?.terminate();wx.shutdown()
         if let p=worker,p.isRunning {
             p.terminate()
             for _ in 0..<60 {if !p.isRunning{break};Thread.sleep(forTimeInterval:0.1)}

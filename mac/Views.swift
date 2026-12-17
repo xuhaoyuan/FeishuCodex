@@ -9,7 +9,13 @@ extension Model{
         return !problem.isEmpty ? .orange : .secondary
     }
     var person:String { report.name.isEmpty ? (config==nil ? "未绑定" : "本人") : report.name }
-    var isLocked:Bool{checking || changing || !authState.isEmpty}
+    var isLocked:Bool{checking || changing || !authState.isEmpty || agyAuthorizing}
+    var engineStatus:String {
+        if config == nil {return "待配置"}
+        if changing {return "切换中"}
+        if checking && !engineDirty {return "检测中"}
+        return engineReady ? "已登录" : "待检查"
+    }
 }
 struct Panel<Content:View>:View{
     @ViewBuilder var content:()->Content
@@ -33,348 +39,578 @@ struct Dot:View{
         Circle().fill(color).frame(width:9,height:9).padding(4).background(Circle().fill(color.opacity(0.14)))
     }
 }
-struct ServiceButton:View{
-    @ObservedObject var m:Model
-    var body:some View{
-        if m.busy {
-            Button(action:{m.interrupt()}){Label(m.health.activity=="approval" ? "拒绝并中断":"中断任务",systemImage:"stop.fill")}
-                .disabled(["stopping","uploading"].contains(m.health.activity))
-        }else if m.enabled {
-            Button(action:{m.stop()}){Label("暂停服务",systemImage:"pause.fill")}.disabled(m.changing || m.checking)
-        }else if m.needsSetup {
-            Button("配置连接"){m.tab=2}.buttonStyle(.borderedProminent)
-        }else{
-            Button(action:{m.check(activate:true)}){Label("启动服务",systemImage:"play.fill")}.buttonStyle(.borderedProminent).disabled(m.isLocked)
+// The popover and both connection panes use the same label and action.
+enum ServiceAction:Equatable {
+    case pause, start, interrupt, rejectAndStop, stopping, uploading
+
+    init(enabled:Bool,busy:Bool,health:Health) {
+        if !busy { self = enabled ? .pause : .start;return }
+        switch health.activity {
+        case "approval":self = .rejectAndStop
+        case "stopping":self = .stopping
+        case "uploading":self = .uploading
+        default:self = .interrupt
+        }
+    }
+    var symbol:String {
+        switch self {
+        case .pause:return "pause.fill"
+        case .start:return "play.fill"
+        case .interrupt,.rejectAndStop:return "stop.fill"
+        case .stopping:return "hourglass"
+        case .uploading:return "arrow.up.circle"
+        }
+    }
+    func title(_ channel:Channel)->String {
+        switch self {
+        case .pause:return "暂停"+channel.title
+        case .start:return "启动"+channel.title
+        case .interrupt:return "中断任务"
+        case .rejectAndStop:return "拒绝并中断"
+        case .stopping:return "中断中"
+        case .uploading:return "上传中"
         }
     }
 }
-struct WindowRoot:View {
+
+struct ServiceButton:View {
     @ObservedObject var m:Model
-    var body:some View{
-        VStack(spacing:0) {
-            HStack(spacing:8){
-                Image(nsImage:NSApp.applicationIconImage).resizable().frame(width:38,height:38)
-                Text("FeishuCodex").font(.system(size:17,weight:.semibold,design:.rounded))
-                Spacer()
-                Picker("页面",selection:$m.tab) {
-                    Text("概览").tag(0);Text("工作区").tag(1);Text("设置").tag(2)
-                }.labelsHidden().pickerStyle(.segmented).frame(width:250)
-                Spacer()
-                Button{m.check()}label:{Label(m.checking ? "正在检测":"检查连接",systemImage:"arrow.clockwise")}.disabled(m.isLocked || m.busy)
-                  .frame(width:154,alignment:.trailing)
-            }.padding(.horizontal,24).padding(.top,6).padding(.bottom,16)
-            Divider()
-            Group {
-                switch m.tab{
-                case 1:ProjectsPane(m:m)
-                case 2:ConfigPane(m:m)
-                default:Overview(m:m)
-                }
-            }.frame(maxWidth:.infinity,maxHeight:.infinity)
-            Divider()
-            HStack {
-                Image(systemName:"lock.shield").foregroundColor(.secondary)
-                Text("仅本人私聊").foregroundColor(.secondary)
-                Spacer()
-                Text("登录 Mac 后自动启动")
-                Toggle("",isOn:Binding(get:{m.login},set:{m.setLogin($0)})).toggleStyle(.switch).controlSize(.small).labelsHidden()
-            }.font(.system(size:12)).padding(.horizontal,26).frame(height:45)
-        }.background(Color(nsColor:.windowBackgroundColor)).frame(minWidth:760,idealWidth:800,minHeight:555,idealHeight:575)
+    let channel:Channel
+    private var wechat:Bool {channel == .wechat}
+    private var busy:Bool {wechat ? m.wx.busy:m.busy}
+    private var action:ServiceAction {
+        ServiceAction(enabled:wechat ? m.wx.enabled:m.enabled,busy:busy,health:m.heartbeat(channel))
+    }
+    private var disabled:Bool {
+        if busy {return !m.heartbeat(channel).canInterrupt || (wechat && m.wx.locked)}
+        return (wechat ? m.wx.locked:m.isLocked) || m.selection?.channel==channel
+    }
+    private func perform(_ requested:ServiceAction) {
+        guard requested==action,!disabled else{return}
+        switch requested {
+        case .pause:if wechat {m.wx.pause()}else{m.stop()}
+        case .start:if wechat {m.wx.check(.resume,projects:m.projects)}else{m.check(activate:true)}
+        case .interrupt,.rejectAndStop:if wechat {m.wx.interrupt()}else{m.interrupt()}
+        case .stopping,.uploading:break
+        }
+    }
+    var body:some View {
+        let item=action
+        let control=Button{perform(item)}label:{
+            Label(item.title(channel),systemImage:item.symbol).labelStyle(.titleAndIcon)
+        }.disabled(disabled).fixedSize(horizontal:true,vertical:false)
+            .accessibilityIdentifier("service."+String(channel.id))
+        if item == .start {control.buttonStyle(.borderedProminent)}
+        else {control.buttonStyle(.bordered)}
     }
 }
-struct Overview:View {
+
+struct WindowRoot:View {
     @ObservedObject var m:Model
-    func item(_ image:String,_ color:Color,_ name:String,_ text:String)->some View{
-        HStack(spacing:11){
-            Mark(icon:image,tint:color,size:34)
-            VStack(alignment:.leading,spacing:4){
-                Text(name).font(.system(size:12)).foregroundColor(.secondary)
-                Text(text).font(.system(size:14,weight:.medium)).lineLimit(1).truncationMode(.middle).help(text)
+    var channel:Channel? {Channel(rawValue:m.tab)}
+    var body:some View{
+        VStack(spacing:0) {
+            if let c=channel {
+                header(c)
+                Divider()
+                Group {
+                    switch m.detail {
+                    case .connection:
+                        if c == .wechat {WeChatPane(m:m)} else {ConfigPane(m:m)}
+                    case .workspace:ProjectsPane(m:m,channel:c)
+                    case .history:ChannelActivity(m:m,channel:c)
+                    }
+                }.id(c).frame(maxWidth:.infinity,maxHeight:.infinity)
+            }else if m.tab==4 {
+                header(nil)
+                Divider()
+                GlobalSettings(m:m)
+            }else{Dashboard(m:m)}
+        }.background(Color(nsColor:.windowBackgroundColor))
+        .frame(minWidth:760,idealWidth:798,minHeight:555,idealHeight:577)
+    }
+    private func header(_ c:Channel?) -> some View {
+        HStack(spacing:14) {
+            back
+            HStack(spacing:8) {
+                Mark(icon:c?.symbol ?? "gearshape.fill",tint:c?.tint ?? .secondary,size:34)
+                Text(c?.title ?? "全局设置").font(.system(size:17,weight:.semibold))
             }
-            Spacer(minLength:0)
+            Spacer()
+            if let c {
+                Button {
+                    if c == .wechat {m.wx.check(projects:m.projects)}else{m.check()}
+                } label:{
+                    Label(c == .wechat ? "检查微信环境":"检查飞书连接",systemImage:"arrow.clockwise")
+                }.buttonStyle(.bordered).controlSize(.large)
+                    .disabled(c == .wechat ? m.wx.locked || m.wx.busy:m.isLocked || m.busy)
+            }
+        }
+        .frame(minHeight:38)
+        .overlay {
+            if c != nil {
+                Picker("渠道页面",selection:$m.detail) {
+                    ForEach(ChannelSection.allCases){section in Text(section.rawValue).tag(section)}
+                }.labelsHidden().pickerStyle(.segmented).controlSize(.large).frame(width:294)
+            }
+        }
+        .padding(.horizontal,24).padding(.top,6).padding(.bottom,16)
+    }
+    private var back:some View {
+        Button {m.navigate(0)} label:{
+            Label("返回",systemImage:"chevron.backward")
+                .labelStyle(.titleAndIcon).font(.system(size:14,weight:.medium))
+                .frame(minWidth:48,minHeight:20)
+        }.buttonStyle(.bordered).controlSize(.large)
+            .keyboardShortcut("[",modifiers:.command).help("返回首页")
+    }
+}
+
+struct Dashboard:View {
+    @ObservedObject var m:Model
+    @State private var adding=false
+    var body:some View {
+        VStack(spacing:0) {
+            HStack(spacing:11){
+                Image(nsImage:NSApp.applicationIconImage).resizable().frame(width:39,height:39)
+                Text("AgentLink").font(.system(size:21,weight:.bold,design:.rounded))
+                Spacer()
+                if !m.shownChannels.isEmpty {
+                    Button{adding=true}label:{Label("添加渠道",systemImage:"plus")}
+                        .disabled(m.hiddenChannels.isEmpty)
+                        .help(m.hiddenChannels.isEmpty ? "支持的渠道均已启用":"添加或恢复渠道")
+                        .popover(isPresented:$adding,arrowEdge:.bottom) {
+                            VStack(alignment:.leading,spacing:8){
+                                Text("添加渠道").font(.headline).padding(.horizontal,10).padding(.vertical,6)
+                                ForEach(m.hiddenChannels){c in
+                                    AddChannelRow(m:m,channel:c,close:{adding=false})
+                                }
+                            }.padding(10).frame(width:330)
+                        }
+                }
+                Button{m.navigate(4)}label:{Image(systemName:"gearshape").font(.system(size:17)).frame(width:29,height:29)}
+                    .buttonStyle(.plain).help("全局设置").accessibilityLabel("全局设置")
+            }.padding(.horizontal,26).padding(.top,6).padding(.bottom,18)
+            Divider()
+            ScrollView {
+                if m.shownChannels.isEmpty {
+                    VStack(spacing:20){
+                        VStack(spacing:7){
+                            Text("添加渠道").font(.title.bold())
+                            Text("选择一个渠道，用自己的账号连接这台 Mac。").foregroundStyle(.secondary)
+                        }
+                        Panel {
+                            VStack(spacing:4){
+                                ForEach(m.hiddenChannels){ c in
+                                    AddChannelRow(m:m,channel:c,close:{})
+                                    if c != m.hiddenChannels.last {Divider().padding(.leading,54)}
+                                }
+                            }.padding(10).frame(width:430)
+                        }
+                    }.frame(maxWidth:.infinity).padding(.top,62)
+                }else{
+                    VStack(spacing:18){
+                        ForEach(m.shownChannels){c in
+                            ChannelCard(m:m,channel:c)
+                        }
+                    }.padding(.horizontal,28).padding(.vertical,24)
+                }
+            }
+        }
+    }
+}
+
+struct AddChannelRow:View {
+    @ObservedObject var m:Model
+    let channel:Channel
+    let close:()->Void
+    @State private var hover=false
+    var body:some View {
+        Button{
+            close()
+            m.navigate(channel.id)
+        }label:{
+            HStack(spacing:12){
+                Mark(icon:channel.symbol,tint:channel.tint,size:38)
+                VStack(alignment:.leading,spacing:4){
+                    Text(channel.title).font(.headline)
+                    Text(m.configured(channel) ? "已暂停，进入设置恢复连接":
+                         channel == .wechat ? "手机微信扫码绑定":"配置本人飞书机器人")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName:"chevron.right").foregroundStyle(.secondary)
+            }.padding(10).background(Color.primary.opacity(hover ? 0.055:0),in:RoundedRectangle(cornerRadius:9))
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).onHover{hover=$0}
+    }
+}
+
+struct ChannelCard:View {
+    @ObservedObject var m:Model
+    let channel:Channel
+    @State private var hover=false
+    var body:some View {
+        let tone=m.channelTone(channel)
+        let tint=channel.tint
+        let status=m.channelLabel(channel)
+        let failure=m.channelProblem(channel)
+        Button{m.navigate(channel.id)}label:{
+            VStack(alignment:.leading,spacing:0){
+                HStack(spacing:13){
+                    Mark(icon:channel.symbol,tint:tint,size:44)
+                    Text(channel.title).font(.system(size:19,weight:.semibold))
+                    HStack(spacing:6){
+                        Circle().fill(tone).frame(width:7,height:7)
+                        Text(status).font(.system(size:12,weight:.medium))
+                    }.foregroundColor(tone).padding(.vertical,5).padding(.horizontal,10)
+                        .background(tone.opacity(0.10),in:Capsule())
+                    Spacer()
+                    if !failure.isEmpty {
+                        Label(failure,systemImage:"exclamationmark.triangle").foregroundStyle(.orange)
+                            .font(.callout).lineLimit(1).help(failure)
+                    }
+                    Image(systemName:"chevron.right").font(.system(size:14,weight:.medium))
+                        .foregroundColor(hover ? tint:.secondary)
+                }
+                Divider().padding(.vertical,19)
+                HStack(spacing:24){
+                    cell("terminal","智能体",m.channelEngine(channel).title).frame(width:151)
+                    Divider().frame(height:32)
+                    cell("folder","当前工作区",m.projectTitle(channel)).frame(maxWidth:.infinity)
+                    Divider().frame(height:32)
+                    cell("bolt","当前任务",m.taskLabel(channel),
+                         warning:m.heartbeat(channel).activity=="approval").frame(width:140)
+                }
+            }.padding(.horizontal,25).padding(.vertical,23)
+            .frame(maxWidth:.infinity,alignment:.leading)
+            .background(Color(nsColor:.controlBackgroundColor))
+            .background(.regularMaterial)
+            .background(tint.opacity(0.045))
+            .overlay(LinearGradient(colors:[tint.opacity(hover ? 0.09:0.035),.clear],startPoint:.topLeading,endPoint:.bottomTrailing)
+                .allowsHitTesting(false))
+            .clipShape(RoundedRectangle(cornerRadius:17,style:.continuous))
+            .overlay(RoundedRectangle(cornerRadius:17,style:.continuous)
+                .strokeBorder(hover ? tint.opacity(0.45):Color.primary.opacity(0.095)))
+            .shadow(color:.black.opacity(hover ? 0.065:0.028),radius:6,x:0,y:3)
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain).onHover{hover=$0}.animation(.easeInOut(duration:0.14),value:hover)
+            .help("查看"+channel.title+"的连接设置、工作区和最近活动")
+    }
+    func cell(_ symbol:String,_ caption:String,_ value:String,warning:Bool=false)->some View {
+        VStack(alignment:.leading,spacing:8) {
+            Label(caption,systemImage:symbol).font(.system(size:12)).foregroundStyle(.secondary)
+            Text(value).font(.system(size:15,weight:.medium)).lineLimit(1).truncationMode(.middle)
+                .foregroundColor(warning ? .orange:.primary).help(value)
         }.frame(maxWidth:.infinity,alignment:.leading)
     }
-    var body:some View{
-        VStack(alignment:.leading,spacing:18){
-            Panel{
-                VStack(spacing:0){
-                    HStack(spacing:12){
-                        Dot(color:m.tone)
-                        VStack(alignment:.leading,spacing:6){
-                            Text(m.workerOnline ? (m.busy ? m.activity:"服务在线") : m.label)
-                                .font(.system(size:23,weight:.semibold))
-                            Text(subtitle).foregroundColor(m.problem.isEmpty ? .secondary:.orange).lineLimit(2)
-                                .fixedSize(horizontal:false,vertical:true).font(.system(size:13))
-                        }
-                        Spacer(minLength:8)
-                        ServiceButton(m:m).controlSize(.large)
-                    }.padding(.horizontal,22).frame(height:103)
-                    .background(LinearGradient(colors:[m.tone.opacity(0.09),Color.blue.opacity(0.025)],startPoint:.topLeading,endPoint:.bottomTrailing))
-                    Divider()
-                    HStack(spacing:18){
-                        item("paperplane.fill",.blue,"飞书 · "+(m.workerOnline ? "已连接":"未连接"),m.person)
-                        Divider().frame(height:34)
-                        item("terminal.fill",.indigo,"Codex",m.report.codexReady ? "已登录" : m.checking ? "检测中":"待检查")
-                        Divider().frame(height:34)
-                        item("folder.fill",.orange,"当前工作区",m.liveName)
-                    }.padding(.horizontal,23).frame(height:83)
-                }.clipShape(RoundedRectangle(cornerRadius:14,style:.continuous))
-            }
-            HStack{
-                Text("最近活动").font(.system(size:15,weight:.semibold))
+}
+
+struct ChannelActivity:View {
+    @ObservedObject var m:Model
+    let channel:Channel
+    var items:[Activity]{channel == .wechat ? m.wx.events:m.events}
+    var log:URL? {channel == .wechat ? m.wx.profile?.log:file("service.log")}
+    var body:some View {
+        VStack(alignment:.leading,spacing:16){
+            HStack {
+                Text(channel.title+"的最近活动").font(.title2.bold())
                 Spacer()
-                Button("查看记录"){NSWorkspace.shared.open(file("service.log"))}.buttonStyle(.link).font(.system(size:12)).disabled(m.events.isEmpty)
-            }.padding(.horizontal,3).padding(.top,4)
+                Button("查看完整记录"){
+                    if let log {NSWorkspace.shared.open(log)}
+                }.disabled(log.map{!fm.fileExists(atPath:$0.path)} ?? true)
+            }
+            HStack(spacing:8) {
+                let engine=m.channelEngine(channel)
+                let name=(channel == .wechat ? "Wechat":"Feishu")+engine.title
+                Label(engine == .codex ? "Codex 分区":"AgentLink 本机分组",systemImage:"rectangle.stack")
+                Text(name).fontWeight(.medium).textSelection(.enabled)
+                Spacer()
+                Text("私聊发 /分区 查看当前项目的对话").foregroundStyle(.secondary)
+            }.font(.callout)
             Panel{
-                if m.events.isEmpty {
-                    VStack(spacing:10){Image(systemName:"clock.arrow.circlepath").font(.title2);Text("连接后，最近的任务和服务状态会出现在这里。")}.foregroundColor(.secondary).frame(maxWidth:.infinity,maxHeight:.infinity)
+                if items.isEmpty {
+                    VStack(spacing:12){
+                        Image(systemName:"clock.arrow.circlepath").font(.system(size:30))
+                        Text("还没有"+channel.title+"活动")
+                    }.foregroundColor(.secondary).frame(maxWidth:.infinity,maxHeight:.infinity)
                 }else{
                     ScrollView{
                         LazyVStack(spacing:0){
-                            ForEach(m.events){ e in
-                                HStack(spacing:11){
-                                    let error=e.code.contains("error") || e.code=="writer_busy"
-                                    Image(systemName:error ? "exclamationmark.circle":eventIcon(e.code)).foregroundStyle(error ? Color.orange:Color.secondary).frame(width:18)
-                                    Text(e.text).lineLimit(1).font(.system(size:13)); Spacer()
-                                    Text(e.hour).font(.system(size:12,design:.monospaced)).foregroundColor(.secondary)
-                                }.frame(height:39)
-                                if e.id != m.events.last?.id{Divider().padding(.leading,30)}
+                            ForEach(items){item in
+                                HStack(spacing:12){
+                                    let error=item.code.contains("error") || ["writer_busy","wechat_expired","workspace_busy"].contains(item.code)
+                                    Image(systemName:error ? "exclamationmark.circle":icon(item.code))
+                                        .foregroundStyle(error ? .orange:channel.tint).frame(width:20)
+                                    Text(item.text).lineLimit(2)
+                                    Spacer()
+                                    Text(item.hour).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                                }.frame(minHeight:43)
+                                if item.id != items.last?.id{Divider().padding(.leading,32)}
                             }
-                        }.padding(.horizontal,18).padding(.vertical,3)
+                        }.padding(.horizontal,18).padding(.vertical,4)
                     }
                 }
             }.frame(maxHeight:.infinity)
-        }.padding(.horizontal,26).padding(.top,22).padding(.bottom,20)
+            Label("仅显示服务事件，不记录消息正文。",systemImage:"lock.shield").font(.callout).foregroundStyle(.secondary)
+        }.padding(24)
     }
-    var subtitle:String{
-        if !m.problem.isEmpty{return m.problem}
-        if m.health.activity=="approval" {return "请在飞书私聊里核对并确认操作。"}
-        if m.busy{return "正在处理来自飞书的任务。"}
-        if m.workerOnline {return "在飞书私聊机器人即可开始。关掉窗口后，服务仍会在菜单栏运行。"}
-        if m.needsSetup {return "请在设置里完成本机 Codex 和飞书账号的绑定。"}
-        if m.checking || m.enabled {return "正在检查本机账号和飞书长连接。"}
-        return "服务已暂停，暂不接收新任务。"
-    }
-    func eventIcon(_ c:String)->String{
-        switch c {
-        case "ready","starting":return "antenna.radiowaves.left.and.right"
+    func icon(_ code:String)->String{
+        switch code {
+        case "ready","starting","wechat_connected":return "antenna.radiowaves.left.and.right"
+        case "codex_retry":return "arrow.triangle.2.circlepath"
+        case "result_recalled":return "arrow.uturn.backward.circle"
         case "result_delivered","turn_completed":return "checkmark.circle"
         case "owner_message":return "bubble.left"
         case "turn_start":return "play.circle"
         case "stopping","turn_cancelled":return "stop.circle"
+        case "project_changed":return "folder"
+        case "thread_forked":return "arrow.triangle.branch"
+        case "approval_requested":return "hand.raised"
         default:return "clock"
         }
     }
 }
+
 struct ProjectsPane:View{
     @ObservedObject var m:Model
-    @State var query=""
-    var filtered:[Project]{m.projects.filter{query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) || $0.cwd.localizedCaseInsensitiveContains(query)}}
-    var body:some View{
-        VStack(alignment:.leading,spacing:15){
-            HStack(spacing:14){
-                Text("工作区").font(.title2.bold())
-                Text("\(m.projects.count)").foregroundColor(.secondary).monospacedDigit()
-                Spacer()
-                TextField("搜索项目或路径",text:$query).textFieldStyle(.roundedBorder).frame(width:192)
-                Button{m.addProject()}label:{Label("添加目录",systemImage:"plus")}.buttonStyle(.borderedProminent).disabled(m.isLocked || m.busy)
-            }
-            Text(m.issue.isEmpty ? "用 /切换 项目名 指定工作目录。修改清单会重新连接飞书，移除不会删除文件。":m.issue)
-                .font(.callout).foregroundColor(m.issue.isEmpty ? Color.secondary:Color.orange)
-            Panel{
-                ScrollView{
-                    LazyVStack(spacing:0) {
-                        if filtered.isEmpty {Text("没有找到工作区").foregroundColor(.secondary).padding(30)}
-                        ForEach(filtered){p in
-                            HStack(spacing:13){
-                                Image(systemName:"folder.fill").foregroundStyle(.blue).font(.system(size:18))
-                                VStack(alignment:.leading,spacing:4){
-                                    HStack{
-                                        Text(p.name).font(.system(size:13,weight:.medium)).lineLimit(1)
-                                        if p.name==m.liveName{Text("当前").font(.caption).foregroundColor(teal)}
-                                    }
-                                    Text(p.display).font(.caption).foregroundColor(.secondary).lineLimit(1).truncationMode(.middle)
-                                }
-                                Spacer()
-                                Button{browse(URL(fileURLWithPath:p.cwd))}label:{Image(systemName:"magnifyingglass")}.buttonStyle(.borderless).help("在访达中显示")
-                                Button{m.remove(p)}label:{Image(systemName:"minus.circle")}.buttonStyle(.borderless)
-                                    .disabled(m.projects.first==p || m.isLocked || m.busy).help("从清单移除")
-                            }.frame(height:56)
-                            Divider()
-                        }
-                    }.padding(.horizontal,16)
-                }
-            }
-        }.padding(24)
-    }
-}
-struct SetupCard:View {
-    @ObservedObject var m:Model
-    @State private var preview=false
-    var body:some View{
-        VStack(alignment:.leading,spacing:12){
-            HStack(spacing:13) {
-                Mark(icon:"sparkles",tint:ink,size:39)
-                VStack(alignment:.leading,spacing:5) {
-                    Text("一句话配置").font(.system(size:17,weight:.semibold))
-                    Text(m.copiedSetup ? "已复制。粘贴到这台 Mac 上的 Codex 或其他本地 AI，发送即可。" :
-                            "复制给这台 Mac 上的 Codex 或其他本地 AI，让它检查环境并引导连接。")
-                        .fixedSize(horizontal:false,vertical:true).font(.callout).foregroundColor(.secondary)
-                }
-                Spacer(minLength:8)
-                Button{m.copySetup()}label:{
-                    Label(m.copiedSetup ? "再次复制":"复制配置指令",systemImage:m.copiedSetup ? "checkmark":"doc.on.doc")
-                }.buttonStyle(.borderedProminent).controlSize(.large)
-            }
-            HStack(spacing:16){
-                Button(preview ? "收起指令":"查看指令"){preview.toggle()}.buttonStyle(.link)
-                if let url=bundle.url(forResource:"AI-SETUP",withExtension:"md"){
-                    Button("查看配置规则"){NSWorkspace.shared.open(url)}.buttonStyle(.link)
-                }
-                Spacer()
-                if m.config==nil {
-                    Button("直接在本机配置"){m.beginSetup()}.disabled(m.isLocked || m.busy)
-                }else{
-                    Text("指令不包含账号、密钥或工作区路径").foregroundStyle(.secondary)
-                }
-            }.font(.callout)
-            if preview {
-                Text(Setup.prompt).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
-                    .font(.callout).lineSpacing(3).padding(12).frame(maxWidth:.infinity,alignment:.leading)
-                    .background(.background,in:RoundedRectangle(cornerRadius:8))
-            }
-        }.padding(17).background(LinearGradient(colors:[ink.opacity(0.10),teal.opacity(0.055)],startPoint:.topLeading,endPoint:.bottomTrailing),in:RoundedRectangle(cornerRadius:14))
-            .overlay(RoundedRectangle(cornerRadius:14).strokeBorder(ink.opacity(0.15),lineWidth:0.8))
-    }
-}
-struct ConfigPane:View{
-    @ObservedObject var m:Model
-    @State var advanced=false
-    var body:some View{
-        ScrollView{
-            VStack(alignment:.leading,spacing:16){
-                HStack(spacing:14){
-                    Text(m.config==nil ? "欢迎使用 FeishuCodex":"本机连接").font(.title2.bold())
-                    Spacer()
-                    Text("v"+appVersion).font(.callout).foregroundColor(.secondary)
-                    Toggle("自动检查更新",isOn:Binding(get:{m.autoUpdates},set:{m.setAutomaticChecks($0)})).controlSize(.small)
-                        .help("每天检查 GitHub 上的正式版，安装前由你确认。")
-                    Button("检查更新…"){m.checkUpdates()}.disabled(m.busy || m.changing)
-                }
-                SetupCard(m:m)
-                Panel{
-                    VStack(spacing:0){
-                        HStack(spacing:12){
-                            Mark(icon:"terminal.fill",tint:.indigo,size:34)
-                            VStack(alignment:.leading,spacing:4){
-                                Text("Codex").font(.headline)
-                                Text(m.report.codexReady ? "使用本机已登录的 Codex 账号":"请安装并登录 Codex，再检查连接。").font(.callout).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            if !m.report.codexReady{Link("安装说明",destination:codexLink)}
-                            else{Label("已登录",systemImage:"checkmark.circle.fill").foregroundStyle(teal)}
-                        }.frame(height:68)
-                        Divider()
-                        HStack(spacing:12){
-                            Mark(icon:"paperplane.fill",tint:.blue,size:34)
-                            VStack(alignment:.leading,spacing:4){
-                                Text("飞书机器人").font(.headline)
-                                Text(m.report.appId.isEmpty ? "使用自己的飞书应用，每台 Mac 单独绑定。":m.person+"  ·  应用尾号 "+String(m.report.appId.suffix(6))).font(.callout).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            if !m.authState.isEmpty {
-                                Button("取消授权"){m.cancelAuthorization()}
-                            }else if m.report.appId.isEmpty || m.report.owner.isEmpty {
-                                Button(m.report.appId.isEmpty ? "配置飞书":"登录飞书"){m.authorizeFeishu()}.disabled(m.isLocked || m.busy || m.damagedConfig)
-                            }else{
-                                Link("开发者后台",destination:feishuLink)
-                            }
-                        }.frame(height:68)
-                    }.padding(.horizontal,18)
-                }
-                if !m.authState.isEmpty{
-                    HStack{ProgressView().controlSize(.small); Text(m.authState)}
-                }else if !m.issue.isEmpty{
-                    Text(m.issue).foregroundColor(.orange).font(.callout).textSelection(.enabled)
-                }else if !m.info.isEmpty{Text(m.info).foregroundColor(teal)}
-                Text("飞书后台需启用机器人，使用长连接接收单聊和「卡片回传交互」。在私聊发送 /测试审批 可验证按钮，不会执行命令。")
-                    .font(.callout).foregroundColor(.secondary).fixedSize(horizontal:false,vertical:true)
-                Panel{
-                    VStack(alignment:.leading,spacing:8){
-                        DisclosureGroup(isExpanded:$advanced){
-                            VStack(spacing:10){
-                                pathRow("Codex",$m.paths.codex)
-                                pathRow("飞书 CLI",$m.paths.lark)
-                                pathRow("Node.js",$m.paths.node)
-                                HStack{
-                                    Text("只选择可信的本机程序。").foregroundColor(.secondary)
-                                    Spacer()
-                                    Button("自动查找"){m.paths=Paths();m.check()}
-                                }.font(.callout)
-                            }.padding(.top,10).disabled(m.busy || m.isLocked)
-                        }label:{Text("程序路径").font(.headline)}
-                    }.padding(17)
-                }
-                HStack{
-                    Button("打开数据目录"){NSWorkspace.shared.open(store)}
-                    Spacer()
-                    if m.isLocked{ProgressView().controlSize(.small)}
-                    Button(m.enabled ? "应用并重连":"绑定并启动"){m.check(activate:true,apply:true)}
-                        .keyboardShortcut(.defaultAction).disabled(m.isLocked || m.busy)
-                }.controlSize(.large)
-                Text("任务在本机运行，允许工作区内编辑。需批准的命令会发回飞书。服务记录不保存聊天正文。")
-                    .font(.caption).foregroundColor(.secondary)
-            }.padding(25).frame(maxWidth:.infinity,alignment:.topLeading)
+    let channel:Channel
+    @State private var query=""
+    var current:Project? {m.currentProject(channel)}
+    var filtered:[Project] {
+        let value=query.trimmingCharacters(in:.whitespacesAndNewlines)
+        return m.projects.filter{p in
+            value.isEmpty || [p.title,p.name,p.display,p.cwd].contains{$0.localizedCaseInsensitiveContains(value)}
         }
     }
-    func pathRow(_ label:String,_ value:Binding<String>)->some View{
-        HStack{
-            Text(label).frame(width:66,alignment:.leading)
-            TextField("留空自动查找",text:value).textFieldStyle(.roundedBorder).font(.system(size:12,design:.monospaced))
-            Button("选择…"){
-                let panel=NSOpenPanel();panel.canChooseFiles=true;panel.canChooseDirectories=false;panel.showsHiddenFiles=true
-                if panel.runModal() == .OK, let url=panel.url{value.wrappedValue=url.path}
-            }
-        }
-    }
-}
-struct QuickPanel:View{
-    @ObservedObject var m:Model
-    var open:(Int)->Void
-    var quit:()->Void
-    func line(_ icon:String,_ title:String,_ value:String)->some View{
-        HStack(spacing:9){Image(systemName:icon).frame(width:16).foregroundStyle(.secondary);Text(title).foregroundStyle(.secondary);Spacer();Text(value).lineLimit(1).truncationMode(.middle)}.font(.system(size:13))
+    var listLocked:Bool {m.channelBusy || m.isLocked || !m.configured(channel)}
+    var message:String {
+        if m.selectionChannel==channel && !m.selectionMessage.isEmpty {return m.selectionMessage}
+        if !m.configured(channel) {return "先在连接设置中启用"+channel.title+"，然后选择工作区。"}
+        if !m.online(channel) {return "连接恢复后可切换工作区。"}
+        if m.heartbeat(channel).hasTask {return "任务完成后可切换工作区。"}
+        if m.projectList(channel) != m.projects {return "正在同步项目列表，暂时无法切换。"}
+        return "两个渠道共用项目清单，各自选择工作区。~ 代表你的 Mac 用户主目录。"
     }
     var body:some View{
         VStack(alignment:.leading,spacing:14){
-            HStack(spacing:8){
-                Image(nsImage:NSApp.applicationIconImage).resizable().frame(width:30,height:30)
-                Text("FeishuCodex").font(.system(size:15,weight:.semibold,design:.rounded))
-                Spacer();Dot(color:m.tone);Text(m.label).font(.callout.weight(.medium))
+            HStack(spacing:15){
+                Mark(icon:"folder.fill",tint:channel.tint,size:42)
+                VStack(alignment:.leading,spacing:6){
+                    HStack(spacing:9){
+                        Text(channel.title+"当前工作区").font(.callout).foregroundStyle(.secondary)
+                        Text(m.projectTitle(channel)).font(.headline).lineLimit(1).truncationMode(.middle)
+                    }
+                    if let p=current {
+                        Text(p.display).lineLimit(1).truncationMode(.middle).font(.callout.monospaced())
+                            .foregroundStyle(.secondary).textSelection(.enabled).help(p.cwd)
+                    }
+                }
+                Spacer(minLength:8)
+                if let p=current {
+                    Button("在访达中显示"){browse(URL(fileURLWithPath:p.cwd))}
+                }
+            }.padding(17).background(channel.tint.opacity(0.075),in:RoundedRectangle(cornerRadius:13))
+            Text("AI 会从这个文件夹开始查看文件和执行命令。只聊天可用默认工作区，切换项目只影响"+channel.title+"。")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            HStack(spacing:12){
+                Text("可选项目").font(.headline)
+                Text("\(filtered.count)").foregroundStyle(.secondary).monospacedDigit()
+                Spacer()
+                TextField("搜索名称或路径",text:$query).textFieldStyle(.roundedBorder).frame(width:205)
+                Button{
+                    m.selectionMessage=""
+                    m.addProject()
+                }label:{Label("添加目录",systemImage:"plus")}.disabled(listLocked)
+            }
+            Panel {
+                ScrollView{
+                    LazyVStack(spacing:0){
+                        if filtered.isEmpty {Text("没有匹配的项目").foregroundStyle(.secondary).padding(30)}
+                        ForEach(filtered){p in
+                            projectRow(p)
+                            if p != filtered.last {Divider().padding(.leading,33)}
+                        }
+                    }.padding(.horizontal,16)
+                }
+            }.frame(maxHeight:.infinity)
+            Text(message).font(.callout)
+                .foregroundColor(m.selectionFailed && m.selectionChannel==channel ? .orange:.secondary)
+                .lineLimit(2).fixedSize(horizontal:false,vertical:true)
+        }.padding(.horizontal,24).padding(.vertical,19)
+    }
+    func projectRow(_ p:Project)->some View{
+        let selected=current==p
+        return HStack(spacing:11){
+            Image(systemName:selected ? "checkmark.circle.fill":"folder.fill")
+                .foregroundColor(selected ? teal:.secondary).frame(width:21)
+            VStack(alignment:.leading,spacing:4){
+                Text(p.title).font(.system(size:13,weight:.medium)).lineLimit(1).truncationMode(.middle)
+                Text(p.display).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(p.cwd)
+            }
+            Spacer()
+            if selected {
+                Text("当前使用").foregroundColor(teal).font(.callout)
+            }else{
+                Button("切换到此项目"){m.selectProject(p,in:channel)}
+                    .controlSize(.small).disabled(!m.canSwitch(channel))
+                    .help("只更改"+channel.title+"的工作区")
+            }
+            Menu{
+                Button("在访达中显示"){browse(URL(fileURLWithPath:p.cwd))}
+                Button("复制完整路径"){
+                    let board=NSPasteboard.general
+                    board.clearContents()
+                    board.setString(p.cwd,forType:.string)
+                }
+                Divider()
+                Button("从共享清单移除"){
+                    m.selectionMessage=""
+                    m.remove(p)
+                }.disabled(listLocked || m.projects.first==p)
+            }label:{Image(systemName:"ellipsis.circle")}
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).frame(width:25)
+                .help("项目操作").accessibilityLabel(p.title+"的操作")
+        }.frame(height:55)
+    }
+}
+
+struct QuickPanel:View {
+    @ObservedObject var m:Model
+    let open:(Int,ChannelSection)->Void
+    let quit:()->Void
+    private var paused:[Channel] {m.hiddenChannels.filter{m.configured($0)}}
+    var body:some View {
+        VStack(alignment:.leading,spacing:12) {
+            HStack(spacing:9) {
+                Image(nsImage:NSApp.applicationIconImage).resizable().frame(width:28,height:28)
+                Text("AgentLink").font(.system(size:15,weight:.semibold,design:.rounded))
+                Spacer()
+                if !paused.isEmpty {
+                    Menu("已暂停") {
+                        ForEach(paused){channel in
+                            Button("管理"+channel.title){open(channel.id,.connection)}
+                        }
+                    }.fixedSize().controlSize(.small).help("打开已暂停渠道的连接设置")
+                }
+                Button{open(4,.connection)}label:{
+                    Image(systemName:"gearshape").font(.system(size:16))
+                        .frame(width:28,height:28).contentShape(Rectangle())
+                }.buttonStyle(.plain).help("全局设置").accessibilityLabel("全局设置")
+            }
+            if m.shownChannels.isEmpty {
+                Divider()
+                Text(paused.isEmpty ? "还没有启用渠道":"所有渠道均已暂停").foregroundStyle(.secondary)
+            }else{
+                ForEach(m.shownChannels){channel in
+                    Divider()
+                    QuickChannel(m:m,channel:channel,open:open)
+                }
             }
             Divider()
-            line("paperplane","飞书",m.workerOnline ? m.person+" · 已连接":m.label)
-            line("terminal","Codex",m.checking ? "检查中":m.report.codexReady ? "已登录":"待配置")
-            line("folder","工作区",m.liveName)
-            line("bolt","任务",m.activity)
-            Text(!m.problem.isEmpty ? m.problem : m.health.activity=="approval" ? "前往飞书确认本次操作":m.recent)
-                .font(.system(size:12)).foregroundColor(!m.problem.isEmpty ? .orange:.secondary)
-                .frame(maxWidth:.infinity,alignment:.leading).lineLimit(3)
-                .padding(10).background(Color.secondary.opacity(0.085),in:RoundedRectangle(cornerRadius:8))
-            HStack{
-                Button(m.needsSetup ? "配置连接":"打开主窗口"){open(m.needsSetup ? 2:0)}.buttonStyle(.borderedProminent)
-                Spacer()
-                if !m.needsSetup {ServiceButton(m:m)}
-                Button{open(2)}label:{Image(systemName:"gearshape")}.help("设置")
-            }.controlSize(.regular)
-            Divider()
-            HStack{
-                Button("检查更新…"){m.checkUpdates()}.buttonStyle(.plain).font(.callout).disabled(m.busy || m.changing)
-                Spacer()
-                Text("v"+appVersion).font(.caption).foregroundColor(.secondary)
-                Spacer()
-                Button("退出 FeishuCodex"){quit()}.buttonStyle(.plain).font(.callout)
+            HStack(spacing:12) {
+                Button(m.shownChannels.isEmpty && paused.isEmpty ? "添加渠道":"打开主窗口"){open(0,.connection)}
+                    .buttonStyle(.borderedProminent)
+                Spacer(minLength:0)
+                Button("检查更新…"){m.checkUpdates()}.buttonStyle(.plain).font(.callout).disabled(m.channelBusy || m.isLocked)
+                Button("退出"){quit()}.buttonStyle(.plain).font(.callout)
             }
         }.padding(17).frame(width:326)
+    }
+}
+
+struct QuickChannel:View {
+    @ObservedObject var m:Model
+    let channel:Channel
+    let open:(Int,ChannelSection)->Void
+    @State private var hovering=false
+    private var wechat:Bool {channel == .wechat}
+    private var busy:Bool {wechat ? m.wx.busy:m.busy}
+    private var dirty:Bool {wechat ? m.wx.dirty:m.engineDirty || m.config?.paths != m.paths}
+    private var needsSetup:Bool {wechat ? m.wx.expired || !m.wx.bound : m.needsSetup}
+    private var locked:Bool {busy || needsSetup || m.selection != nil || (wechat ? m.wx.locked:m.isLocked)}
+    private var statusText:String {busy ? m.taskLabel(channel):m.channelLabel(channel)}
+    private var tone:Color {
+        if busy {
+            switch m.heartbeat(channel).activity {
+            case "approval","retrying":return .orange
+            case "stopping":return .secondary
+            default:return .blue
+            }
+        }
+        return m.channelTone(channel)
+    }
+    private var reviewText:String? {
+        guard m.online(channel),m.channelEngine(channel) == .codex else{return nil}
+        if !wechat {return "飞书 · 人工审批"}
+        guard let auto=m.wx.health.codexAutoReview else{return nil}
+        return auto ? "微信 · 已开启自动审核":"微信 · 已关闭自动审核"
+    }
+    private var agentMenu:some View {
+        Menu {
+            ForEach(Engine.allCases){e in
+                Button{
+                    guard !locked,m.channelEngine(channel) != e else{return}
+                    if wechat {m.wx.engine=e;m.wx.copied=false;m.wx.check(.apply,projects:m.projects)}
+                    else {m.applyEngine(e)}
+                }label:{
+                    if e==m.channelEngine(channel) {Label(e.title,systemImage:"checkmark")}
+                    else {Text(e.title)}
+                }
+            }
+            if let reviewText {Divider();Text(reviewText)}
+        }label:{Text(m.channelEngine(channel).title)}
+        .fixedSize().disabled(locked).help("切换"+channel.title+"的智能体")
+    }
+    var body:some View {
+        VStack(spacing:8){
+            HStack(spacing:6){
+                Button{open(channel.id,.connection)}label:{
+                    HStack(spacing:8){
+                        Mark(icon:channel.symbol,tint:channel.tint,size:27)
+                        ViewThatFits(in:.horizontal){
+                            HStack(spacing:8){name;status}.fixedSize()
+                            VStack(alignment:.leading,spacing:1){name;status}
+                        }
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain).help("打开"+channel.title+"连接设置")
+                if let reviewText {
+                    Image(systemName:wechat && m.wx.health.codexAutoReview==true ? "checkmark.shield.fill":"shield")
+                        .font(.callout).foregroundStyle(.secondary)
+                        .help(reviewText).accessibilityLabel(reviewText)
+                }
+                Spacer(minLength:0)
+                if dirty || needsSetup {
+                    Button(needsSetup ? (wechat ? "重新授权":"检查设置"):"设置待应用"){
+                        open(channel.id,.connection)
+                    }.buttonStyle(.link).fixedSize()
+                } else {
+                    agentMenu
+                }
+            }
+            HStack(spacing:6){
+                Button{open(channel.id,.workspace)}label:{
+                    HStack(spacing:5) {
+                        Image(systemName:"folder")
+                        Text(m.projectTitle(channel)).lineLimit(1).truncationMode(.middle)
+                        Image(systemName:"chevron.right").font(.system(size:9,weight:.semibold))
+                    }.font(.callout).foregroundColor(hovering ? .accentColor:.secondary)
+                        .frame(minHeight:24).contentShape(Rectangle())
+                }.buttonStyle(.plain).onHover{hovering=$0}
+                    .help("打开"+channel.title+"工作区 · "+m.projectTitle(channel))
+                    .accessibilityLabel(channel.title+"工作区，"+m.projectTitle(channel))
+                Spacer(minLength:0)
+                if busy || !needsSetup {
+                    ServiceButton(m:m,channel:channel).controlSize(.small)
+                }
+            }
+        }
+    }
+    private var name:some View {Text(channel.title).font(.headline).fixedSize()}
+    private var status:some View {
+        HStack(spacing:4){
+            Circle().fill(tone).frame(width:6,height:6).accessibilityHidden(true)
+            Text(statusText).font(.callout).foregroundColor(tone).lineLimit(1)
+        }
     }
 }

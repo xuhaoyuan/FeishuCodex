@@ -36,7 +36,7 @@ struct SetupTests {
                 precondition(!text.localizedCaseInsensitiveContains(key), "Sensitive fixture escaped into output")
             }
         }
-        let allowed = Set(["version","profile","nodeReady","codexReady","larkReady","feishuReady",
+        let allowed = Set(["version","profile","engine","engineReady","agyReady","nodeReady","codexReady","larkReady","feishuReady",
                            "configured","enabled","online","busy","loginItem","needsReview","requestPending","issues"])
         var count = 0
         func expect(_ config:Config?, _ r:Report, _ profile:FeishuSetup, _ heartbeat:Health?,
@@ -48,6 +48,10 @@ struct SetupTests {
             precondition(obj["profile"] as? String == status, "Wrong profile")
             precondition(obj["version"] as? String == appVersion)
             precondition(obj["loginItem"] is Bool)
+            let chosen=config?.bindings.feishu ?? r.engine
+            precondition(obj["engine"] as? String == chosen.rawValue)
+            precondition(obj["engineReady"] as? Bool == (r.engine==chosen && r.ready))
+            precondition(obj["agyReady"] as? Bool == r.agyReady)
             let flags = ["online":online, "busy":busy, "needsReview":review, "requestPending":pending,
                          "configured":config != nil, "enabled":config?.enabled == true,
                          "nodeReady":r.nodeReady, "codexReady":r.codexReady,
@@ -85,9 +89,17 @@ struct SetupTests {
         paused.enabled = false
         try expect(paused,report,.bound,h)
         try expect(cfg,report,.bound,nil)
-        for activity in ["running","approval","stopping","uploading"] {
+        for activity in ["running","retrying","approval","stopping","uploading"] {
             h.activity = activity
+            precondition(h.hasTask && h.canInterrupt == !["stopping","uploading"].contains(activity))
             try expect(cfg,report,.bound,h,pending:true,online:true,busy:true)
+        }
+        for wechat in [false,true] {
+            precondition(activityText("codex_retry",wechat:wechat) == "Codex 正在重连")
+            precondition(activityText("result_recalled",wechat:wechat)?.contains("上次回复") == true)
+        }
+        for code in ["reply_sent","result_delivered","result_recalled"] {
+            precondition(activityText(code,wechat:true)?.contains("已提交微信") == true)
         }
         try expect(cfg,report,.bound,h,running:false)
         h.updatedAt = time() - 46_000
@@ -97,12 +109,100 @@ struct SetupTests {
         h.updatedAt = time(); h.connection = "connecting"; h.activity = "idle"
         try expect(cfg,report,.bound,h)
 
-        checkPrivate(Setup.prompt)
-        for key in ["FeishuCodex.app", "AI-SETUP.md", "签名", "优先复用"] {
-            precondition(Setup.prompt.contains(key), "Setup prompt lacks \(key)")
+        var agy=cfg
+        agy.bindings.feishu = .antigravity
+        agy.agy="/sandbox/test/agy";agy.codex=""
+        var google=report
+        google.codex="";google.codexReady=false;google.agyReady=true;google.engine = .antigravity
+        h.connection="online";h.engine = .antigravity
+        try expect(agy,google,.bound,h,online:true)
+        try expect(cfg,report,.bound,h)
+        try expect(nil,google,.bound,nil)
+        h.engine=nil
+        try expect(agy,google,.bound,h)
+        var object=try JSONSerialization.jsonObject(with:JSONEncoder().encode(cfg)) as! [String:Any]
+        object.removeValue(forKey:"bindings")
+        let old=try JSONDecoder().decode(Config.self,from:JSONSerialization.data(withJSONObject:object))
+        precondition(old.bindings.feishu == .codex && old.agy == nil && old.projects == cfg.projects)
+        for invalid:Any in [NSNull(), ["feishu":"auto"], ["feishu":false], ["other":"codex"]] as [Any] {
+            object["bindings"]=invalid
+            let test=try JSONSerialization.data(withJSONObject:object)
+            precondition((try? JSONDecoder().decode(Config.self,from:test))==nil)
         }
-        precondition(!Setup.prompt.contains("\n"))
+        let restored=try JSONDecoder().decode(Config.self,from:JSONEncoder().encode(agy))
+        precondition(restored.bindings.feishu == .antigravity && restored.agy==agy.agy && restored.codex.isEmpty)
+        let app="/Applications/AgentLink.app"
+        let previous=home.appendingPathComponent("Applications/FeishuCodex.app").path
+        let suffix="/Contents/Helpers/lark-cli"
+        precondition(AppLocation.larkPath(previous+suffix,bundlePath:app)==app+suffix)
+        precondition(AppLocation.larkPath("/opt/cli",bundlePath:app)=="/opt/cli")
+        var item:[String:Any]=["Label":"local.feishu.codex.menu","RunAtLoad":true,"ProgramArguments":["/usr/bin/open","-gj",previous,"--args","--login"]]
+        precondition(AppLocation.shouldUpdateLogin(item,bundlePath:app))
+        item["RunAtLoad"]=false
+        precondition(!AppLocation.shouldUpdateLogin(item,bundlePath:app))
+        for e in Engine.allCases {
+            let prompt=Setup.prompt(for:e)
+            checkPrivate(prompt)
+            for key in ["AgentLink.app","AI-SETUP.md","签名","优先复用",e.title] {
+                precondition(prompt.contains(key), "Setup prompt lacks \(key)")
+            }
+            precondition(!prompt.contains("\n"))
+        }
+        let origin="https://ilinkai.weixin.qq.com"
+        let loginWX=WeChatCredential(owner:"user123456@im.wechat",botId:"test1234@im.bot",
+            token:"fixture-private-value",baseURL:origin,boundAt:1234)
+        precondition(loginWX.isValid && loginWX.ownerSuffix=="3456")
+        precondition(WeChatCredential.normalizedBaseURL(origin+"/")==origin)
+        precondition(WeChatCredential.normalizedBaseURL("https://ilinkai2.weixin.qq.com") != nil)
+        for fake in ["http://ilinkai.weixin.qq.com",origin+".example.com",origin+"/path",origin+"?key=a",
+                     origin+"@example.org",origin+":443",origin+"#x","https://ilinkai%2eweixin.qq.com"] {
+            precondition(WeChatCredential.normalizedBaseURL(fake)==nil)
+        }
+        let invalidWX=WeChatCredential(owner:"user@im.bot",botId:loginWX.botId,token:loginWX.token,baseURL:origin,boundAt:1234)
+        precondition(!invalidWX.isValid)
+        precondition(!WeChatProfile.valid([Project(name:"no",cwd:"/")]))
+        for e in Engine.allCases {
+            let prompt=Setup.wechatPrompt(for:e)
+            precondition(prompt.contains("微信") && prompt.contains(e.title) && !prompt.contains("\n"))
+            checkPrivate(prompt)
+            let wp=WeChatProfile(key:UUID(),ownerLabel:loginWX.ownerSuffix,engine:e,node:report.node,
+                bin:e == .codex ? report.codex:"/opt/fixture/bin/agy",enabled:true,expired:false,
+                projects:[Project(name:"飞书工作区",cwd:project.cwd)])
+            let disk=String(decoding:try JSONEncoder().encode(wp),as:UTF8.self)
+            for value in [loginWX.token,loginWX.owner,loginWX.botId,loginWX.baseURL,report.appId,report.owner] {
+                precondition(!disk.contains(value) && !prompt.contains(value))
+            }
+            let data=try wp.bootData(loginWX)
+            let obj=try JSONSerialization.jsonObject(with:data) as! [String:Any]
+            precondition(obj["bin"] as? String==wp.bin && obj["engine"] as? String==e.rawValue)
+            precondition(obj["token"] as? String==loginWX.token && obj["owner"] as? String==loginWX.owner)
+            precondition(obj["botId"] as? String==loginWX.botId && obj["boundAt"] as? Int==1234)
+            precondition((obj["projects"] as? [[String:String]])?.first?["name"]=="默认工作区")
+            precondition(obj["lark"]==nil && obj["appId"]==nil && (try? wp.bootData(invalidWX))==nil)
+        }
         _ = NSApplication.shared
+        let testProfile=WeChatProfile(key:UUID(),ownerLabel:loginWX.ownerSuffix,engine:.codex,
+            node:report.node,bin:report.codex,enabled:true,expired:false,projects:[project])
+        // A simulated Keychain prompt must not prevent the main queue from
+        // servicing the menu or dispatching another channel's startup.
+        for allow in [true,false] {
+            let gate=DispatchSemaphore(value:0)
+            var menuReady=false,completed=false
+            WeChatKeychain.prepare(testProfile,read:{key in
+                precondition(key==testProfile.key && !Thread.isMainThread)
+                precondition(gate.wait(timeout:.now()+4) == .success)
+                if !allow {throw CocoaError(.fileReadNoPermission)}
+                return loginWX
+            },ready:{data in
+                precondition(Thread.isMainThread && menuReady && (data != nil)==allow)
+                completed=true
+            })
+            DispatchQueue.main.async {menuReady=true;gate.signal()}
+            let until=Date().addingTimeInterval(5)
+            while !completed && Date()<until {RunLoop.current.run(until:Date().addingTimeInterval(0.01))}
+            precondition(completed)
+        }
+        print("PASS · menu remains responsive through simulated credential allow and denial")
         let board = NSPasteboard.withUniqueName()
         defer {board.releaseGlobally()}
         let m = Model() // init only reads defaults. Use synthetic values before creating views.
@@ -110,9 +210,13 @@ struct SetupTests {
         m.paths = Paths(node:report.node,codex:report.codex,lark:report.lark)
         m.issue = ""; m.info = ""; m.login = false
         var layouts=0
-        for installed in [false,true] {
+        for selected in Engine.allCases {
+          m.engine=selected
+          for installed in [false,true] {
             m.config = installed ? cfg : nil
             m.needsSetup = !installed
+            precondition(m.activeEngine == (installed ? .codex:selected))
+            precondition(m.engineDirty == (installed && selected != .codex))
             m.copiedSetup = false
             for copied in [false,true] {
                 if copied {
@@ -120,7 +224,7 @@ struct SetupTests {
                     precondition(board.setString(project.cwd,forType:.string))
                     m.copySetup(board)
                     precondition(m.copiedSetup && m.issue.isEmpty)
-                    precondition(board.string(forType:.string)==Setup.prompt)
+                    precondition(board.string(forType:.string)==Setup.prompt(for:selected))
                     checkPrivate(board.string(forType:.string) ?? "")
                     precondition(m.worker == nil && m.authProcess == nil && !m.checking && !m.changing)
                 }
@@ -133,6 +237,117 @@ struct SetupTests {
                 }
             }
         }
-        print("PASS · \(count) setup reports, 2 private pasteboard checks, \(layouts) SetupCard layouts")
+        }
+
+        for key in ["按需审批","运行命令","修改或删除工作区文件","超出沙箱权限","申请批准"] {
+            precondition(Engine.codex.connectionHint.contains(key))
+        }
+        precondition(!Engine.antigravity.connectionHint.contains("按需审批"))
+        precondition(Channel.feishu.approvalHint.contains("审批卡片"))
+        for channel in Channel.allCases { precondition(channel.approvalHint.contains("/测试审批")) }
+        for key in ["引用原审批消息","「批准」或「拒绝」","无法核对引用","批准 口令","拒绝 口令"] {
+            precondition(Channel.wechat.approvalHint.contains(key))
+        }
+        precondition(Channel.visible(feishu:false,wechat:false,expired:false).isEmpty)
+        precondition(Channel.visible(feishu:true,wechat:false,expired:false)==[.feishu])
+        precondition(Channel.visible(feishu:false,wechat:true,expired:false)==[.wechat])
+        precondition(Channel.visible(feishu:true,wechat:true,expired:false)==[.feishu,.wechat])
+        precondition(Channel.visible(feishu:false,wechat:false,expired:true)==[.wechat])
+        let fallback=Project(name:"飞书工作区",cwd:home.appendingPathComponent("Projects/FeishuWorkspace").path)
+        precondition(fallback.title=="默认工作区" && fallback.matches("飞书工作区") && fallback.matches("默认工作区"))
+        m.config=cfg
+        m.engine = .codex
+        m.projects=[project]
+        m.health=h
+        m.health.activity="retrying"
+        m.wx.health.activity="retrying"
+        for channel in Channel.allCases {
+            precondition(m.taskLabel(channel) == "Codex 正在重连" && !m.canSwitch(channel))
+        }
+        m.health.activity="idle"
+        m.wx.health.activity="idle"
+        precondition(!m.health.hasTask && !m.health.canInterrupt)
+        m.health.projectIndex=0
+        precondition(m.currentProject(.feishu)==project && !m.canSwitch(.feishu))
+        let request=ProjectSelection(channel:.feishu,pid:h.pid,at:h.updatedAt,index:0)
+        let wire=try JSONSerialization.jsonObject(with:JSONEncoder().encode(request)) as! [String:Any]
+        precondition(Set(wire.keys)==["pid","at","index"])
+        precondition(request.result(m.health,now:h.updatedAt+100) == .waiting)
+        precondition(request.result(m.health,now:h.updatedAt+35000) == .unknown)
+        m.health.projectRequestAt=h.updatedAt
+        m.health.projectRequestOK=false
+        precondition(request.result(m.health,now:h.updatedAt+1200) == .rejected)
+        m.health.projectRequestOK=true
+        precondition(request.result(m.health,now:h.updatedAt+1200) == .confirmed)
+        m.health.projectIndex=1
+        precondition(request.result(m.health,now:h.updatedAt+1200) == .rejected)
+        m.health.pid+=1
+        precondition(request.result(m.health,now:h.updatedAt+1200) == .unknown)
+        m.navigate(2,section:.history)
+        m.navigate(3)
+        precondition(m.tab==3 && m.detail == .connection)
+        m.wx.showingQR=true
+        m.navigate(4)
+        precondition(m.tab==3)
+        m.wx.showingQR=false
+        var windows=0
+        for width:CGFloat in [760,798,920] {
+            for tab in [0,2,3,4] {
+                for section in (Channel(rawValue:tab)==nil ? [.connection]:ChannelSection.allCases) {
+                    m.navigate(tab,section:section)
+                    let checkBoth = Channel(rawValue:tab) != nil && section == .connection
+                    for engine in (checkBoth ? Engine.allCases : [.codex]) {
+                        m.engine=engine
+                        m.wx.engine=engine
+                        let host=NSHostingController(rootView:WindowRoot(m:m))
+                        let size=host.sizeThatFits(in:CGSize(width:width,height:555))
+                        precondition(size.width>0 && size.width<=width+1 && size.height>0 && size.height<=556,
+                                     "AgentLink layout too large: \(tab) \(section) \(engine.title) \(size)")
+                        windows+=1
+                    }
+                }
+            }
+        }
+        let transitions:[(String,ServiceAction,String)]=[
+            ("idle",.pause,"pause.fill"), ("running",.interrupt,"stop.fill"),
+            ("retrying",.interrupt,"stop.fill"), ("approval",.rejectAndStop,"stop.fill"),
+            ("stopping",.stopping,"hourglass"), ("uploading",.uploading,"arrow.up.circle")
+        ]
+        for channel in Channel.allCases {
+            var state=Health()
+            let start=ServiceAction(enabled:false,busy:false,health:state)
+            precondition(start == .start && start.symbol=="play.fill" && start.title(channel)=="启动"+channel.title)
+            for (activity,expected,symbol) in transitions {
+                state.activity=activity
+                let item=ServiceAction(enabled:true,busy:state.hasTask,health:state)
+                precondition(item == expected && item.symbol==symbol)
+                precondition(NSImage(systemSymbolName:item.symbol,accessibilityDescription:nil) != nil)
+                if item == .pause {precondition(item.title(channel)=="暂停"+channel.title)}
+                if item == .rejectAndStop {precondition(item.title(channel)=="拒绝并中断")}
+            }
+        }
+        var readout=Health()
+        for value:Bool? in [nil,false,true] {
+            readout.codexAutoReview=value
+            let decoded=try JSONDecoder().decode(Health.self,from:JSONEncoder().encode(readout))
+            precondition(decoded.codexAutoReview==value)
+        }
+        m.config=cfg;m.config?.enabled=true;m.enabled=true;m.needsSetup=false
+        m.config?.projects=[Project(name:String(repeating:"超长工作区-Workspace",count:12),cwd:project.cwd)]
+        m.health.projectIndex=0
+        m.paths=cfg.paths
+        for engine in Engine.allCases {
+            m.config?.bindings.feishu=engine;m.engine=engine
+            for channel in Channel.allCases {
+                let row=NSHostingController(rootView:QuickChannel(m:m,channel:channel,open:{_,_ in}))
+                let fit=row.sizeThatFits(in:CGSize(width:292,height:300))
+                precondition(fit.width<=293 && fit.height<90,"Channel row overflow: \(fit)")
+            }
+        }
+        let quick=NSHostingController(rootView:QuickPanel(m:m,open:{_,_ in},quit:{}))
+        let panelSize=quick.sizeThatFits(in:CGSize(width:326,height:900))
+        precondition(panelSize.width<=327 && panelSize.height<550)
+        print("PASS · WeChat identity, credential isolation, channel visibility, navigation, project receipts, \(windows) app layouts, menu panel, 14 channel actions and review indicator")
+        print("PASS · \(count) setup reports, 4 private pasteboard checks, \(layouts) SetupCard layouts")
     }
 }

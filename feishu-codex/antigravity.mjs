@@ -1,0 +1,367 @@
+import { spawn } from 'node:child_process';
+import { lstatSync, realpathSync } from 'node:fs';
+import { isAbsolute, resolve, sep } from 'node:path';
+import { createInterface } from 'node:readline';
+
+class AgentError extends Error {
+  constructor(message) { super('Antigravity ' + message); }
+}
+const error = text => new AgentError(text);
+const present = value => typeof value === 'string' && !!value.trim();
+const supported = capability => capability === true || (capability && typeof capability === 'object' && !Array.isArray(capability));
+const cancelled = {outcome:{outcome:'cancelled'}};
+const selected = optionId => ({outcome:{outcome:'selected', optionId}});
+const environment = () => Object.fromEntries(
+  ['HOME','USER','LOGNAME','PATH','TMPDIR','LANG','LC_ALL','SHELL']
+    .filter(k => process.env[k]).map(k => [k,process.env[k]]));
+const inWorkspace = (cwd, path) => path === cwd || path.startsWith(cwd + sep);
+const validId = id => present(id) && id.length <= 512 && !/[\x00-\x1f\x7f]/.test(id);
+function localTarget(cwd, path) {
+  // For creations, check every existing component, including dangling symlinks.
+  if (!present(path) || path.split(sep).includes('..') || /^[a-z][\w+.-]*:/i.test(path)) return false;
+  const target=resolve(cwd,path);
+  if (target===cwd || !inWorkspace(cwd,target)) return false;
+  let current=cwd;
+  for (const part of target.slice(cwd.length+1).split(sep)) {
+    current=resolve(current,part);
+    const stat=lstatSync(current,{throwIfNoEntry:false});
+    if (!stat) break;
+    if (current===target ? !stat.isFile() || stat.nlink!==1 : !stat.isDirectory()) return false;
+  }
+  return true;
+}
+function sameProject(info, cwd) {
+  return info.cwd === cwd && (info.additionalDirectories == null ||
+    (Array.isArray(info.additionalDirectories) && info.additionalDirectories.every(d => d === cwd)));
+}
+function failedRpc(code) {
+  if (code === -32000) return error('需要登录。请先在 Mac 终端登录 agy。');
+  if (code === -32002) return error('找不到该 CLI 会话，请重新选择或发送 /新建。');
+  return error('请求失败，请检查本机 CLI 登录和连接。');
+}
+
+// Describe structured inputs in full. A tool title alone is never a permission request.
+function describe(tool, cwd) {
+  if (tool.status != null && !['pending','in_progress'].includes(tool.status)) return;
+  if (realpathSync(cwd)!==cwd) return;
+  const raw = tool.rawInput || {};
+  if (typeof raw !== 'object' || Array.isArray(raw)) return;
+  if (tool.kind === 'execute') {
+    const {command, commandLine, command_line, CommandLine, ...extra} = raw;
+    const values = [command,commandLine,command_line,CommandLine].filter(x => x != null);
+    if (values.length !== 1 || !present(values[0])) return;
+    const dirs = [raw.cwd,raw.Cwd,raw.workingDirectory,raw.working_directory,raw.dir_path]
+      .filter(x => x != null);
+    const dir = dirs[0] ?? cwd;
+    if (dirs.some(d=>d!==dir) || !present(dir) || dir.split(sep).includes('..')) return;
+    const actual = realpathSync(resolve(cwd, dir));
+    if (!inWorkspace(cwd, actual)) return;
+    const detail = Object.keys(extra).length ? '\n参数 '+JSON.stringify(extra) : '';
+    return {kind:'command', cwd:actual, command:values[0]+detail};
+  }
+  if (tool.kind !== 'edit') return;
+  const diffs = (tool.content || []).filter(x => x?.type === 'diff');
+  const targets=[raw.path,raw.file_path,raw.filePath,raw.TargetFile,raw.target_file].filter(x=>x!=null);
+  if (targets.some(p=>p!==targets[0])) return;
+  const path=targets[0];
+  const hasNewText = [raw.content,raw.newText,raw.new_string,raw.CodeContent,raw.ReplacementContent]
+    .some(x => typeof x === 'string');
+  const chunks = raw.ReplacementChunks;
+  const hasReplacements = Array.isArray(chunks) && chunks.length && chunks.every(x =>
+    typeof x?.TargetContent === 'string' && typeof x.ReplacementContent === 'string');
+  if (!diffs.length && !(present(path) && (hasNewText || hasReplacements))) return;
+  for (const diff of diffs) {
+    if (!present(diff.path) || typeof diff.newText !== 'string' ||
+        (diff.oldText != null && typeof diff.oldText !== 'string')) return;
+  }
+  const paths = [...diffs, ...(tool.locations || [])].map(x => x.path);
+  if (path != null) paths.push(path);
+  if (!paths.every(p=>localTarget(cwd,p))) return;
+  // The bridge also rejects descriptions too large or sensitive to show on one card.
+  return {kind:'edit', cwd, command:JSON.stringify({...(diffs.length ? {diffs} : {}),
+    ...(Object.keys(raw).length ? {input:raw} : {})}, null, 2)};
+}
+
+class Connection {
+  pending = new Map();
+  sequence = 0;
+  calls = new Map();
+  constructor(bin, cwd) {
+    this.cwd = cwd;
+    this.child = spawn(bin, ['acp','--sandbox','--disable-telemetry'],
+      {cwd, env:environment(), stdio:['pipe','pipe','ignore']});
+    this.exited = new Promise(resolve => this.child.once('close',resolve));
+    const disconnected = () => this.fail(error('本地 CLI 连接已断开。'));
+    // A subprocess inheriting agy's stdout can delay EOF even after agy has exited.
+    this.child.once('exit',()=>{
+      const timer=setTimeout(disconnected,250);
+      this.exited.then(()=>clearTimeout(timer));
+    });
+    for (const stream of [this.child,this.child.stdin,this.child.stdout]) stream.on('error',disconnected);
+    const lines = createInterface({input:this.child.stdout,crlfDelay:Infinity});
+    lines.on('close',disconnected);
+    lines.on('error',disconnected);
+    lines.on('line',line => {
+      if (this.failure || !line.trim()) return;
+      try { this.receive(JSON.parse(line)); }
+      catch { this.fail(error('本地 CLI 返回了无效数据。')); }
+    });
+  }
+  send(packet) {
+    if (!this.failure && this.child.stdin.writable)
+      this.child.stdin.write(JSON.stringify({jsonrpc:'2.0',...packet})+'\n');
+  }
+  fail(reason) {
+    if (this.failure) return;
+    this.failure = reason;
+    if (this.permission) {
+      clearTimeout(this.permission.timer);
+      this.permission=null;
+    }
+    this.turn = null;
+    for (const q of this.pending.values()) q.reject(reason);
+    this.pending.clear();
+  }
+  cancel(reason = error('任务已中断。')) {
+    if (this.turn) {
+      if (this.permission) this.permission.finish(cancelled);
+      this.send({method:'session/cancel',params:{sessionId:this.turn.sessionId}});
+    }
+    this.fail(reason);
+  }
+  async request(method, params, ms = 45000) {
+    if (this.failure) throw this.failure;
+    const id = ++this.sequence;
+    const timer = setTimeout(() => this.cancel(error('请求超时，请稍后重试。')),ms);
+    try {
+      return await new Promise((resolve,reject)=>{
+        this.pending.set(id,{resolve,reject,method});
+        this.send({id,method,params});
+      });
+    } finally { clearTimeout(timer); this.pending.delete(id); }
+  }
+  receive({jsonrpc,id,method,params:p,result,error:rpcError}) {
+    if (jsonrpc !== '2.0') return this.fail(error('本地 CLI 协议格式不兼容。'));
+    if (method) {
+      if (id != null) {
+        if (method === 'session/request_permission') this.approve(id,p);
+        else this.send({id,error:{code:-32601,message:'Unsupported client method'}});
+      } else if (method === 'session/update' && this.turn && p?.sessionId === this.turn.sessionId) {
+        this.update(p.update);
+      }
+      return;
+    }
+    const entry = this.pending.get(id);
+    if (!entry) return;
+    this.pending.delete(id);
+    if (entry.method === 'session/prompt') {
+      this.permission?.finish(cancelled);
+      this.turn = null;
+    }
+    if (rpcError) entry.reject(failedRpc(rpcError.code));
+    else if (!result || typeof result !== 'object') entry.reject(error('本地 CLI 响应不完整。'));
+    else entry.resolve(result);
+  }
+  update(u) {
+    if (u?.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text' &&
+        (u.content.annotations?.audience == null || u.content.annotations.audience.includes('user')) &&
+        typeof u.content.text === 'string') this.turn.text += u.content.text;
+    if ((u?.sessionUpdate === 'current_mode_update' && u.currentModeId !== 'default') ||
+        (u?.sessionUpdate === 'config_option_update' &&
+          u.configOptions?.some(x=>x.id==='mode' && x.currentValue!=='default')))
+      return this.cancel(error('权限模式变化，已中断任务。'));
+    if (!['tool_call','tool_call_update'].includes(u?.sessionUpdate) || !validId(u.toolCallId)) return;
+    const previous = this.calls.get(u.toolCallId);
+    this.calls.set(u.toolCallId,{...previous,...u});
+    if (!previous && this.turn.onProgress) {
+      const progress=this.turn.onProgress;
+      Promise.resolve().then(()=>progress('正在处理…')).catch(()=>{});
+    }
+  }
+  approve(id,p) {
+    const options = Array.isArray(p?.options) ? p.options : [];
+    const unambiguous = options.every(o=>validId(o?.optionId)) &&
+      new Set(options.map(o=>o.optionId)).size === options.length;
+    const once = kind => {
+      const matches=options.filter(o=>o?.kind===kind);
+      return unambiguous && matches.length===1 ? matches[0].optionId : undefined;
+    };
+    const allow = once('allow_once'), reject = once('reject_once');
+    const no = reject ? selected(reject) : cancelled;
+    const decline = () => this.send({id,result:no});
+    const turn = this.turn;
+    if (!turn?.onApproval || p?.sessionId !== turn.sessionId || this.permission || !allow ||
+        !validId(p.toolCall?.toolCallId)) return decline();
+    const toolId=p.toolCall.toolCallId;
+    const previous=this.calls.get(toolId);
+    if (['completed','failed'].includes(previous?.status)) return decline();
+    const tool = {...previous, ...p.toolCall};
+    let detail;
+    try { detail=describe(tool,this.cwd); } catch { return decline(); }
+    if (!detail) return decline();
+    this.calls.set(toolId,tool);
+    const finish = result => {
+      if (this.permission?.finish !== finish) return;
+      clearTimeout(this.permission.timer);
+      this.permission=null;
+      this.send({id,result});
+    };
+    this.permission = {finish,timer:setTimeout(()=>finish(no),310000)};
+    Promise.resolve().then(()=>this.turn===turn && turn.onApproval({...detail}))
+      .then(yes=>{
+        if (yes!==true || this.turn!==turn || this.permission?.finish!==finish) return finish(no);
+        // Never apply a decision to a changed tool call or redirected path.
+        const current=describe(this.calls.get(toolId),this.cwd);
+        const same=current?.kind===detail.kind && current.cwd===detail.cwd && current.command===detail.command;
+        finish(same ? selected(allow) : no);
+      }).catch(()=>finish(no));
+  }
+  async init() {
+    const hello = await this.request('initialize',{protocolVersion:1,clientCapabilities:{},
+      clientInfo:{name:'AgentLink',version:'1.0.0'}});
+    if (hello.protocolVersion !== 1) throw error('需要支持 ACP v1 的 agy。');
+    this.capabilities=hello.agentCapabilities || {};
+    this.session=this.capabilities.sessionCapabilities || {};
+  }
+  async list(expected, existingIds) {
+    if (!supported(this.session.list)) throw error('当前 CLI 不支持核对会话目录，请更新 agy。');
+    const found=new Map(), seen=new Set();
+    let cursor;
+    for(let i=0;i<20;i++){
+      const page=await this.request('session/list',{cwd:this.cwd,cursor});
+      if(!Array.isArray(page.sessions)) throw error('会话列表格式无效。');
+      for(const item of page.sessions) {
+        if (!validId(item?.sessionId)) continue;
+        existingIds?.add(item.sessionId);
+        if (!sameProject(item,this.cwd)) {
+          if (item.sessionId === expected) throw error('会话或工作目录不匹配。');
+          continue;
+        }
+        const title = present(item.title) ? item.title.replace(/\s+/g,' ').slice(0,80) : '未命名会话';
+        found.set(item.sessionId,{id:item.sessionId,title,cwd:this.cwd,
+          updatedAt:Math.floor((Date.parse(item.updatedAt)||0)/1000)});
+      }
+      cursor=page.nextCursor;
+      if (!present(cursor)) break;
+      // Before a fork, an already listed ID must never be accepted as its result.
+      if (existingIds && (seen.has(cursor) || i===19)) throw error('会话清单不完整，无法核对分支。');
+      if (seen.has(cursor) || (!existingIds && (expected ? found.has(expected) : found.size>=100))) break;
+      seen.add(cursor);
+    }
+    return [...found.values()].sort((a,b)=>b.updatedAt-a.updatedAt);
+  }
+  resumeMethod() {
+    if (supported(this.session.resume)) return 'session/resume';
+    if (supported(this.session.load) || this.capabilities.loadSession===true) return 'session/load';
+    throw error('当前 CLI 不支持恢复对话，请更新 agy。');
+  }
+  async verifySession(threadId, existingIds) {
+    if (!validId(threadId) || !(await this.list(threadId,existingIds)).some(x=>x.id===threadId))
+      throw error('当前项目中没有此会话，请重新选择或发送 /新建。');
+  }
+  async fork(threadId) {
+    if (!supported(this.session.fork)) throw error('当前 CLI 不支持会话分支，请更新 agy。');
+    this.resumeMethod();
+    const existingIds=new Set();
+    await this.verifySession(threadId,existingIds);
+    // Never load the source or submit a prompt. Only an explicit fork calls this method.
+    const info=await this.request('session/fork',{sessionId:threadId,cwd:this.cwd,mcpServers:[]});
+    if (!validId(info.sessionId) || existingIds.has(info.sessionId) ||
+        !sameProject({cwd:this.cwd,...info},this.cwd)) throw error('无法核对新分支，原会话未切换。');
+    return info.sessionId;
+  }
+  async open(threadId) {
+    const params={cwd:this.cwd,mcpServers:[]};
+    let info;
+    if (threadId != null) {
+      await this.verifySession(threadId);
+      info=await this.request(this.resumeMethod(),{...params,sessionId:threadId});
+    } else info=await this.request('session/new',params);
+    const sessionId=threadId??info.sessionId;
+    if (!validId(sessionId) || (info.sessionId!=null && info.sessionId!==sessionId) ||
+        !sameProject({cwd:this.cwd,...info},this.cwd)) throw error('会话或工作目录不匹配。');
+    return {sessionId,info};
+  }
+  async prompt({threadId,text,onApproval,onProgress}) {
+    const {sessionId,info}=await this.open(threadId);
+    const modes=[info.modes?.currentModeId,info.configOptions?.find(x=>x.id==='mode')?.currentValue]
+      .filter(x=>x!=null);
+    if (!modes.length || modes.some(mode=>mode!=='default')) {
+      const set=await this.request('session/set_mode',{sessionId, modeId:'default'});
+      if ((set.currentModeId ?? set.modeId ?? 'default')!=='default')
+        throw error('无法确认默认权限模式。');
+    }
+    // Ignore replayed content and permission requests until our own prompt begins.
+    const turn=this.turn={sessionId,onApproval,onProgress,text:''};
+    const answer=await this.request('session/prompt',{sessionId,prompt:[{type:'text',text}]},4*3600000);
+    if (answer.stopReason !== 'end_turn') throw error(answer.stopReason === 'cancelled'
+      ? '任务已中断。' : '回复未完成，请在本机确认任务状态。');
+    if (!turn.text.trim()) throw error('本轮没有可展示的回复。');
+    return {threadId:sessionId,text:turn.text.trim()};
+  }
+  async close() {
+    if (this.closing) return this.exited;
+    this.closing=true;
+    this.cancel();
+    this.child.stdin.end();
+    const term=setTimeout(()=>this.child.kill('SIGTERM'),1000);
+    const kill=setTimeout(()=>{
+      this.child.kill('SIGKILL');
+      this.child.stdin.destroy();
+      this.child.stdout.destroy();
+    },3000);
+    try { await this.exited; }
+    finally { clearTimeout(term);clearTimeout(kill); }
+  }
+}
+
+export class Antigravity {
+  #active=new Set();
+  constructor({bin}={}) {
+    if (!present(bin) || !isAbsolute(bin)) throw error('需要指定 agy 的绝对路径。');
+    this.bin=bin;
+  }
+  async #withServer(dir,signal,action) {
+    let rpc,abort;
+    try {
+      if (!isAbsolute(dir)) throw error('需要指定绝对项目路径。');
+      signal.throwIfAborted();
+      rpc=new Connection(this.bin,realpathSync(dir));
+      this.#active.add(rpc);
+      abort=()=>rpc.cancel(signal.reason?.name==='TimeoutError'?error('任务已超时。'):undefined);
+      signal.addEventListener('abort',abort,{once:true});
+      await rpc.init();
+      return await action(rpc);
+    } catch (e) {
+      if (signal.aborted && signal.reason?.name!=='TimeoutError')
+        throw Object.assign(error('任务已中断。'),{name:'AbortError'});
+      throw e instanceof AgentError ? e : error('本地服务不可用，请检查 agy 路径和版本。');
+    } finally {
+      if (abort) signal.removeEventListener('abort',abort);
+      if (rpc) { await rpc.close();this.#active.delete(rpc); }
+    }
+  }
+  async list(cwd) {
+    return this.#withServer(cwd,AbortSignal.timeout(60000),rpc=>rpc.list().then(rows=>rows.slice(0,100)));
+  }
+  async fork(cwd,threadId) {
+    const signal=AbortSignal.timeout(90000);
+    const id=await this.#withServer(cwd,signal,rpc=>{
+      if (rpc.cwd!==cwd) throw error('工作目录已变化，请重新选择项目。');
+      return rpc.fork(threadId);
+    });
+    // The next turn gets a fresh agy process. Verify persistence and recovery
+    // under the same conditions before the bridge replaces its binding.
+    return this.#withServer(cwd,signal,async rpc=>{
+      if (rpc.cwd!==cwd) throw error('工作目录已变化，原会话未切换。');
+      await rpc.open(id);
+      return id;
+    });
+  }
+  async run({cwd,threadId,text,onApproval,onProgress,signal}) {
+    if(!present(text)) throw error('请提供任务内容。');
+    return this.#withServer(cwd,signal??new AbortController().signal,
+      rpc=>rpc.prompt({threadId,text,onApproval,onProgress}));
+  }
+  async close() { await Promise.all([...this.#active].map(rpc=>rpc.close())); }
+}

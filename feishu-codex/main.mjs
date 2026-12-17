@@ -1,25 +1,97 @@
 import { readFileSync, appendFileSync, statSync, lstatSync, renameSync, existsSync,
-  realpathSync, unlinkSync } from 'node:fs';
-import { randomBytes } from 'node:crypto';
-import { resolve } from 'node:path';
+  openSync, closeSync, fstatSync, constants,
+  realpathSync, unlinkSync, mkdirSync, readdirSync, rmdirSync, writeFileSync, mkdtempSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Codex } from './codex.mjs';
 import { Bridge, storeState } from './bridge.mjs';
 import { Lark } from './lark.mjs';
+
+// A route is fixed for the lifetime of its listener. Never silently send a
+// message to a different provider when the selected agent is unavailable.
+export async function bindAgent(cfg, channel) {
+  if (!['feishu','wechat'].includes(channel)) throw Error('unsupported_channel');
+  const engine = channel === 'wechat' ? cfg.engine :
+    Object.hasOwn(cfg, 'bindings') ? cfg.bindings?.[channel] : 'codex';
+  if (engine !== 'codex' && engine !== 'antigravity') throw Error('invalid_binding');
+  const bin = channel === 'wechat' ? cfg.bin : engine === 'codex' ? cfg.codex : cfg.agy;
+  if (typeof bin !== 'string' || !isAbsolute(bin) || /[\0\r\n]/.test(bin)) throw Error('invalid_agent_path');
+  const Adapter = engine === 'codex' ? Codex : (await import('./antigravity.mjs')).Antigravity;
+  return { engine, agent: new Adapter({ bin, channel }) };
+}
+
+// Publish a non-empty directory by rename. A process which dies before the
+// rename leaves no lock, and a replacement cannot overwrite a live holder.
+// Only remove the exact, random marker observed on the dead owner.
+export function workspaceLocks(root) {
+  if (!isAbsolute(root)) throw Error('invalid_lock_dir');
+  mkdirSync(root, {recursive:true, mode:0o700});
+  const info = lstatSync(root);
+  if (!info.isDirectory() || info.uid !== process.getuid() || (info.mode & 0o022))
+    throw Error('invalid_lock_dir');
+  function remove(dir, marker) {
+    try { unlinkSync(resolve(dir, marker)); }
+    catch (err) { if (err.code !== 'ENOENT') throw err; }
+    try { rmdirSync(dir); }
+    catch (err) { if (!['ENOTEMPTY','EEXIST','ENOENT'].includes(err.code)) throw err; }
+  }
+  return cwd => {
+    const st = statSync(cwd, {bigint:true});
+    if (!st.isDirectory()) throw Error('invalid_project');
+    const key = createHash('sha256').update(String(st.dev)+':'+st.ino).digest('hex');
+    const target = resolve(root, key);
+    const staging = mkdtempSync(resolve(root, '.next-'));
+    const marker = process.pid+'-'+randomBytes(16).toString('hex');
+    let acquired = false;
+    try {
+      writeFileSync(resolve(staging, marker),'',{flag:'wx',mode:0o600});
+      for (let attempt=0; attempt<3; attempt++) {
+        try {
+          renameSync(staging, target);
+          acquired = true;
+          return () => remove(target, marker);
+        } catch (err) {
+          if (!['ENOTEMPTY','EEXIST'].includes(err.code)) throw err;
+        }
+        let names;
+        try {
+          const held = lstatSync(target);
+          if (!held.isDirectory() || held.uid !== process.getuid()) throw Error('invalid_lock');
+          names = readdirSync(target);
+        } catch (err) { if (err.code==='ENOENT') continue; throw err; }
+        if (!names.length) continue; // released between rename and inspection
+        const match = names.length===1 && /^([1-9]\d{0,9})-[a-f0-9]{32}$/.exec(names[0]);
+        if (!match) throw Error('invalid_lock');
+        try { process.kill(Number(match[1]),0); return null; }
+        catch (err) { if (err.code!=='ESRCH') return null; }
+        remove(target,names[0]);
+      }
+      return null;
+    } finally { if (!acquired) remove(staging,marker); }
+  };
+}
 
 const ERRORS = new Set([
   'lark_identity_mismatch', 'lark_ws_locked', 'lark_ws_timeout', 'lark_ws_spawn_error',
   'lark_ws_io_error', 'lark_ws_disconnected', 'lark_ws_closed', 'lark_receive_error',
   'lark_disconnect_error', 'promise_error', 'unexpected_error', 'startup_error',
   'writer_busy', 'turn_error', 'route_error', 'send_error', 'file_error',
-  'card_failed','card_update_failed',
+  'card_failed','card_update_failed','wechat_expired','wechat_error',
 ]);
 const EVENTS = new Set([
   ...ERRORS, 'starting', 'ready', 'stopping', 'restart_requested', 'lark_ws_connected',
   'approval_requested', 'approval_granted', 'approval_denied', 'stop_requested',
   'owner_message', 'reply_sent', 'project_changed', 'project_reset', 'thread_selected',
-  'thread_new', 'turn_start', 'turn_completed', 'turn_cancelled', 'result_delivered',
-  'uploading', 'file_sent', 'stop_blocked',
+  'thread_new', 'thread_forked', 'manual_fork', 'section_failed', 'turn_start', 'turn_completed', 'turn_cancelled', 'result_delivered',
+  'codex_retry','result_recalled',
+  'feedback_sent','feedback_filtered','feedback_unavailable',
+  'followup_received','followup_accepted','followup_deferred','followup_started','followup_uncertain',
+  'uploading', 'file_sent', 'stop_blocked','workspace_busy','wechat_connected','wechat_retry',
+  'progress_unavailable','inbox_error','quote_unavailable','wechat_typing_unavailable','wechat_approval_no_receipt','wechat_quote_missing',
+  'wechat_quote_no_receipt','wechat_quote_invalid','wechat_quote_mismatch','wechat_quote_matched',
+  'review_enabled','review_disabled','review_unreadable','review_active','review_manual',
+  'review_approved','review_denied','review_timed_out','review_aborted',
   'card_sent','card_updated','test_requested','test_approved','test_declined',
 ]);
 
@@ -28,104 +100,161 @@ export function monitor(base, { now = Date.now, pid = process.pid } = {}) {
   const started = now();
   const health = storeState(resolve(base, 'health.json'));
   const logPath = resolve(base, 'service.log');
-  const request = resolve(base, 'stop-request.json');
+  const stopRequest = resolve(base, 'stop-request.json');
+  const projectRequest = resolve(base, 'project-request.json');
   let bridge, lastStop = 0;
+  let projectRequestAt = 0, projectRequestOK = false, wasBusy = false, busyThrough = 0;
   let connection = 'connecting', lastEvent = 'starting', lastError = '';
   let lastMessageAt = 0, lastResultAt = 0;
   function update() {
+    const updatedAt = now();
+    // A request written during a turn must still be rejected if the turn
+    // completes between the file write and the next polling tick.
+    const busy = bridge?.projectBusy ?? false;
+    if (wasBusy && !busy) busyThrough = updatedAt;
+    wasBusy = busy;
     const name = bridge?.project?.name || '';
-    const project = /(?:\b(?:ou|om|oc|cli)_[\w-]+|\bsk-[\w-]{20,}|[\x00-\x1f]|(?:token|secret|password|key)\s*[:=])/i.test(name)
+    const project = /(?:\b(?:ou|om|oc|cli)_[\w-]+|@im\.(?:wechat|bot)|\bsk-[\w-]{20,}|[\x00-\x1f]|(?:token|secret|password|key)\s*[:=])/i.test(name)
       ? '当前项目' : name;
     health.write({
-      updatedAt: now(), pid, connection, activity: connection === 'offline' ? 'idle' : bridge?.activity || 'idle',
-      project, lastEvent, lastError, lastMessageAt, lastResultAt,
+      updatedAt, pid, connection, activity: connection === 'offline' ? 'idle' : bridge?.inbox?.busy&&bridge.activity==='idle'?'running':bridge?.activity || 'idle',
+      projectIndex: bridge?.s.idx ?? -1, projectRequestAt, projectRequestOK,
+      engine: bridge?.engine, project, lastEvent, lastError, lastMessageAt, lastResultAt,
+      codexAutoReview: bridge?.channel==='wechat' && bridge.engine==='codex' ? bridge.autoReview : undefined,
     });
   }
   function log(value) {
     const code = EVENTS.has(value) ? value : 'status';
+    if (code===lastEvent && ['wechat_error','wechat_expired'].includes(code)) return;
     lastEvent = code;
     const at = now();
-    if (code === 'ready' || code === 'lark_ws_connected') connection = 'online';
-    if (code === 'stopping' || code === 'restart_requested') connection = 'offline';
+    if (['ready','lark_ws_connected','wechat_connected'].includes(code)) connection = 'online';
+    if (code === 'wechat_retry') connection = 'connecting';
+    if (['stopping','restart_requested','wechat_expired','wechat_error'].includes(code)) connection = 'offline';
     if (code === 'owner_message') lastMessageAt = at;
-    if (code === 'result_delivered' || code === 'file_sent') lastResultAt = at;
+    if (['result_delivered','result_recalled','file_sent'].includes(code)) lastResultAt = at;
     if (ERRORS.has(code)) lastError = code;
-    if (['ready', 'result_delivered', 'thread_new', 'thread_selected', 'project_changed','card_sent'].includes(code))
+    if (['ready','wechat_connected','result_delivered', 'result_recalled', 'thread_new', 'thread_selected', 'thread_forked', 'project_changed','card_sent'].includes(code))
       lastError = '';
     if (existsSync(logPath) && statSync(logPath).size > 524288) renameSync(logPath, logPath + '.1');
     appendFileSync(logPath, new Date(at).toISOString() + ' ' + code + '\n', { mode: 0o600 });
     update();
   }
-  function consumeStop() {
-    if (!existsSync(request)) return false;
+  function takeRequest(request, lastAt, fields) {
+    if (!existsSync(request)) return;
     // Claim one atomic request before opening it. A newer request stays at the original path.
     const claim = request + '.' + randomBytes(8).toString('hex');
-    let data;
+    let data, fd;
     try {
-      if (!lstatSync(request).isFile()) return false;
+      if (!lstatSync(request).isFile()) return;
       renameSync(request, claim);
-      const st = lstatSync(claim);
-      if (!st.isFile() || st.nlink !== 1 || st.size > 512 || st.uid !== process.getuid()) return false;
-      data = JSON.parse(readFileSync(claim, 'utf8'));
-    } catch { return false; }
-    finally { try { unlinkSync(claim); } catch {} }
+      fd = openSync(claim, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      const st = fstatSync(fd);
+      if (!st.isFile() || st.nlink !== 1 || st.size > 512 || st.uid !== process.getuid() || (st.mode & 0o022)) return;
+      data = JSON.parse(readFileSync(fd, 'utf8'));
+    } catch { return; }
+    finally {
+      if (fd !== undefined) closeSync(fd);
+      try { unlinkSync(claim); } catch {}
+    }
     const at = data?.at;
-    if (data?.pid !== pid || !Number.isSafeInteger(at)) return false;
+    if (data?.pid !== pid || !Number.isSafeInteger(at)) return;
     const age = now() - at;
-    if (Object.keys(data).length !== 2 ||
-        at < started || at <= lastStop || age < 0 || age > 30000) return false;
-    lastStop = at;
-    if (!bridge || at < bridge.activeSince || bridge.closed) return false;
+    if (Object.keys(data).length !== fields || at < started || at <= lastAt || age < 0 || age > 30000) return;
+    return data;
+  }
+  function consumeStop() {
+    const data = takeRequest(stopRequest, lastStop, 2);
+    if (!data) return false;
+    lastStop = data.at;
+    if (!bridge || data.at < bridge.activeSince || bridge.closed) return false;
     const result = bridge.cancel();
     if (result === 'uploading') log('stop_blocked');
-    return result === 'turn' || result === 'approval';
+    return result === 'turn' || result === 'approval' || result === 'receiving';
+  }
+  function consumeProject() {
+    const data = takeRequest(projectRequest, projectRequestAt, 3);
+    if (!data || !Object.hasOwn(data, 'index')) return false;
+    projectRequestAt = data.at;
+    projectRequestOK = connection === 'online' && data.at > busyThrough &&
+      !!bridge && bridge.selectProject(data.index);
+    if (projectRequestOK) log('project_changed');
+    else update();
+    return projectRequestOK;
   }
   return {
-    update, log, consumeStop,
+    update, log, consumeStop, consumeProject,
     bind(instance) { bridge = instance; if (instance.s.projectReset) log('project_reset'); else update(); },
   };
 }
 
-async function main() {
+export async function serve({channel,base,readConfig,createTransport}) {
   process.umask(0o077);
-  const base = process.env.FEISHU_CODEX_HOME || fileURLToPath(new URL('.', import.meta.url));
   const parent = process.env.FEISHU_CODEX_PARENT;
   const orphaned = () => parent !== undefined && String(process.ppid) !== parent;
-  const { log, bind, update, consumeStop } = monitor(base);
-  let exiting = false, heartbeat, poll, lark, bridge;
-  async function end(code) {
+  const { log, bind, update, consumeStop, consumeProject } = monitor(base);
+  let exiting = false, heartbeat, poll, transport, bridge;
+  // Shutdown aborts in-flight sends and approvals. Their cleanup events must
+  // not replace an expired credential's terminal status in health.json.
+  const whileActive = event => { if (!exiting) log(event); };
+  async function end(code,reason=code?'restart_requested':'stopping') {
     if (exiting) return;
     exiting = true;
     clearInterval(heartbeat);
     clearInterval(poll);
     setTimeout(() => process.exit(code), 5000).unref();
-    try { log(code ? 'restart_requested' : 'stopping'); } catch {}
-    await Promise.allSettled([lark?.close(), bridge?.close()]);
+    try { log(reason); } catch {}
+    await Promise.allSettled([transport?.close(), bridge?.close()]);
     process.exit(code);
   }
-  const fail = key => { try { log(key); } catch {} void end(1); };
+  const fail = key => {
+    if (exiting) return;
+    if (channel==='wechat') {
+      const expired = key==='wechat_expired';
+      void end(expired?23:1,expired?'wechat_expired':'wechat_error');
+    } else {
+      try { log(key); } catch {}
+      void end(1);
+    }
+  };
   process.on('uncaughtException', () => fail('unexpected_error'));
   process.on('unhandledRejection', () => fail('promise_error'));
   for (const s of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(s, () => void end(0));
   try {
     if (orphaned()) return end(0);
     log('starting');
-    const cfg = JSON.parse(readFileSync(resolve(base, 'settings.json'), 'utf8'));
-    lark = new Lark({ bin: cfg.lark, appId: cfg.appId, owner: cfg.owner, log });
-    const codex = new Codex({ bin: cfg.codex });
-    bridge = new Bridge({ owner: cfg.owner, projects: cfg.projects,
-      store: storeState(resolve(base, 'state.json')), lark, codex, log, changed: update });
-    bind(bridge);
-    heartbeat = setInterval(update, 15000);
     poll = setInterval(() => {
       if (orphaned()) void end(0);
-      else consumeStop();
+      else if (bridge) { consumeStop(); consumeProject(); }
     }, 400);
-    await lark.start(m => bridge.receive(m), () => void end(1));
-    if (!exiting) log('ready');
+    const cfg = await readConfig();
+    const binding = await bindAgent(cfg, channel);
+    if (exiting || orphaned()) return end(0);
+    const acquire = workspaceLocks(process.env.AGENTLINK_LOCK_DIR ??
+      (channel==='feishu' ? resolve(base,'locks') : ''));
+    transport = createTransport(cfg, whileActive);
+    bridge = new Bridge({ owner: cfg.owner, projects: cfg.projects, channel,
+      botId:cfg.botId, boundAt:cfg.boundAt, acquire, transport,
+      inboxBase:channel==='wechat'?base:undefined,
+      reviewStore:channel==='wechat'&&binding.engine==='codex'?storeState(resolve(base,'codex-review.json')):undefined,
+      store: storeState(resolve(base, 'state.json')), ...binding, log:whileActive, changed:update });
+    bind(bridge);
+    heartbeat = setInterval(update, 15000);
+    await transport.start(m => bridge.receive(m), reason => {
+      if (channel==='wechat') fail(reason);
+      else void end(1);
+    });
+    if (!exiting && channel==='feishu') log('ready');
   } catch (error) {
     if (!exiting) fail(ERRORS.has(error.message) ? error.message : 'startup_error');
   }
 }
 
-if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) await main();
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const base = process.env.FEISHU_CODEX_HOME || fileURLToPath(new URL('.', import.meta.url));
+  await serve({
+    channel:'feishu', base,
+    readConfig:() => JSON.parse(readFileSync(resolve(base, 'settings.json'), 'utf8')),
+    createTransport:(cfg,log) => new Lark({bin:cfg.lark, appId:cfg.appId, owner:cfg.owner, log}),
+  });
+}

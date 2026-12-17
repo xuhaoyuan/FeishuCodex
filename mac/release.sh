@@ -2,7 +2,7 @@
 # Build a signed update locally. Nothing is uploaded by this script.
 set -euo pipefail
 cd "$(dirname "$0")"
-base="$(mktemp -d /private/tmp/FeishuCodex-release.XXXXXXXX)"
+base="$(mktemp -d /private/tmp/AgentLink-release.XXXXXXXX)"
 SPARKLE="$(bash sparkle.sh)"
 account=local.feishu.codex.mac
 readkey() { /usr/libexec/PlistBuddy -c "Print :$1" Info.plist; }
@@ -14,13 +14,13 @@ build="$(readkey CFBundleVersion)"
 minimum="$(readkey LSMinimumSystemVersion)"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$build" =~ ^[0-9]+$ && "$minimum" =~ ^[0-9.]+$ ]]
 url="https://github.com/xuhaoyuan/FeishuCodex/releases/download/v$version"
-file="FeishuCodex-$version-arm64.dmg"
+file="AgentLink-$version-arm64.dmg"
 dist="$base/release"
 stage="$base/stage"
 mkdir "$dist"
 BUILD_DIR="$stage" bash build.sh
 ln -s /Applications "$stage/Applications"
-hdiutil create -volname FeishuCodex -srcfolder "$stage" -format UDZO -fs HFS+ "$dist/$file"
+hdiutil create -volname AgentLink -srcfolder "$stage" -format UDZO -fs HFS+ "$dist/$file"
 hdiutil verify "$dist/$file" >/dev/null
 cd "$dist"
 signer="$SPARKLE/bin/sign_update"
@@ -31,10 +31,10 @@ cat > appcast.xml <<XML
 <?xml version="1.0" encoding="utf-8"?>
 <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
   <channel>
-    <title>FeishuCodex</title>
+    <title>AgentLink</title>
     <sparkle:bundleIdentifier>$account</sparkle:bundleIdentifier>
     <item>
-      <title>FeishuCodex $version</title>
+      <title>AgentLink $version</title>
       <pubDate>$(LC_ALL=C date -u '+%a, %d %b %Y %H:%M:%S +0000')</pubDate>
       <sparkle:version>$build</sparkle:version>
       <sparkle:shortVersionString>$version</sparkle:shortVersionString>

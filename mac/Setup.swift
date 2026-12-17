@@ -4,20 +4,25 @@ import Darwin
 
 /// This text deliberately includes no machine-specific path, login, diagnostics or event data.
 enum Setup {
-    static let prompt = "请直接帮我配置这台 Mac 上的 FeishuCodex，找到「应用程序」或「~/Applications」下已安装的 FeishuCodex.app，先校验应用签名完整性并阅读包内 Contents/Resources/AI-SETUP.md，按规则用我的飞书和本机 Codex 自动检查、补齐依赖、绑定、启动并验证，优先复用已有机器人，不覆盖配置或泄露凭据，需要我登录、确认或审批时再提醒我。"
+    static func prompt(for engine:Engine) -> String {
+        "请帮我配置这台 Mac 上的 AgentLink，将飞书绑定到 " + engine.title + "。在「应用程序」或「~/Applications」中找到 AgentLink.app，先校验应用签名完整性并阅读包内 Contents/Resources/AI-SETUP.md，按规则检查、补齐依赖、启动并验证。优先复用已有机器人，保护原有配置和凭据。需要我登录、确认或审批时再提醒我。"
+    }
+    static func wechatPrompt(for engine:Engine) -> String {
+        "请帮我配置这台 Mac 上的 AgentLink，让本人微信连接 "+engine.title+"。找到已安装的 AgentLink.app，校验签名并按包内 Contents/Resources/AI-SETUP.md 的微信步骤检查和启动。保留飞书及现有项目，二维码、验证码和授权只由我在本机处理，不输出凭据。"
+    }
     static let ticket = file("setup-request.json")
-    struct Request: Codable { let requestedAt: Int64 }
-    static func claim() -> Bool {
-        guard fm.fileExists(atPath:ticket.path) else { return false }
+    struct Request: Codable { let requestedAt: Int64; let engine:Engine?; var wechat:Bool? }
+    static func claim() -> Request? {
+        guard fm.fileExists(atPath:ticket.path) else { return nil }
         let local = file("setup-" + UUID().uuidString)
-        do { try fm.moveItem(at:ticket,to:local) } catch { return false }
+        do { try fm.moveItem(at:ticket,to:local) } catch { return nil }
         defer { try? fm.removeItem(at:local) }
         var st=stat()
         guard lstat(local.path,&st)==0, st.st_mode & S_IFMT == S_IFREG, st.st_uid==getuid(),
               st.st_nlink==1, st.st_size>0, st.st_size<256,
-              let r=decode(local,Request.self) else {return false}
+              let r=decode(local,Request.self) else {return nil}
         let now=time()
-        return r.requestedAt <= now && r.requestedAt >= now-90000
+        return r.requestedAt <= now && r.requestedAt >= now-90000 ? r : nil
     }
     static func report(_ cfg:Config?, _ r:Report, _ profile:FeishuSetup, _ health:Health?, running:Bool,
                        invalid:Bool, legacy:Bool, pending:Bool) -> [String:Any] {
@@ -34,18 +39,22 @@ enum Setup {
         if mismatch {issues.append("飞书身份与现有绑定不同，需本人核对。")}
         if legacy {issues.append("检测到旧服务，禁止重复订阅。")}
         let current = running && health.map { $0.updatedAt >= time()-45000 && $0.updatedAt <= time()+1000 } == true
-        let online = cfg?.enabled == true && current && health?.connection == "online"
+        let selected=cfg?.bindings.feishu ?? r.engine
+        let matches=(health?.engine ?? .codex) == selected
+        let online = cfg?.enabled == true && current && matches && health?.connection == "online"
         return ["version":appVersion, "profile":status,
-                "nodeReady":r.nodeReady, "codexReady":r.codexReady, "larkReady":r.larkReady,
+                "engine":selected.rawValue,"engineReady":r.engine==selected && r.ready,
+                "agyReady":r.agyReady,"nodeReady":r.nodeReady, "codexReady":r.codexReady, "larkReady":r.larkReady,
                 "feishuReady":r.feishuReady, "configured":cfg != nil, "enabled":cfg?.enabled == true,
                 "online":online, "busy":current && health?.activity != "idle",
                 "loginItem":fm.fileExists(atPath:userAgent.path),
                 "needsReview":invalid || legacy || mismatch || status=="conflict",
                 "requestPending":pending, "issues":issues]
     }
-    static func status() -> [String:Any] {
+    static func status(_ requested:Engine?=nil) -> [String:Any] {
         let cfg=decode(file("settings.json"),Config.self)
-        let r=Doctor.inspect(node:cfg?.node ?? "",codex:cfg?.codex ?? "",lark:cfg?.lark ?? "",verify:true)
+        let r=Doctor.inspect(node:cfg?.node ?? "",codex:cfg?.codex ?? "",lark:cfg?.lark ?? "",verify:true,
+                             agy:cfg?.agy ?? "",engine:cfg?.bindings.feishu ?? requested ?? .codex)
         let h=decode(file("health.json"),Health.self)
         let running=h.map { $0.pid>1 && kill($0.pid,0)==0 } ?? false
         return report(cfg,r,FeishuSetup.inspect(FeishuSetup.target),h,running:running,
@@ -53,31 +62,55 @@ enum Setup {
                       legacy:fm.fileExists(atPath:oldAgent.path),pending:fm.fileExists(atPath:ticket.path))
     }
     static func handleCLI(_ args:[String]) -> Int32? {
-        if args == ["--setup-status"] {
-            guard let bytes=try? JSONSerialization.data(withJSONObject:status(),options:[.sortedKeys]) else{return 1}
+        guard let action=args.first, ["--setup-status","--setup-prompt","--setup","--wechat-status","--wechat-prompt","--wechat-setup"].contains(action) else {return nil}
+        let selected=args.count==3 && args[1]=="--engine" ? Engine(rawValue:args[2]):nil
+        guard args.count==1 || selected != nil else {print("可使用 --engine codex 或 --engine antigravity");return 2}
+        if action=="--wechat-prompt" {
+            print(wechatPrompt(for:selected ?? decode(WeChatProfile.location,WeChatProfile.self)?.engine ?? .codex));return 0
+        }
+        if action=="--wechat-status" {
+            let p=decode(WeChatProfile.location,WeChatProfile.self)
+            let h=p.flatMap {decode($0.status,Health.self)}
+            let e=p?.engine ?? selected ?? .codex
+            let defaults=decode(file("settings.json"),Config.self)?.paths ?? Paths()
+            let paths=p?.preferences(defaults) ?? defaults
+            let r=Doctor.inspect(node:paths.node,codex:paths.codex,lark:"",verify:true,agy:paths.agy,engine:e,requireFeishu:false)
+            let live=h.map{$0.pid>1 && kill($0.pid,0)==0 && time()-$0.updatedAt<65000 && $0.updatedAt<=time()+1000} ?? false
+            let obj:[String:Any]=["version":appVersion,"channel":"wechat","configured":p != nil,"engine":e.rawValue,
+                "enabled":p?.enabled==true,"engineReady":r.ready,"nodeReady":r.nodeReady,"expired":p?.expired==true,
+                "online":p?.enabled==true && live && h?.connection=="online" && h?.engine==e,
+                "busy":live && h?.activity != "idle","issues":r.issues,
+                "needsReview":p==nil && fm.fileExists(atPath:WeChatProfile.location.path)]
+            guard let bytes=try? JSONSerialization.data(withJSONObject:obj,options:[.sortedKeys]) else {return 1}
+            print(String(decoding:bytes,as:UTF8.self));return 0
+        }
+        if action=="--setup-status" {
+            guard let bytes=try? JSONSerialization.data(withJSONObject:status(selected),options:[.sortedKeys]) else{return 1}
             print(String(decoding:bytes,as:UTF8.self))
             return 0
         }
-        if args == ["--setup-prompt"] {print(prompt);return 0}
-        guard args == ["--setup"] else {return nil}
+        if action=="--setup-prompt" {
+            print(prompt(for:selected ?? decode(file("settings.json"),Config.self)?.bindings.feishu ?? .codex)); return 0
+        }
         let path=bundle.bundleURL.resolvingSymlinksInPath().path
-        guard ["/Applications/FeishuCodex.app",home.appendingPathComponent("Applications/FeishuCodex.app").path].contains(path) else {
-            print("请先将 FeishuCodex.app 安装到「应用程序」，然后重试。");return 2
+        guard AppLocation.validPaths.contains(path) else {
+            print("请先将 AgentLink.app 安装到「应用程序」，然后重试。");return 2
         }
         do {
             // Local request can only open the interactive setup. No commands, credentials or settings are accepted.
             try secureDir(store)
-            try write(Request(requestedAt:time()),ticket)
+            try write(Request(requestedAt:time(),engine:selected,wechat:action=="--wechat-setup"),ticket)
             let p=Process()
             p.executableURL=URL(fileURLWithPath:"/usr/bin/open")
             p.arguments=[path]
             try p.run();p.waitUntilExit()
             if p.terminationStatus != 0 {throw CocoaError(.executableNotLoadable)}
-            print("已请求在 FeishuCodex 中检查配置。请在本机确认授权，使用 --setup-status 核验实际结果。")
+            if action=="--wechat-setup" {print("请在 AgentLink 微信页中扫码并确认，使用 --wechat-status 核验。");return 0}
+            print("已请求在 AgentLink 中检查配置。请在本机确认授权，使用 --setup-status 核验实际结果。")
             return 0
         }catch{
             try? fm.removeItem(at:ticket)
-            print("无法打开配置引导，请从已安装的 FeishuCodex 设置页启动。")
+            print("无法打开配置引导，请从已安装的 AgentLink 设置页启动。")
             return 1
         }
     }
@@ -87,12 +120,26 @@ enum Setup {
     var damagedConfig:Bool {config==nil && fm.fileExists(atPath:file("settings.json").path)}
     func copySetup(_ board:NSPasteboard = .general) {
         board.clearContents()
-        copiedSetup=board.setString(Setup.prompt,forType:.string)
+        copiedSetup=board.setString(Setup.prompt(for:engine),forType:.string)
         if !copiedSetup {issue="无法访问剪贴板，请点「查看指令」手动复制。"}
     }
     func handleSetupRequest(){
-        guard !isLocked,!terminating,Setup.claim() else{return}
+        guard !isLocked,!wx.locked,!terminating,let request=Setup.claim() else{return}
+        if request.wechat==true {
+            showWechat()
+            guard !wx.bound else {return}
+            wx.engine=request.engine ?? wx.engine
+            wx.check(.pair,projects:projects)
+            return
+        }
         showSetup()
+        if let selected=request.engine {
+            if config==nil {engine=selected}
+            else if activeEngine != selected {
+                info="当前已绑定 "+activeEngine.title+"。请在设置中选择 "+selected.title+" 并确认更换。"
+                return
+            }
+        }
         beginSetup()
     }
     func beginSetup() {
@@ -113,7 +160,7 @@ enum Setup {
     }
     func advanceSetup(_ r:Report) {
         guard !setupInProgress,!terminating,config==nil,!damagedConfig,
-              !fm.fileExists(atPath:oldAgent.path),r.nodeReady,r.codexReady,r.larkReady else {return}
+              !fm.fileExists(atPath:oldAgent.path),r.nodeReady,r.ready,r.larkReady else {return}
         switch FeishuSetup.inspect(FeishuSetup.target) {
         case .create where r.appId.isEmpty, .login where r.owner.isEmpty:
             setupInProgress=true

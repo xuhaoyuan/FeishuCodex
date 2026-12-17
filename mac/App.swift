@@ -33,25 +33,26 @@ import Sparkle
         model.checkUpdates={ [weak self] in self?.checkUpdates() }
         makeMenus()
         window=NSWindow(contentRect:NSRect(x:0,y:0,width:798,height:577),styleMask:[.titled,.closable,.resizable,.miniaturizable],backing:.buffered,defer:false)
-        window.title="FeishuCodex";window.titleVisibility = .hidden;window.titlebarAppearsTransparent=true
+        window.title="AgentLink";window.titleVisibility = .hidden;window.titlebarAppearsTransparent=true
         window.isReleasedWhenClosed=false;window.delegate=self
         window.contentView=NSHostingView(rootView:WindowRoot(m:model))
         window.contentMinSize=NSSize(width:760,height:555)
         window.setContentSize(NSSize(width:798,height:577));window.center()
-        window.setFrameAutosaveName("FeishuCodexMain")
+        window.setFrameAutosaveName("FeishuCodexMain") // Restore the window position from previous versions.
         status=NSStatusBar.system.statusItem(withLength:NSStatusItem.variableLength)
         status.button?.imagePosition = .imageLeading
         status.button?.target=self;status.button?.action=#selector(toggle)
-        status.button?.setAccessibilityLabel("FeishuCodex")
+        status.button?.setAccessibilityLabel("AgentLink")
         popup.behavior = .transient
         popup.animates=false
-        popup.contentViewController=NSHostingController(rootView:QuickPanel(m:model,open:{[weak self] index in
-            self?.show(index)
+        popup.contentViewController=NSHostingController(rootView:QuickPanel(m:model,open:{[weak self] index,section in
+            self?.show(index,section:section)
         },quit:{[weak self] in self?.popup.performClose(nil);NSApp.terminate(nil)}))
         model.refresh={ [weak self] in self?.updateStatus() }
+        model.showWechat={ [weak self] in self?.show(3) }
         model.showSetup={ [weak self] in self?.show(2) }
         updateStatus()
-        if CommandLine.arguments.contains("--login") && model.config != nil {
+        if CommandLine.arguments.contains("--login") && (model.config != nil || model.wx.bound) {
             NSApp.setActivationPolicy(.accessory)
         } else {show(model.tab)}
         model.begin()
@@ -63,13 +64,13 @@ import Sparkle
             let i=NSMenuItem(title:name,action:nil,keyEquivalent:"");i.submenu=menu;bar.addItem(i)
             return menu
         }
-        let app=item("FeishuCodex")
-        app.addItem(withTitle:"关于 FeishuCodex",action:#selector(NSApplication.orderFrontStandardAboutPanel(_:)),keyEquivalent:"")
+        let app=item("AgentLink")
+        app.addItem(withTitle:"关于 AgentLink",action:#selector(NSApplication.orderFrontStandardAboutPanel(_:)),keyEquivalent:"")
         app.addItem(withTitle:"检查更新…",action:#selector(checkUpdates),keyEquivalent:"").target=self
         app.addItem(.separator())
         app.addItem(withTitle:"设置…",action:#selector(settings),keyEquivalent:",").target=self
-        app.addItem(withTitle:"隐藏 FeishuCodex",action:#selector(NSApplication.hide(_:)),keyEquivalent:"h")
-        app.addItem(.separator());app.addItem(withTitle:"退出 FeishuCodex",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
+        app.addItem(withTitle:"隐藏 AgentLink",action:#selector(NSApplication.hide(_:)),keyEquivalent:"h")
+        app.addItem(.separator());app.addItem(withTitle:"退出 AgentLink",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
         let edit=item("编辑")
         for (name,sel,key) in [("撤销","undo:","z"),("剪切","cut:","x"),("拷贝","copy:","c"),("粘贴","paste:","v"),("全选","selectAll:","a")]{
             edit.addItem(withTitle:name,action:NSSelectorFromString(sel),keyEquivalent:key)
@@ -82,15 +83,18 @@ import Sparkle
         NSApp.mainMenu=bar
     }
     func updateStatus(){
-        let text=model.label
+        let feishu = !model.shownChannels.contains(.feishu) ? nil:"飞书 "+model.activeEngine.title+" · "+model.label
+        let wechat=model.shownChannels.contains(.wechat) ? "微信 "+model.wx.actual.title+" · "+model.wx.label:nil
+        let text=(["AgentLink"]+[feishu,wechat].compactMap{$0}).joined(separator:"  |  ")
         if lastStatus==text{return}
         lastStatus=text
-        let icon=NSImage(named:"Status") ?? NSImage(systemSymbolName:"terminal",accessibilityDescription:"FeishuCodex")
+        let icon=NSImage(named:"Status") ?? NSImage(systemSymbolName:"terminal",accessibilityDescription:"AgentLink")
         icon?.size=NSSize(width:18,height:18);icon?.isTemplate=true
         status.button?.image=icon
-        let badge=model.health.activity=="approval" ? " !" : (model.busy ? " •":(model.workerOnline ? "":" ◦"))
+        let badge=(model.health.activity=="approval" || model.wx.health.activity=="approval") ? " !" : (model.anyBusy ? " •":(model.connected ? "":" ◦"))
         status.button?.title=badge
-        status.button?.toolTip="FeishuCodex · "+text
+        status.button?.toolTip=text
+        status.button?.setAccessibilityLabel(text)
     }
     @objc func toggle(){
         if popup.isShown {popup.performClose(nil);return}
@@ -100,20 +104,20 @@ import Sparkle
             popup.contentViewController?.view.window?.makeKey()
         }
     }
-    @objc func settings(){show(2)}
+    @objc func settings(){show(4)}
     @objc func checkUpdates(){
         popup.performClose(nil)
-        if model.busy || model.changing {
+        if model.channelBusy {
             let alert=NSAlert();alert.messageText="请等当前任务结束后再检查更新。";alert.runModal();return
         }
-        if !window.isVisible {show(2)}
+        if !window.isVisible {show(4)}
         NSApp.activate(ignoringOtherApps:true)
         updates.checkForUpdates(nil)
     }
-    @objc func openMain(){show(model.needsSetup ? 2:0)}
-    func show(_ tab:Int) {
+    @objc func openMain(){show(0)}
+    func show(_ tab:Int,section:ChannelSection = .connection) {
         popup.performClose(nil)
-        model.tab=tab
+        if !model.wx.showingQR {model.navigate(tab,section:section)}
         NSApp.setActivationPolicy(.regular)
         if window.isMiniaturized {window.deminiaturize(nil)}
         window.makeKeyAndOrderFront(nil)
@@ -123,12 +127,12 @@ import Sparkle
     func windowWillClose(_ notification:Notification){if !model.terminating{NSApp.setActivationPolicy(.accessory)}}
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool{false}
     func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply{
-        if model.busy && !confirm("任务尚未完成","退出会中断当前任务并停止接收飞书消息。关闭窗口可继续后台运行。","中断并退出"){return .terminateCancel}
+        if model.anyBusy && !confirm("任务尚未完成","退出会中断当前任务并停止接收两个渠道的消息。关闭窗口可继续后台运行。","中断并退出"){return .terminateCancel}
         return .terminateNow
     }
     func applicationWillTerminate(_ n:Notification){model.shutdown()}
 }
-@main struct FeishuCodexApp{
+@main struct AgentLinkApp{
     @MainActor static func main(){
         umask(0o077)
         if let code = Setup.handleCLI(Array(CommandLine.arguments.dropFirst())) { exit(code) }

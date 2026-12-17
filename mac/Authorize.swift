@@ -110,7 +110,7 @@ enum FeishuSetup: Equatable {
             issue = "已有配置无法唯一确定飞书应用或用户。为避免覆盖，请先检查飞书 CLI 配置。"
             return
         }
-        let tools = Doctor.inspect(node: paths.node, codex: paths.codex, lark: paths.lark, verify: false)
+        let tools = Doctor.inspect(node: paths.node, codex: paths.codex, lark: paths.lark, verify: false, agy: paths.agy, engine: engine)
         guard !tools.lark.isEmpty, !terminating, FeishuSetup.inspect(target) == step else {
             issue = "飞书 CLI 不可用或配置已变化，请重新检查连接。"
             return
@@ -163,9 +163,45 @@ enum FeishuSetup: Equatable {
         Task { await watchAuthorization(process, pipe, step, staging,expectedID) }
     }
 
+    func loginAntigravity() {
+        guard engine == .antigravity, !isLocked, !busy, !terminating, authProcess == nil else {return}
+        let tools=Doctor.inspect(node:paths.node,codex:paths.codex,lark:paths.lark,verify:false,agy:paths.agy,engine:.antigravity)
+        guard !tools.agy.isEmpty else {
+            issue="请先安装 Antigravity CLI，再登录。"
+            NSWorkspace.shared.open(agyLink)
+            return
+        }
+        let p=Process()
+        p.executableURL=URL(fileURLWithPath:tools.agy)
+        p.arguments=["login"]
+        p.environment=["HOME":home.path,"USER":NSUserName(),"LANG":"en_US.UTF-8","TMPDIR":NSTemporaryDirectory(),
+                       "PATH":"/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"]
+        p.currentDirectoryURL=home
+        p.standardInput=FileHandle.nullDevice
+        p.standardOutput=FileHandle.nullDevice
+        p.standardError=FileHandle.nullDevice
+        p.terminationHandler={ [weak self] proc in
+            DispatchQueue.main.async {
+                guard let self=self, !self.terminating, self.authProcess === proc else{return}
+                self.authProcess=nil;self.agyAuthorizing=false;self.authState=""
+                if proc.terminationStatus==0 {self.check()}
+                else {self.issue="登录未完成。可在终端运行 agy login 后再检查连接。"}
+            }
+        }
+        do {
+            try p.run()
+            authProcess=p; agyAuthorizing=true; paths.agy=tools.agy
+            authState="请在浏览器中完成 Google 登录。"; issue=""; info=""
+        } catch {issue="无法启动 agy，请检查程序路径。"}
+    }
+
     func cancelAuthorization() {
         guard let process = authProcess else { return }
         authProcess = nil
+        if agyAuthorizing {
+            agyAuthorizing=false;authState="";stopAuthorization(process)
+            issue="已取消 Antigravity 登录。";return
+        }
         authState = "正在取消授权…"
         stopAuthorization(process)
     }

@@ -4,6 +4,10 @@ import Darwin
 struct Report {
     var node = ""
     var codex = ""
+    var agy = ""
+    var agyReady = false
+    var engine:Engine = .codex
+    var ready:Bool {engine == .codex ? codexReady : agyReady}
     var lark = ""
     var appId = ""
     var owner = ""
@@ -33,8 +37,9 @@ struct Doctor {
         let apps: [App]
     }
 
-    static func inspect(node: String, codex: String, lark: String, verify: Bool) -> Report {
+    static func inspect(node: String, codex: String, lark: String, verify: Bool, agy:String="", engine:Engine = .codex, requireFeishu:Bool=true) -> Report {
         var result = Report()
+        result.engine=engine
         let dirs = lookupDirectories()
         let apps = ["/Applications", home.path + "/Applications"]
         let chat = apps.map { $0 + "/ChatGPT.app/Contents/Resources" }
@@ -46,14 +51,19 @@ struct Doctor {
             chat.map { $0 + "/codex-cli/bin/codex" } +
             apps.map { $0 + "/Codex.app/Contents/Resources/codex" } +
             dirs.map { $0 + "/codex" })
-        result.lark = find(lark, candidates:
+        result.agy = find(agy, candidates: dirs.map { $0 + "/agy" } +
+            [home.path + "/Library/Application Support/FeishuCodex/tools/agy"])
+        result.lark = find(AppLocation.larkPath(lark,bundlePath:Bundle.main.bundleURL.path), candidates:
             [helpers + "/lark-cli", home.path + "/Library/Application Support/FeishuCodex/tools/node_modules/.bin/lark-cli"]
             + dirs.map { $0 + "/lark-cli" })
 
         if result.node.isEmpty { result.issues.append("找不到 Node.js，请选择 20.3 或更高版本的 node 可执行文件。") }
-        if result.codex.isEmpty { result.issues.append("找不到 Codex，请安装 ChatGPT 或选择 codex 可执行文件。") }
-        if result.lark.isEmpty { result.issues.append("找不到飞书 CLI，请检查 lark-cli 的路径。") }
-        identify(&result)
+        if engine == .antigravity && result.agy.isEmpty {
+            result.issues.append("找不到 agy。请安装 Antigravity CLI 或在程序路径中选择它。")
+        }
+        if engine == .codex && result.codex.isEmpty { result.issues.append("找不到 Codex，请安装 ChatGPT 或选择 codex 可执行文件。") }
+        if requireFeishu && result.lark.isEmpty { result.issues.append("找不到飞书 CLI，请检查 lark-cli 的路径。") }
+        if requireFeishu {identify(&result)}
         guard verify else { return result }
 
         let runner = Runner(node: result.node)
@@ -66,7 +76,18 @@ struct Doctor {
                 result.issues.append("Node.js 版本过低或无法启动，请选择 20.3 或更高版本。")
             }
         }
-        if !result.codex.isEmpty {
+        if engine == .antigravity && !result.agy.isEmpty {
+            // `login --status` signals authentication via exit status. Discard account details.
+            let usage=runner.text(result.agy, ["acp","--help"]).lowercased()
+            if !usage.contains("agy acp") || !usage.contains("--sandbox") || !usage.contains("--disable-telemetry") {
+                result.issues.append("当前 agy 缺少所需的 ACP 或沙箱选项，请更新 Antigravity CLI 并检查路径。")
+            } else if runner.output(result.agy, ["login","--status"], timeout:10, includeError:false) != nil {
+                result.agyReady=true
+            } else {
+                result.issues.append("未确认 Antigravity CLI 登录，请点「登录」或在终端运行 agy login。")
+            }
+        }
+        if engine == .codex && !result.codex.isEmpty {
             let status = runner.text(result.codex, ["login", "status"])
             result.codexReady = status.split(whereSeparator: \.isNewline).contains {
                 $0 == "Logged in" || $0.hasPrefix("Logged in using ")
@@ -75,7 +96,7 @@ struct Doctor {
                 result.issues.append("未确认 Codex 已登录，请在本机完成 codex login 后重试。")
             }
         }
-        guard !result.lark.isEmpty else { return result }
+        guard requireFeishu,!result.lark.isEmpty else { return result }
         let version = runner.text(result.lark, ["--version"])
         guard version.contains("lark-cli"), version.contains(where: \.isNumber) else {
             result.issues.append("飞书 CLI 无法启动，请检查 lark-cli 及其运行环境。")

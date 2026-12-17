@@ -34,8 +34,10 @@ if (fake) {
       ok({data: ['busy','other_error'].includes(selected)?[{id:selected,cwd}]:all});
     } else if (method==='thread/start' || method==='thread/resume') {
       assert.equal(p.sandbox,'workspace-write');
-      assert.equal(p.approvalPolicy,'untrusted');
+      assert.equal(p.approvalPolicy,'on-request');
       assert.equal(p.approvalsReviewer,'user');
+      assert.equal(p.config['sandbox_workspace_write.network_access'],false);
+      assert.deepEqual(p.config['sandbox_workspace_write.writable_roots'],[]);
       const target = p.threadId || 'local';
       if (target==='busy'||target==='other_error') {
         send({id,error:{code:-32600, message:target==='busy'
@@ -43,12 +45,12 @@ if (fake) {
         continue;
       }
       ok({ thread:{id:target,cwd}, cwd, approvalPolicy:p.approvalPolicy, approvalsReviewer:p.approvalsReviewer,
-        sandbox:{type:'workspaceWrite', networkAccess:target==='unsafe'} });
+        sandbox:{type:'workspaceWrite', networkAccess:target==='unsafe',writableRoots:[]} });
     } else if (method==='turn/start') {
       assert.equal(p.threadId, 'local');
       assert.equal(p.approvalsReviewer,'user');
-      assert.equal(p.approvalPolicy,'untrusted');
-      assert.equal(p.sandboxPolicy.networkAccess,false);
+      assert.equal(p.approvalPolicy,'on-request');
+      assert.deepEqual(p.sandboxPolicy,{type:'workspaceWrite',writableRoots:[],networkAccess:false});
       scenario = p.input[0].text;
       item('secret','reasoning','private');
       item('before','agentMessage','preamble','commentary');
@@ -59,6 +61,10 @@ if (fake) {
       if (scenario==='failed') { done('failed'); continue; }
       if (scenario==='disconnect') process.exit(1);
       if (scenario==='cancel') continue;
+      if (scenario==='twice') {
+        request(120,command,{proposedExecpolicyAmendment:['echo']});
+        continue;
+      }
       if (scenario==='unknown') {
         request(111, 'unknown/future', {});
         request(112, 'item/permissions/requestApproval',{});
@@ -74,8 +80,11 @@ if (fake) {
     } else if (method==='turn/interrupt') {
       assert.equal(p.turnId,ids.turnId);
       ok({}); done('interrupted');
-    } else if (id===110) {
-      assert.equal(result.decision,scenario==='yes'?'accept':'decline');
+    } else if (id===120) {
+      assert.deepEqual(result,{decision:'accept'});
+      request(121,command,{proposedExecpolicyAmendment:['echo']});
+    } else if (id===110 || id===121) {
+      assert.deepEqual(result,{decision:scenario==='yes'?'accept':'decline'});
       notify('item/completed',{turnId:'other',item:{type:'agentMessage',text:'wrong'}});
       item('final','agentMessage','safe answer','final_answer');
       done();
@@ -110,6 +119,12 @@ if (fake) {
       assert.equal(r.text,'safe answer');
     }
   });
+  test('accepting one command never approves the same command a second time',async()=>{
+    let requests=0;
+    const r=await c.run({cwd,text:'twice',onApproval:()=>++requests===1});
+    assert.equal(requests,2);
+    assert.equal(r.text,'safe answer');
+  });
   test('no approval offered for unknown, incomplete or mismatched requests', async () => {
     let prompts=0;
     const r=await c.run({cwd,text:'unknown',onApproval:()=>{prompts++;return true;}});
@@ -120,7 +135,7 @@ if (fake) {
   });
   test('reject cross-project resume, unexpected sandbox and failed turns', async () => {
     await assert.rejects(c.run({cwd,threadId:'other',text:'no'}), /没有此会话/);
-    await assert.rejects(c.run({cwd,threadId:'unsafe',text:'no'}), /人工审批/);
+    await assert.rejects(c.run({cwd,threadId:'unsafe',text:'no'}), /未启用预期的审批策略和项目沙箱，已停止/);
     await assert.rejects(c.run({cwd,text:'failed'}), /失败/);
     await assert.rejects(c.run({cwd,text:'disconnect'}), /断开/);
   });
