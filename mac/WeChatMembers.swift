@@ -128,13 +128,64 @@ enum WeChatMembers {
     }
 }
 
+// The sheet owns an unbound account. It never participates in polling,
+// navigation, project synchronization or account counts before a saved bind.
+@MainActor final class MemberSetup: ObservableObject, Identifiable {
+    let id = UUID()
+    @Published var name = ""
+    @Published var workspaceName = ""
+    @Published private(set) var issue = ""
+    @Published private(set) var draft: WeChatModel?
+
+    var cleanName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var suggestedName: String {
+        WeChatMembers.defaultWorkspaceName(cleanName.isEmpty ? "小雨" : cleanName)
+    }
+
+    @discardableResult func prepare(in m: Model) -> WeChatModel? {
+        guard m.memberSetup === self, draft == nil, !m.terminating else { return nil }
+        let clean = workspaceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = clean.isEmpty ? suggestedName : clean
+        if let problem = m.memberNameIssue(cleanName, workspace: title) {
+            issue = problem
+            return nil
+        }
+        issue = ""
+        let candidate = WeChatModel(memberID: UUID(), memberName: cleanName, workspaceName: title)
+        candidate.paths = m.wx.paths
+        draft = candidate
+        return candidate
+    }
+
+    func check(in m: Model) {
+        guard m.memberSetup === self, !m.terminating, !m.isBindingWeChat else { return }
+        guard m.wx.bound else { issue = "请先绑定微信主账号。"; return }
+        let account = draft ?? prepare(in: m)
+        account?.check(.pair, projects: m.projects)
+    }
+
+    func back() {
+        guard draft?.binding != true, draft?.bound != true else { return }
+        draft?.showingQR = false
+        draft?.shutdown()
+        draft = nil
+        issue = ""
+    }
+
+    func cancel(in m: Model) {
+        guard m.memberSetup === self, draft?.binding != true else { return }
+        back()
+        m.memberSetup = nil
+    }
+}
+
 @MainActor extension Model {
     var weChatAccounts:[WeChatModel] {[wx]+members}
-    var weChatPairing:Bool {weChatAccounts.contains{$0.pairing || $0.showingQR}}
-    var isBindingWeChat:Bool {weChatAccounts.contains{$0.binding}}
+    var weChatPairing:Bool {memberSetup != nil || weChatAccounts.contains{$0.pairing || $0.showingQR}}
+    var isBindingWeChat:Bool {memberSetup?.draft?.binding == true || weChatAccounts.contains{$0.binding}}
     var weChatEnabled:Bool {weChatAccounts.contains{$0.enabled}}
     var weChatOnline:Bool {weChatAccounts.contains{$0.online}}
-    var weChatLocked:Bool {weChatAccounts.contains{$0.locked}}
+    var weChatLocked:Bool {memberSetup != nil || weChatAccounts.contains{$0.locked}}
 
     func loadMembers(){
         let root=WeChatMembers.root
@@ -176,26 +227,16 @@ enum WeChatMembers {
             members.compactMap{$0 === excluding ? nil : $0.memberWorkspace?.name}
         return WeChatMembers.workspaceNameIssue(name,taken:taken)
     }
-    @discardableResult func addMember(name:String,workspaceName:String="")->WeChatModel? {
-        let name=name.trimmingCharacters(in:.whitespacesAndNewlines)
-        guard wx.bound,!terminating,!weChatPairing,!isBindingWeChat else {
-            memberIssue="请先完成主账号绑定或当前扫码。";return nil
-        }
-        guard WeChatMembers.validName(name) else {memberIssue="请输入 1 至 32 个字的成员名称。";return nil}
+    fileprivate func memberNameIssue(_ name:String,workspace:String)->String? {
+        guard WeChatMembers.validName(name) else {return "请输入 1 至 32 个字的成员称呼。"}
         guard !members.contains(where:{$0.memberName.localizedCaseInsensitiveCompare(name) == .orderedSame}) else {
-            memberIssue="此成员名称已使用，请换一个名称。";return nil
+            return "此成员称呼已使用，请换一个称呼。"
         }
-        let clean=workspaceName.trimmingCharacters(in:.whitespacesAndNewlines)
-        let title=clean.isEmpty ? WeChatMembers.defaultWorkspaceName(name):clean
-        if let problem=workspaceNameIssue(title) {memberIssue=problem;return nil}
-        let member=WeChatModel(memberID:UUID(),memberName:name,workspaceName:title)
-        member.paths=wx.paths
-        members.append(member)
-        memberIssue=""
-        return member
+        return workspaceNameIssue(workspace)
     }
     @discardableResult func renameMemberWorkspace(_ member:WeChatModel,name:String)->Bool {
-        guard !terminating,member.memberID != nil,members.contains(where:{$0===member}) else {return false}
+        guard !terminating,member.memberID != nil,members.contains(where:{$0===member}),
+              !isSelecting(.wechat,member:member) else {return false}
         let title=name.trimmingCharacters(in:.whitespacesAndNewlines)
         if let problem=workspaceNameIssue(title,excluding:member) {member.issue=problem;return false}
         return member.renameWorkspace(title)
@@ -210,14 +251,24 @@ enum WeChatMembers {
     }
     @discardableResult func setMemberAccess(_ member:WeChatModel,sharing:Bool,ownerAccess:Bool)->Bool {
         guard !terminating,members.contains(where:{$0===member}) else {return false}
-        return member.changeAccess(.requested(sharing:sharing,ownerAccess:ownerAccess),available:projects)
+        let access=MemberAccess.requested(sharing:sharing,ownerAccess:ownerAccess)
+        if isSelecting(.wechat,member:member), access.rank > (member.profile?.memberAccess ?? .private).rank {return false}
+        return member.changeAccess(access,available:projects)
     }
     func syncWeChatProjects(){
         for account in weChatAccounts {account.syncProjects(projects)}
     }
+    private func canBind(_ account:WeChatModel)->Bool {
+        if let setup=memberSetup {
+            guard wx.bound,setup.draft===account,!account.bound,let id=account.memberID,
+                  !members.contains(where:{$0.memberID==id}),let workspace=account.memberWorkspace else {return false}
+            return memberNameIssue(account.memberName,workspace:workspace.name)==nil
+        }
+        return weChatAccounts.contains(where:{$0===account}) && !isSelecting(.wechat,member:account)
+    }
     func bindWeChat(_ account:WeChatModel,credential:WeChatCredential) {
         account.showingQR=false
-        guard !terminating,weChatAccounts.contains(where:{$0===account}),
+        guard !terminating,canBind(account),
               !isBindingWeChat,!weChatAccounts.contains(where:{$0.changing}),!account.locked,!account.busy,
               credential.isValid,account.report?.ready==true,account.report?.nodeReady==true,
               account.report?.engine==account.engine else {
@@ -246,12 +297,16 @@ enum WeChatMembers {
                     account?.issue="无法核对现有账号或保存授权，请检查登录钥匙串后重试。"
                 case .success:
                     guard let self,let account,!self.terminating,
-                          self.weChatAccounts.contains(where:{$0===account}),
+                          self.canBind(account),
                           self.weChatAccounts.compactMap({$0.profile?.key})==saved.map({$0.key}) else {
                         WeChatKeychain.remove(key,memberID:target)
                         account?.issue="账号清单已变化，请重新绑定。";return
                     }
-                    account.finishBinding(credential,key:key,available:self.projects)
+                    account.finishBinding(credential,key:key,available:self.projects) { [weak self] savedAccount in
+                        guard let self, self.memberSetup?.draft === savedAccount else {return}
+                        self.members.append(savedAccount)
+                        self.memberSetup=nil
+                    }
                 }
             }
         }

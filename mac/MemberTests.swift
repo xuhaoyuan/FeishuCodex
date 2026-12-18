@@ -155,6 +155,9 @@ import SwiftUI
         model.navigate(4)
         precondition(model.tab==3 && model.weChatPairing && model.channelBusy)
         active.showingQR=false
+        try projectSelection(model,privateMember:active,sharedMember:other,work:work,unshared:another)
+        memberDialog(model,member:active)
+        accountPages(model)
         let panel=NSHostingController(rootView:WeChatMembersPanel(m:model))
         let size=panel.sizeThatFits(in:CGSize(width:700,height:900))
         precondition(size.width<=701 && size.height<=901 && size.height>0,"Member list overflow: \(size)")
@@ -162,5 +165,145 @@ import SwiftUI
         let row=quick.sizeThatFits(in:CGSize(width:292,height:300))
         precondition(row.width<=293 && row.height<150,"Member quick row overflow: \(row)")
         print("PASS · WeChat member isolation, scopes, names, identity checks, legacy settings, lifecycle and layout")
+    }
+
+    private static func memberDialog(_ model:Model,member:WeChatModel) {
+        model.navigate(3)
+        let before=model.members.map(\.memberID)
+        let setup=MemberSetup()
+        model.memberSetup=setup
+        precondition(model.weChatPairing && model.channelBusy && model.weChatLocked)
+        model.navigate(4)
+        precondition(model.tab==3)
+        func checkSize(){
+            let view=NSHostingController(rootView:AddMemberSheet(m:model,setup:setup))
+            let size=view.sizeThatFits(in:CGSize(width:448,height:640))
+            precondition(size.width<=449 && size.height>0 && size.height<555,"Member sheet overflow: \(size)")
+        }
+        checkSize()
+        for (name,title) in [("  ",""),(member.memberName,"测试"),("小雨","１２３"),
+                             ("小雨",model.projects[0].name),("小雨",member.memberWorkspace!.name)] {
+            setup.name=name;setup.workspaceName=title
+            precondition(setup.prepare(in:model)==nil && !setup.issue.isEmpty)
+        }
+        checkSize()
+        setup.name="  小雨  ";setup.workspaceName=" "
+        let first=setup.prepare(in:model)!
+        precondition(first.memberName=="小雨" && first.memberWorkspace?.name=="小雨的工作区")
+        precondition(!first.bound && !first.sharing && !first.ownerAccess && !model.weChatAccounts.contains{$0===first})
+        first.checking=true
+        checkSize()
+        setup.back()
+        precondition(setup.draft==nil && setup.cleanName=="小雨" && model.memberSetup===setup)
+        setup.workspaceName=" 家庭相册 "
+        let second=setup.prepare(in:model)!
+        precondition(second.memberWorkspace?.name=="家庭相册" && second.memberID != first.memberID)
+        second.issue="请先登录 Codex 后重试。"
+        checkSize()
+        second.binding=true
+        setup.back();setup.cancel(in:model)
+        precondition(model.isBindingWeChat && model.memberSetup===setup && setup.draft===second)
+        second.binding=false
+        setup.cancel(in:model)
+        precondition(model.memberSetup==nil && !model.weChatPairing && setup.draft==nil)
+        precondition(model.members.map(\.memberID)==before && setup.prepare(in:model)==nil)
+        print("PASS · WeChat member form, validation, back, retry layout, binding lock and cancellation")
+    }
+
+    private static func accountPages(_ model:Model) {
+        for (index,account) in model.members.enumerated() {
+            let marker="仅成员 \(index)"
+            account.events=[Activity(id:0,hour:"10:00:00",code:"ready",text:marker)]
+            let page=ChannelActivity(m:model,channel:.wechat,member:account)
+            precondition(page.items.map(\.text)==[marker] && page.log==account.profile?.log)
+            precondition(!model.weChatAccounts.contains{$0 !== account && $0.profile?.log==page.log})
+            for section in [ChannelSection.history,.workspace] {
+                model.navigate(3,section:section,account:account)
+                precondition(model.routedWeChatAccount===account && model.detail==section)
+                let host=NSHostingController(rootView:WindowRoot(m:model))
+                let size=host.sizeThatFits(in:CGSize(width:760,height:555))
+                precondition(size.width<=761 && size.height<=556,"Member page overflow: \(size)")
+                model.backFromPage()
+                precondition(model.tab==3 && model.detail == .connection && model.returnToMember==account.memberID)
+            }
+        }
+        model.backFromPage()
+        precondition(model.tab==0 && model.returnToMember==nil && model.routedWeChatAccount==nil)
+        model.navigate(3)
+        print("PASS · Account-specific WeChat workspaces, activity logs, compact layout and back navigation")
+    }
+
+    // Exercise the request plan and receipt handling without sending a request
+    // to a real worker or writing into anyone's runtime directory.
+    private static func projectSelection(_ model:Model,privateMember a:WeChatModel,sharedMember b:WeChatModel,
+                                         work:Project,unshared:Project)throws {
+        let saved=b.profile!,own=a.memberWorkspace!,shared=b.memberWorkspace!
+        model.navigate(Channel.wechat.id,section:.workspace,account:b)
+        precondition(model.detail == .workspace && model.routedWeChatAccount===b)
+        precondition(model.projectOptions(.feishu)==[work,unshared] && model.projectOptions(.wechat)==[work,unshared])
+        precondition(model.projectOptions(.wechat,member:a)==[own])
+        precondition(model.projectOptions(.wechat,member:b)==[shared,work])
+        precondition(model.projectOptions(.feishu,member:b).isEmpty)
+        precondition(model.projectOptions(.wechat,member:model.wx).isEmpty)
+        a.health.pid=121;a.health.projectIndex=1;a.health.project=work.title
+        b.health.pid=122;b.health.projectIndex=0
+        precondition(model.currentProject(.wechat,member:a)==nil && model.projectTitle(.wechat,member:a) != work.title)
+        precondition(model.currentProject(.wechat,member:b)==shared)
+        precondition(!model.canSwitch(.wechat,member:b))
+        let at=time()
+        precondition(model.projectRequest(work,in:.wechat,member:a,at:at)==nil)
+        precondition(model.projectRequest(unshared,in:.wechat,member:b,at:at)==nil)
+        precondition(model.projectRequest(own,in:.wechat,member:b,at:at)==nil)
+        let request=model.projectRequest(work,in:.wechat,member:b,at:at)!
+        precondition(request.index==1 && request.pid==122 && request.target?.directory==saved.directory)
+        precondition(request.target?.memberID==b.memberID && request.target?.directory != a.profile?.directory)
+        let wire=try JSONSerialization.jsonObject(with:JSONEncoder().encode(request)) as! [String:Any]
+        precondition(Set(wire.keys)==["pid","at","index"])
+        func pending() {
+            model.selection=request
+            model.selectionTarget=request.target
+            model.selectionChannel = .wechat
+            model.selectionFailed=false
+            model.selectionMessage="切换中"
+        }
+        pending()
+        precondition(model.isSelecting(.wechat,member:b) && !model.isSelecting(.wechat,member:a))
+        precondition(!model.isSelecting(.wechat) && !model.isSelecting(.feishu))
+        precondition(!model.renameMemberWorkspace(b,name:"等待回执时禁止修改名称"))
+        // Deliberately collide every wire field in unrelated heartbeats.
+        var receipt=b.health
+        receipt.projectRequestAt=at;receipt.projectRequestOK=true;receipt.projectIndex=1
+        model.wx.health=receipt;model.health=receipt;a.health=receipt
+        model.reconcileProject()
+        precondition(model.selection != nil && model.projectFeedback(.wechat,member:b)=="切换中")
+        precondition(model.projectFeedback(.wechat,member:a)==nil && model.projectFeedback(.wechat)==nil)
+        b.health=receipt
+        model.reconcileProject()
+        precondition(model.selection==nil && !model.selectionFailed && model.currentProject(.wechat,member:b)==work)
+        precondition(model.projectFeedback(.wechat,member:b)?.contains(work.title)==true)
+        precondition(model.projectFeedback(.wechat,member:a)==nil && model.projectFeedback(.feishu)==nil)
+        for change in 0..<4 {
+            pending()
+            var changed=saved
+            switch change {
+            case 0:changed.key=UUID()
+            case 1:changed.memberAccessAt=at+1
+            case 2:changed.projects=[shared];changed.memberAccess = .private
+            default:break
+            }
+            let replacement=WeChatModel(memberID:b.memberID,memberName:b.memberName,restored:changed)
+            replacement.health=receipt
+            model.members=change==3 ? [a]:[a,replacement]
+            if change==0 || change==3 {precondition(model.routedWeChatAccount==nil)}
+            model.reconcileProject()
+            precondition(model.selection==nil && model.selectionFailed)
+            precondition(model.projectFeedback(.wechat,member:replacement)==nil && model.projectFeedback(.wechat)==nil)
+            precondition(model.projectOptions(.wechat,member:b).isEmpty && model.projectRequest(work,in:.wechat,member:b,at:at)==nil)
+            model.members=[a,b]
+        }
+        model.selectionMessage="";model.selectionFailed=false;model.selectionTarget=nil;model.selectionChannel=nil
+        model.wx.health=Health();model.health=Health();a.health=Health();b.health=Health()
+        model.backFromPage()
+        precondition(model.detail == .connection && model.returnToMember==b.memberID)
     }
 }

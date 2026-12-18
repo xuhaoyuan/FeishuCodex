@@ -86,7 +86,7 @@ struct ServiceButton:View {
     }
     private var disabled:Bool {
         if busy {return !health.canInterrupt || (wechat && account.locked)}
-        return (wechat ? account.locked:m.isLocked) || (member == nil && m.selection?.channel==channel)
+        return (wechat ? account.locked || m.weChatPairing || m.isBindingWeChat:m.isLocked) || m.isSelecting(channel,member:member)
     }
     private func perform(_ requested:ServiceAction) {
         guard requested==action,!disabled else{return}
@@ -126,14 +126,8 @@ struct WindowRoot:View {
             if let c=channel {
                 header(c)
                 Divider()
-                Group {
-                    switch m.detail {
-                    case .connection:
-                        if c == .wechat {WeChatPane(m:m)} else {ConfigPane(m:m)}
-                    case .workspace:ProjectsPane(m:m,channel:c)
-                    case .history:ChannelActivity(m:m,channel:c)
-                    }
-                }.id(c).frame(maxWidth:.infinity,maxHeight:.infinity)
+                page(c).id(m.weChatRoute?.key)
+                    .frame(maxWidth:.infinity,maxHeight:.infinity)
             }else if m.tab==4 {
                 header(nil)
                 Divider()
@@ -142,26 +136,65 @@ struct WindowRoot:View {
         }.background(Color(nsColor:.windowBackgroundColor))
         .frame(minWidth:760,idealWidth:798,minHeight:555,idealHeight:577)
     }
+    private var accountPage:Bool {channel == .wechat && m.detail != .connection}
+
+    @ViewBuilder private func page(_ c:Channel)->some View {
+        if c == .wechat {
+            if m.detail == .connection {
+                WeChatPane(m:m)
+            } else if let account=m.routedWeChatAccount {
+                if m.detail == .workspace {
+                    ProjectsPane(m:m,channel:c,member:account.memberID == nil ? nil:account)
+                } else {
+                    ChannelActivity(m:m,channel:c,member:account)
+                }
+            } else {
+                VStack(spacing:12) {
+                    Text("微信绑定已变化，请重新选择账号。").foregroundStyle(.secondary)
+                    Button("返回微信设置"){m.backFromPage()}
+                }
+            }
+        } else {
+            switch m.detail {
+            case .connection:ConfigPane(m:m)
+            case .workspace:ProjectsPane(m:m,channel:c)
+            case .history:ChannelActivity(m:m,channel:c)
+            }
+        }
+    }
+    @ViewBuilder private var accountHeading:some View {
+        if let account=m.routedWeChatAccount {
+            Image(systemName:"chevron.right").font(.caption.bold()).foregroundStyle(.tertiary)
+            Text(account.memberID == nil ? "主账号":account.memberName)
+                .font(.headline).lineLimit(1).truncationMode(.middle)
+            Image(systemName:"chevron.right").font(.caption.bold()).foregroundStyle(.tertiary)
+            Text(m.detail.rawValue).font(.headline).fixedSize()
+        }
+    }
     private func header(_ c:Channel?) -> some View {
         HStack(spacing:14) {
             back
             HStack(spacing:8) {
                 Mark(icon:c?.symbol ?? "gearshape.fill",tint:c?.tint ?? .secondary,size:34)
-                Text(c?.title ?? "全局设置").font(.system(size:17,weight:.semibold))
+                Text(c?.title ?? "全局设置").font(.system(size:17,weight:.semibold)).fixedSize()
+                if accountPage {accountHeading}
             }
             Spacer()
-            if let c {
+            if accountPage, let account=m.routedWeChatAccount, let p=account.profile {
+                Text("尾号 "+p.ownerLabel+"  ·  "+account.actual.title)
+                    .font(.callout).foregroundStyle(.secondary).fixedSize()
+            } else if let c,!accountPage {
                 Button {
                     if c == .wechat {m.wx.check(projects:m.projects)}else{m.check()}
                 } label:{
                     Label(c == .wechat ? "检查微信环境":"检查飞书连接",systemImage:"arrow.clockwise")
                 }.buttonStyle(.bordered).controlSize(.large)
-                    .disabled(c == .wechat ? m.wx.locked || m.wx.busy:m.isLocked || m.busy)
+                    .disabled(c == .wechat ? m.wx.locked || m.wx.busy || m.weChatPairing || m.isBindingWeChat:m.isLocked || m.busy)
             }
         }
         .frame(minHeight:38)
         .overlay {
-            if c != nil {
+            if c == .feishu {
                 Picker("渠道页面",selection:$m.detail) {
                     ForEach(ChannelSection.allCases){section in Text(section.rawValue).tag(section)}
                 }.labelsHidden().pickerStyle(.segmented).controlSize(.large).frame(width:294)
@@ -171,12 +204,12 @@ struct WindowRoot:View {
         .padding(.horizontal,24).padding(.top,6).padding(.bottom,16)
     }
     private var back:some View {
-        Button {m.navigate(0)} label:{
+        Button {m.backFromPage()} label:{
             Label("返回",systemImage:"chevron.backward")
                 .labelStyle(.titleAndIcon).font(.system(size:14,weight:.medium))
                 .frame(minWidth:48,minHeight:20)
         }.buttonStyle(.bordered).controlSize(.large)
-            .keyboardShortcut("[",modifiers:.command).help("返回首页")
+            .keyboardShortcut("[",modifiers:.command).help(accountPage ? "返回微信设置":"返回首页")
     }
 }
 
@@ -328,32 +361,26 @@ struct ChannelCard:View {
 struct ChannelActivity:View {
     @ObservedObject var m:Model
     let channel:Channel
-    @State private var memberID:UUID?
-    private var account:WeChatModel {m.members.first{$0.memberID==memberID} ?? m.wx}
+    var member:WeChatModel?=nil
+    private var account:WeChatModel {member ?? m.wx}
     var items:[Activity]{channel == .wechat ? account.events:m.events}
     var log:URL? {channel == .wechat ? account.profile?.log:file("service.log")}
     var body:some View {
         VStack(alignment:.leading,spacing:16){
             HStack {
-                Text(channel.title+"的最近活动").font(.title2.bold())
-                if channel == .wechat && !m.members.isEmpty {
-                    Picker("查看账号",selection:$memberID){
-                        Text("主账号").tag(nil as UUID?)
-                        ForEach(m.members,id:\.memberID){member in
-                            Text(member.memberName).tag(member.memberID)
-                        }
-                    }.labelsHidden().frame(width:168)
-                }
+                if channel == .wechat {
+                    Label("最近活动",systemImage:"clock.arrow.circlepath").font(.title3.bold())
+                }else{Text("飞书的最近活动").font(.title2.bold())}
                 Spacer()
-                Button("查看完整记录"){
+                Button {
                     if let log {NSWorkspace.shared.open(log)}
-                }.disabled(log.map{!fm.fileExists(atPath:$0.path)} ?? true)
+                } label: {Label("查看完整记录",systemImage:"doc.text")}.disabled(log.map{!fm.fileExists(atPath:$0.path)} ?? true)
             }
             HStack(spacing:8) {
                 if channel == .wechat && account.memberID != nil {
-                    Label("成员 · "+account.memberName,systemImage:"person").lineLimit(1)
+                    Label(account.ownerAccess ? "主账号权限":account.sharing ? "全部工作区":"仅专属工作区",systemImage:"lock.shield")
                     Spacer()
-                    Text("仅显示此成员的活动").foregroundStyle(.secondary)
+                    Text("仅显示这位成员的服务记录").foregroundStyle(.secondary)
                 } else {
                     let engine=m.channelEngine(channel)
                     let name=(channel == .wechat ? "Wechat":"Feishu")+engine.title
@@ -367,7 +394,7 @@ struct ChannelActivity:View {
                 if items.isEmpty {
                     VStack(spacing:12){
                         Image(systemName:"clock.arrow.circlepath").font(.system(size:30))
-                        Text("还没有"+channel.title+"活动")
+                        Text(channel == .wechat ? "这个账号还没有活动":"还没有飞书活动")
                     }.foregroundColor(.secondary).frame(maxWidth:.infinity,maxHeight:.infinity)
                 }else{
                     ScrollView{
@@ -438,72 +465,111 @@ private struct WorkspaceNameSheet:View {
 struct ProjectsPane:View{
     @ObservedObject var m:Model
     let channel:Channel
+    var member:WeChatModel?=nil
     @State private var query=""
     @State private var editing:Project?
-    var current:Project? {m.currentProject(channel)}
-    var filtered:[Project] {
+    private var options:[Project] {m.projectOptions(channel,member:member)}
+    private var current:Project? {m.currentProject(channel,member:member)}
+    private var isPrivate:Bool {member?.sharing == false}
+    private var filtered:[Project] {
         let value=query.trimmingCharacters(in:.whitespacesAndNewlines)
-        return m.projects.filter{p in
+        return options.filter{p in
             value.isEmpty || [p.title,p.name,p.display,p.cwd].contains{$0.localizedCaseInsensitiveContains(value)}
         }
     }
-    var listLocked:Bool {m.channelBusy || m.isLocked || !m.configured(channel)}
-    var message:String {
-        if m.selectionChannel==channel && !m.selectionMessage.isEmpty {return m.selectionMessage}
-        if !m.configured(channel) {return "先在连接设置中启用"+channel.title+"，然后选择工作区。"}
-        if !m.online(channel) {return "连接恢复后可切换工作区。"}
-        if m.heartbeat(channel).hasTask {return "任务完成后可切换工作区。"}
-        if m.projectList(channel) != m.projects {return "正在同步项目列表，暂时无法切换。"}
+    private var listLocked:Bool {member != nil || m.channelBusy || m.isLocked || !m.configured(channel)}
+    private var feedback:String? {m.projectFeedback(channel,member:member)}
+    private var message:String {
+        if let feedback {return feedback}
+        if member==nil && !m.configured(channel) {return "先在连接设置中启用"+channel.title+"，然后选择工作区。"}
+        if !(member?.online ?? m.online(channel)) {return "连接恢复后可切换工作区。"}
+        if (member?.health ?? m.heartbeat(channel)).hasTask {return "任务完成后可切换工作区。"}
+        if m.projectList(channel,member:member) != options {return "正在同步项目列表，暂时无法切换。"}
+        if m.selection != nil {return "正在等待另一账号确认切换。"}
+        if member != nil {return "仅列出这个成员已获授权的目录。共享项目可在主账号的工作区中管理。"}
         if !m.members.isEmpty {return "飞书和微信主账号共用清单，已开放其他工作区的成员也会同步新增目录。"}
         return "两个渠道共用项目清单，各自选择工作区。~ 代表你的 Mac 用户主目录。"
     }
+    private var intro:String {
+        if let member {
+            if member.ownerAccess {return "此成员拥有主账号权限。切换只影响这个成员，其他账号仍在各自的工作区里。"}
+            return "此成员的操作限于所选目录。共享项目使用同一份文件，切换只影响这个成员。"
+        }
+        return "AI 会从这个文件夹开始查看文件和执行命令。只聊天可用默认工作区，切换项目只影响"+(channel == .wechat ? "微信主账号":"飞书")+"。"
+    }
+    private var selectedHeader:some View {
+        let p=current ?? (isPrivate ? options.first:nil)
+        return HStack(spacing:15){
+            Mark(icon:isPrivate ? "lock.shield.fill":"folder.fill",tint:channel.tint,size:42)
+            VStack(alignment:.leading,spacing:6){
+                HStack(spacing:9){
+                    Text(isPrivate ? "专属工作区":channel == .wechat ? "当前工作区":"飞书当前工作区")
+                        .font(.callout).foregroundStyle(.secondary)
+                    Text(p?.title ?? m.projectTitle(channel,member:member))
+                        .font(.headline).lineLimit(1).truncationMode(.middle)
+                }
+                if let p {
+                    Text(p.display).lineLimit(1).truncationMode(.middle).font(.callout.monospaced())
+                        .foregroundStyle(.secondary).textSelection(.enabled).help(p.cwd)
+                }
+            }
+            Spacer(minLength:8)
+            if let p {
+                Button("在访达中显示"){browse(URL(fileURLWithPath:p.cwd))}.fixedSize()
+            }
+        }.padding(17).background(channel.tint.opacity(0.075),in:RoundedRectangle(cornerRadius:13))
+    }
+
     var body:some View{
         VStack(alignment:.leading,spacing:14){
-            HStack(spacing:15){
-                Mark(icon:"folder.fill",tint:channel.tint,size:42)
-                VStack(alignment:.leading,spacing:6){
-                    HStack(spacing:9){
-                        Text(channel.title+"当前工作区").font(.callout).foregroundStyle(.secondary)
-                        Text(m.projectTitle(channel)).font(.headline).lineLimit(1).truncationMode(.middle)
-                    }
-                    if let p=current {
-                        Text(p.display).lineLimit(1).truncationMode(.middle).font(.callout.monospaced())
-                            .foregroundStyle(.secondary).textSelection(.enabled).help(p.cwd)
-                    }
+            selectedHeader
+            if isPrivate {
+                Panel {
+                    VStack(alignment:.leading,spacing:9) {
+                        Label("仅使用专属工作区", systemImage:"lock").font(.headline)
+                        Text("这位成员只能在上面的目录里处理文件。若要共享项目，请返回微信设置，在这位成员下开启「开放其他工作区」。")
+                            .font(.callout).foregroundStyle(.secondary).lineSpacing(2)
+                            .fixedSize(horizontal:false,vertical:true)
+                    }.frame(maxWidth:.infinity,alignment:.leading).padding(17)
                 }
-                Spacer(minLength:8)
-                if let p=current {
-                    Button("在访达中显示"){browse(URL(fileURLWithPath:p.cwd))}
-                }
-            }.padding(17).background(channel.tint.opacity(0.075),in:RoundedRectangle(cornerRadius:13))
-            Text("AI 会从这个文件夹开始查看文件和执行命令。只聊天可用默认工作区，切换项目只影响"+channel.title+"。")
-                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
-            HStack(spacing:12){
-                Text("可选项目").font(.headline)
-                Text("\(filtered.count)").foregroundStyle(.secondary).monospacedDigit()
                 Spacer()
-                TextField("搜索名称或路径",text:$query).textFieldStyle(.roundedBorder).frame(width:205)
+            } else {
+                projectList
+            }
+        }.padding(.horizontal,24).padding(.vertical,19)
+        .sheet(item:$editing) { p in
+            if member == nil {WorkspaceNameSheet(m:m,project:p,draft:p.title)}
+        }
+    }
+
+    @ViewBuilder private var projectList:some View {
+        Text(intro).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+        HStack(spacing:12){
+            Text("可选项目").font(.headline)
+            Text("\(filtered.count)").foregroundStyle(.secondary).monospacedDigit()
+            Spacer()
+            TextField("搜索名称或路径",text:$query).textFieldStyle(.roundedBorder).frame(width:205)
+            if member == nil {
                 Button{
                     m.selectionMessage=""
                     m.addProject()
                 }label:{Label("添加目录",systemImage:"plus")}.disabled(listLocked)
             }
-            Panel {
-                ScrollView{
-                    LazyVStack(spacing:0){
-                        if filtered.isEmpty {Text("没有匹配的项目").foregroundStyle(.secondary).padding(30)}
-                        ForEach(filtered){p in
-                            projectRow(p)
-                            if p != filtered.last {Divider().padding(.leading,33)}
-                        }
-                    }.padding(.horizontal,16)
-                }
-            }.frame(maxHeight:.infinity)
-            Text(message).font(.callout)
-                .foregroundColor(m.selectionFailed && m.selectionChannel==channel ? .orange:.secondary)
-                .lineLimit(2).fixedSize(horizontal:false,vertical:true)
-        }.padding(.horizontal,24).padding(.vertical,19)
-        .sheet(item:$editing) { p in WorkspaceNameSheet(m:m,project:p,draft:p.title) }
+        }
+        Panel {
+            ScrollView{
+                LazyVStack(spacing:0){
+                    if filtered.isEmpty {Text("没有匹配的项目").foregroundStyle(.secondary).padding(30)}
+                    ForEach(filtered){p in
+                        projectRow(p)
+                        if p != filtered.last {Divider().padding(.leading,33)}
+                    }
+                }.padding(.horizontal,16)
+            }
+        }.frame(maxHeight:.infinity)
+        Text(message).font(.callout)
+            .foregroundColor(m.selectionFailed && feedback != nil ? .orange:.secondary)
+            .lineLimit(2).fixedSize(horizontal:false,vertical:true)
     }
     func projectRow(_ p:Project)->some View{
         let selected=current==p
@@ -518,23 +584,25 @@ struct ProjectsPane:View{
             if selected {
                 Text("当前使用").foregroundColor(teal).font(.callout)
             }else{
-                Button("切换到此项目"){m.selectProject(p,in:channel)}
-                    .controlSize(.small).disabled(!m.canSwitch(channel))
-                    .help("只更改"+channel.title+"的工作区")
+                Button("切换到此项目"){m.selectProject(p,in:channel,member:member)}
+                    .controlSize(.small).disabled(!m.canSwitch(channel,member:member))
+                    .help("只更改"+(member?.memberName ?? channel.title)+"的工作区")
             }
             Menu{
-                Button("修改工作区名称"){editing=p}.disabled(listLocked)
+                if member == nil {Button("修改工作区名称"){editing=p}.disabled(listLocked)}
                 Button("在访达中显示"){browse(URL(fileURLWithPath:p.cwd))}
                 Button("复制完整路径"){
                     let board=NSPasteboard.general
                     board.clearContents()
                     board.setString(p.cwd,forType:.string)
                 }
-                Divider()
-                Button("从共享清单移除"){
-                    m.selectionMessage=""
-                    m.remove(p)
-                }.disabled(listLocked || m.projects.first==p)
+                if member == nil {
+                    Divider()
+                    Button("从共享清单移除"){
+                        m.selectionMessage=""
+                        m.remove(p)
+                    }.disabled(listLocked || m.projects.first==p)
+                }
             }label:{Image(systemName:"ellipsis.circle")}
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).frame(width:25)
                 .help("项目操作").accessibilityLabel(p.title+"的操作")
@@ -617,7 +685,7 @@ struct QuickChannel:View {
     private var busy:Bool {wechat ? m.wx.busy:m.busy}
     private var dirty:Bool {wechat ? m.wx.dirty:m.engineDirty || m.config?.paths != m.paths}
     private var needsSetup:Bool {wechat ? m.wx.expired || !m.wx.bound : m.needsSetup}
-    private var locked:Bool {busy || needsSetup || m.selection != nil || (wechat ? m.wx.locked:m.isLocked)}
+    private var locked:Bool {busy || needsSetup || m.isSelecting(channel) || (wechat ? m.wx.locked || m.weChatPairing || m.isBindingWeChat:m.isLocked)}
     private var statusText:String {busy ? m.taskLabel(channel):m.channelLabel(channel)}
     private var tone:Color {
         if busy {
@@ -676,7 +744,7 @@ struct QuickChannel:View {
                 }
             }
             HStack(spacing:6){
-                Button{open(channel.id,.workspace)}label:{
+                Button{open(channel.id,wechat && !m.wx.bound ? .connection:.workspace)}label:{
                     HStack(spacing:5) {
                         Image(systemName:"folder")
                         Text(m.projectTitle(channel)).lineLimit(1).truncationMode(.middle)
@@ -684,7 +752,7 @@ struct QuickChannel:View {
                     }.font(.callout).foregroundColor(hovering ? .accentColor:.secondary)
                         .frame(minHeight:24).contentShape(Rectangle())
                 }.buttonStyle(.plain).onHover{hovering=$0}
-                    .help("打开"+channel.title+"工作区 · "+m.projectTitle(channel))
+                    .help("打开"+(wechat ? "微信主账号":channel.title)+"工作区 · "+m.projectTitle(channel))
                     .accessibilityLabel(channel.title+"工作区，"+m.projectTitle(channel))
                 Spacer(minLength:0)
                 if busy || !needsSetup {

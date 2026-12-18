@@ -180,6 +180,7 @@ func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
 @MainActor final class Model:ObservableObject {
     let wx=WeChatModel()
     @Published var members:[WeChatModel]=[] {didSet {observeMembers()}}
+    @Published var memberSetup:MemberSetup?
     @Published var memberIssue=""
     var memberObservers=[AnyCancellable]()
     let sleepControl=SleepControl()
@@ -200,10 +201,13 @@ func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
     }
     @Published var tab=0
     @Published var detail:ChannelSection = .connection
+    @Published var weChatRoute:WeChatAccountRoute?
+    var returnToMember:UUID?
     @Published var selection:ProjectSelection?
     @Published var selectionMessage=""
     @Published var selectionChannel:Channel?
     @Published var selectionFailed=false
+    var selectionTarget:ProjectSelection.Target?
     @Published var health=Health()
     @Published var events:[Activity]=[]
     @Published var projects:[Project]=[]

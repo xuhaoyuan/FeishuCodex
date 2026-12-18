@@ -110,7 +110,7 @@ struct SetupCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
             HStack(spacing: 11) {
-                Label(channel.title, systemImage: channel.symbol).font(.headline)
+                Label(wechat && !m.members.isEmpty ? "微信主账号" : channel.title, systemImage: channel.symbol).font(.headline)
                 Image(systemName: "arrow.right").foregroundStyle(.secondary)
                 Picker(channel.title + "智能体", selection: Binding(get: { engine }, set: choose)) {
                     ForEach(Engine.allCases) { option in Text(option.title).tag(option) }

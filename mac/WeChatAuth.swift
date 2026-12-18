@@ -296,6 +296,7 @@ private struct WeChatLoginAPI {
     var ownerAccess = false
     let onSuccess: (WeChatCredential) -> Void
     let onCancel: () -> Void
+    var onBack: (() -> Void)? = nil
     @StateObject private var login = WeChatLoginModel()
     @Environment(\.displayScale) private var displayScale
 
@@ -316,6 +317,12 @@ private struct WeChatLoginAPI {
                     login.stop()
                     onCancel()
                 }.keyboardShortcut(.cancelAction)
+                if let onBack {
+                    Button("上一步") {
+                        login.stop()
+                        onBack()
+                    }
+                }
                 Spacer()
                 switch login.phase {
                 case .review:

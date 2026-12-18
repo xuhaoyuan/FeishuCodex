@@ -293,7 +293,7 @@ enum WeChatKeychain {
             }
         }
     }
-    func finishBinding(_ credential:WeChatCredential,key:UUID,available:[Project]) {
+    func finishBinding(_ credential:WeChatCredential,key:UUID,available:[Project],onSaved:((WeChatModel)->Void)?=nil) {
         let selected=allowed(available)
         guard credential.isValid,let r=report,r.ready,r.nodeReady,r.engine==engine,
               memberID == nil || engine == .codex,WeChatProfile.valid(selected),!busy,!locked else {
@@ -306,7 +306,7 @@ enum WeChatKeychain {
                   memberWorkspaceName:memberWorkspace?.name,
                   memberAccess:memberID == nil ? nil:profile?.memberAccess ?? .private,
                   memberAccessAt:memberID == nil ? nil:credential.boundAt)
-        replace(next,newKey:true)
+        replace(next,newKey:true,onSaved:onSaved)
     }
 
     // Write the new scope before waiting for the previous listener to exit.
@@ -396,7 +396,7 @@ enum WeChatKeychain {
             }catch {self.issue="本机授权已删除，未能移除微信设置。"}
         }
     }
-    private func replace(_ p:WeChatProfile,newKey:Bool=false){
+    private func replace(_ p:WeChatProfile,newKey:Bool=false,onSaved:((WeChatModel)->Void)?=nil){
         readHealth()
         guard !busy,!changing,!closing,WeChatProfile.valid(p.projects) else {
             if newKey {WeChatKeychain.remove(p.key,memberID:p.memberID)}
@@ -426,6 +426,7 @@ enum WeChatKeychain {
             if newKey,let old=prior,old.key != p.key,!WeChatKeychain.remove(old.key,memberID:self.memberID) {
                 self.issue="已换绑，原授权仍保留在登录钥匙串。请在旧微信中解除授权。"
             }
+            onSaved?(self)
             if p.enabled && !p.expired && self.pendingProjects == nil {self.start(p)}
         }
     }

@@ -5,6 +5,13 @@ enum ChannelSection: String, CaseIterable, Identifiable {
     var id:Self {self}
 }
 
+// A rebind rotates the key. A page opened for an old binding must not
+// silently display the replacement's log or the primary account's projects.
+struct WeChatAccountRoute:Equatable {
+    let memberID:UUID?
+    let key:UUID
+}
+
 enum Channel:Int, Identifiable, CaseIterable {
     case feishu=2, wechat=3
     var id:Int {rawValue}
@@ -28,10 +35,21 @@ extension Project {
 // Only the running listener can change its selected project. An index is
 // meaningful only within the exact project list used by that listener.
 struct ProjectSelection:Encodable {
+    // The directory includes the per-binding key. This snapshot stays in the
+    // app so a rebind, grant change or reordered list invalidates the receipt.
+    struct Target:Equatable {
+        let directory:URL
+        let projects:[Project]
+        var memberID:UUID?
+        var access:MemberAccess?
+        var accessAt:Int64?
+        var appID:String?
+    }
     let channel:Channel
     let pid:Int32
     let at:Int64
     let index:Int
+    var target:Target?
     enum CodingKeys:String,CodingKey {case pid,at,index}
     enum Result {case waiting,confirmed,rejected,unknown}
     func result(_ h:Health,now:Int64)->Result {
@@ -71,11 +89,32 @@ extension Model {
         Channel.visible(feishu:config?.enabled==true || enabled, wechat:weChatEnabled, expired:weChatAccounts.contains{$0.expired} || !memberIssue.isEmpty)
     }
     var hiddenChannels:[Channel] {Channel.allCases.filter{!shownChannels.contains($0)}}
-    func navigate(_ page:Int,section:ChannelSection = .connection) {
-        if weChatPairing {return}
+    var routedWeChatAccount:WeChatModel? {
+        guard let route=weChatRoute else {return nil}
+        return weChatAccounts.first { $0.memberID==route.memberID && $0.profile?.key==route.key }
+    }
+    func navigate(_ page:Int,section:ChannelSection = .connection,account:WeChatModel?=nil) {
+        guard !weChatPairing,!isBindingWeChat else {return}
+        var route:WeChatAccountRoute?
+        if page==Channel.wechat.id && section != .connection {
+            let target=account ?? wx
+            guard weChatAccounts.contains(where:{$0===target}) else {return}
+            if let p=target.profile {
+                route=WeChatAccountRoute(memberID:target.memberID,key:p.key)
+            } else if account != nil {return}
+        }
+        returnToMember=nil
+        weChatRoute=route
         tab=page
-        detail=section
+        detail=page==Channel.wechat.id && route==nil ? .connection:section
         if selection==nil {selectionMessage=""}
+    }
+    func backFromPage() {
+        if tab==Channel.wechat.id && detail != .connection {
+            let previous=routedWeChatAccount?.memberID
+            navigate(Channel.wechat.id)
+            returnToMember=previous
+        } else {navigate(0)}
     }
     func heartbeat(_ c:Channel)->Health {c == .wechat ? wx.health:health}
     func online(_ c:Channel)->Bool {c == .wechat ? wx.online:workerOnline}
@@ -96,45 +135,90 @@ extension Model {
     func taskLabel(_ c:Channel)->String {
         heartbeat(c).taskText ?? (online(c) ? "空闲":"未运行")
     }
-    func projectList(_ c:Channel)->[Project]? {
-        c == .wechat ? wx.profile?.projects:config?.projects
+    private func projectTarget(_ c:Channel,member:WeChatModel?)->ProjectSelection.Target? {
+        if c == .feishu {
+            guard member==nil,let config else {return nil}
+            return .init(directory:store,projects:config.projects,appID:config.appId)
+        }
+        let account=member ?? wx
+        guard let p=account.profile,p.memberID==account.memberID else {return nil}
+        if let member {
+            guard member.memberID != nil,members.contains(where:{$0===member}),
+                  let access=p.memberAccess,p.projects.first==member.memberWorkspace,
+                  access != .private || p.projects.count==1,
+                  !weChatAccounts.contains(where:{$0 !== member && $0.profile?.key==p.key}) else {return nil}
+        }
+        return .init(directory:p.directory,projects:p.projects,memberID:p.memberID,
+                     access:p.memberAccess,accessAt:p.memberAccessAt)
     }
-    func currentProject(_ c:Channel)->Project? {
-        let h=heartbeat(c)
-        guard let list=projectList(c) else {return nil}
+    func projectList(_ c:Channel,member:WeChatModel?=nil)->[Project]? {
+        projectTarget(c,member:member)?.projects
+    }
+    func projectOptions(_ c:Channel,member:WeChatModel?=nil)->[Project] {
+        member == nil ? projects:projectList(c,member:member) ?? []
+    }
+    func currentProject(_ c:Channel,member:WeChatModel?=nil)->Project? {
+        guard let list=projectList(c,member:member) else {return nil}
+        let h=member?.health ?? heartbeat(c)
         if let idx=h.projectIndex,list.indices.contains(idx) {return list[idx]}
         return list.first{$0.matches(h.project)}
     }
-    func projectTitle(_ c:Channel)->String {
-        if let p=currentProject(c) {return p.title}
+    func projectTitle(_ c:Channel,member:WeChatModel?=nil)->String {
+        if let p=currentProject(c,member:member) {return p.title}
+        // Never show an unverified heartbeat title after a grant is withdrawn.
+        if let member {return member.online ? "正在读取":"尚未连接"}
         if !heartbeat(c).project.isEmpty {return heartbeat(c).project}
         return online(c) ? "正在读取":"尚未连接"
     }
-    func canSwitch(_ c:Channel)->Bool {
-        guard online(c),!heartbeat(c).hasTask,selection==nil,!terminating,
-              projectList(c)==projects else{return false}
+    func isSelecting(_ c:Channel,member:WeChatModel?=nil)->Bool {
+        guard let selection,selection.channel==c,let target=selection.target else {return false}
+        // Binding checks also pass the primary model explicitly.
+        return target==projectTarget(c,member:c == .wechat && member===wx ? nil:member)
+    }
+    func projectFeedback(_ c:Channel,member:WeChatModel?=nil)->String? {
+        guard selectionChannel==c,!selectionMessage.isEmpty,let selectionTarget,
+              selectionTarget==projectTarget(c,member:member) else {return nil}
+        return selectionMessage
+    }
+    func canSwitch(_ c:Channel,member:WeChatModel?=nil)->Bool {
+        guard selection==nil,!terminating,let list=projectList(c,member:member) else {return false}
+        if let member {
+            return member.enabled && !member.expired && member.online && !member.locked && !member.health.hasTask
+        }
+        guard online(c),!heartbeat(c).hasTask,list==projects else{return false}
         return c == .wechat ? !wx.locked:!isLocked
     }
-    func selectProject(_ p:Project,in c:Channel){
-        guard canSwitch(c),let i=projects.firstIndex(of:p),let dir=(c == .wechat ? wx.profile?.directory:store) else{return}
-        let h=heartbeat(c)
-        guard h.pid>1 else{return}
-        let request=ProjectSelection(channel:c,pid:h.pid,at:time(),index:i)
+    // Planning does no I/O. Resolve the index against this worker's own list,
+    // which may differ from both the primary and another member's list.
+    func projectRequest(_ p:Project,in c:Channel,member:WeChatModel?=nil,at:Int64)->ProjectSelection? {
+        guard let target=projectTarget(c,member:member),let i=target.projects.firstIndex(of:p) else {return nil}
+        let h=member?.health ?? heartbeat(c)
+        guard h.pid>1 else {return nil}
+        return ProjectSelection(channel:c,pid:h.pid,at:at,index:i,target:target)
+    }
+    func selectProject(_ p:Project,in c:Channel,member:WeChatModel?=nil){
+        guard canSwitch(c,member:member),let request=projectRequest(p,in:c,member:member,at:time()),
+              let target=request.target else{return}
+        selectionTarget=target
         selectionFailed=false
         selectionChannel=c
         do {
-            try write(request,dir.appendingPathComponent("project-request.json"))
+            try write(request,target.directory.appendingPathComponent("project-request.json"))
             selection=request
             selectionMessage="正在切换到「"+p.title+"」…"
         }catch{selectionMessage="无法提交切换请求，请检查本机目录权限。";selectionFailed=true}
     }
     func reconcileProject(){
         guard let r=selection else{return}
-        let result=r.result(heartbeat(r.channel),now:time())
+        let member=r.target?.memberID.flatMap {id in members.first{$0.memberID==id}}
+        let result:ProjectSelection.Result
+        if r.target?.memberID==member?.memberID,isSelecting(r.channel,member:member) {
+            result=r.result(member?.health ?? heartbeat(r.channel),now:time())
+        }else {result = .unknown}
         switch result {
         case .waiting:return
         case .confirmed:
-            selectionMessage=r.channel.title+"已切换到「"+projectTitle(r.channel)+"」。"
+            selectionMessage=(member?.memberName ?? r.channel.title)+"已切换到「"+projectTitle(r.channel,member:member)+"」。"
             selectionFailed=false
         case .rejected:
             selectionMessage="未切换。请确认目录仍存在，等任务结束后再试。"
