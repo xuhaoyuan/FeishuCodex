@@ -28,6 +28,14 @@ struct WeChatProfile: Codable {
     var alternateBin: String?
     // Only new bindings opt in. A saved cursor always takes precedence.
     var welcome: Bool?
+    // One-shot confirmation token created only when switching engines on a bound account.
+    var engineNoticeID: UUID?
+    mutating func applyEngine(_ selected:Engine, bin:String, node:String, recordSwitch:Bool) {
+        if recordSwitch && engine != selected { engineNoticeID = UUID() }
+        engine = selected
+        self.bin = bin
+        self.node = node
+    }
     mutating func renewAccess() {
         guard memberID != nil else {return}
         memberAccessAt=Self.nextTimestamp(after:memberAccessAt)
@@ -108,6 +116,7 @@ struct WeChatProfile: Codable {
         next.engine=selected
         next.bin=executable
         next.node=report.node
+        next.engineNoticeID=UUID()
         next.memberEngineAt=Self.nextTimestamp(after:memberEngineAt)
         return next
     }
@@ -124,14 +133,15 @@ struct WeChatProfile: Codable {
             let engine:Engine, bin:String, projects:[Project]
             let memberID:String?, memberAccess:MemberAccess?
             let memberAccessAt:Int64?,memberEngineAt:Int64?
-            let welcome:Bool?
+            let welcome:Bool?,engineNoticeID:String?
         }
         let dirs=memberID == nil ? WeChatMembers.weChatProjects(projects):projects
         var bytes=try JSONEncoder().encode(Input(owner:login.owner,botId:login.botId,token:login.token,
             baseURL:login.baseURL,boundAt:login.boundAt,engine:engine,bin:bin,projects:dirs,
             memberID:memberID?.uuidString,memberAccess:memberAccess,
             memberAccessAt:memberID == nil ? nil:max(login.boundAt,memberAccessAt ?? 0),
-            memberEngineAt:memberEngineAt.map{max(login.boundAt,$0)},welcome:welcome))
+            memberEngineAt:memberEngineAt.map{max(login.boundAt,$0)},welcome:welcome,
+            engineNoticeID:engineNoticeID?.uuidString))
         bytes.append(10)
         guard bytes.count <= 1024*1024 else {throw CocoaError(.fileWriteOutOfSpace)}
         return bytes
@@ -411,7 +421,7 @@ enum WeChatKeychain {
                 case .pair:self.showingQR=true
                 case .apply,.restore,.resume:
                     guard var p=self.profile,!p.expired else {return}
-                    p.engine=selected;p.bin=selected == .codex ? r.codex:r.agy;p.node=r.node
+                    p.applyEngine(selected,bin:selected == .codex ? r.codex:r.agy,node:r.node,recordSwitch:action == .apply)
                     if self.memberID==nil && !keepDraft {
                         p.alternateBin=alternate
                         self.paths=p.preferences(self.paths)
@@ -438,7 +448,8 @@ enum WeChatKeychain {
                   memberAccess:memberID == nil ? nil:profile?.memberAccess ?? .private,
                   memberAccessAt:memberID == nil ? nil:credential.boundAt,
                   alternateBin:memberID == nil ? (engine == .codex ? r.agy:r.codex):nil,
-                  welcome:profile == nil ? true:nil)
+                  welcome:profile == nil ? true:nil,
+                  engineNoticeID:profile != nil && profile?.engine != engine ? UUID():nil)
         replace(next,newKey:true,onSaved:onSaved)
     }
 
@@ -645,9 +656,10 @@ enum WeChatKeychain {
         readHealth()
         // The worker durably records the intent in its cursor before polling.
         // Retire the bootstrap flag after handoff, even if the cursor is later lost.
-        if online,!locked,!closing,var current=profile,current.welcome==true,
+        if online,!locked,!closing,var current=profile,current.welcome==true || current.engineNoticeID != nil,
            fm.fileExists(atPath:current.directory.appendingPathComponent("cursor.json").path) {
             current.welcome=nil
+            current.engineNoticeID=nil
             if (try? write(current,location)) != nil {profile=current}
         }
         if let list=pendingProjects,!busy,!locked {

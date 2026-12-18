@@ -6,6 +6,8 @@ struct Report {
     var codex = ""
     var agy = ""
     var agyReady = false
+    var agyAttachmentReady = false
+    var agyAttachmentIssue = ""
     var engine:Engine = .codex
     var ready:Bool {engine == .codex ? codexReady : agyReady}
     var lark = ""
@@ -45,6 +47,11 @@ struct Doctor {
             return "此版本的 Antigravity CLI 不支持隔离成员设置，请更新 CLI。"
         }
         return nil
+    }
+
+    static func attachmentAnalysisIssue(_ usage:String,sandboxAvailable:Bool)->String? {
+        guard memberProtectionIssue(usage,sandboxAvailable:sandboxAvailable) != nil else {return nil}
+        return "当前环境缺少隔离沙箱选项，常规文字聊天可正常使用，文本附件临时分析暂不可用。"
     }
 
     // Both Codex adapters invoke app-server --listen stdio://. Help and login
@@ -104,6 +111,12 @@ struct Doctor {
                 result.issues.append(problem)
             } else if runner.output(result.agy, ["login","--status"], timeout:10, includeError:false) != nil {
                 result.agyReady=true
+                let sandbox=FileManager.default.isExecutableFile(atPath:"/usr/bin/sandbox-exec")
+                if let note=attachmentAnalysisIssue(usage,sandboxAvailable:sandbox) {
+                    result.agyAttachmentIssue=note
+                } else {
+                    result.agyAttachmentReady=true
+                }
             } else {
                 result.issues.append(requireFeishu ? "未确认 Antigravity CLI 登录，请点「登录」或在终端运行 agy login。" :
                     "未确认 Antigravity CLI 登录，请在终端运行 agy login 后重试。")

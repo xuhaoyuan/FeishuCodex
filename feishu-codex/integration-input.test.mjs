@@ -177,12 +177,13 @@ test('protected WeChat members still cannot download attachments for Antigravity
 
 test('WeChat declines unsupported, over-budget, invalid, sensitive and control attachments before prompting',async t=>{
   const h=await harness(t,{engine:'antigravity'});
-  await h.page(image('one'),{type:3,voice_item:{}},[h.file('report.pdf',Buffer.from('x')),text('pdf')]);
+  await h.page([h.file('archive.zip',Buffer.from('PK\x03\x04')),text('zip')],[h.file('report.pdf',Buffer.from('x')),text('pdf')]);
   await h.settled();
-  assert.deepEqual(h.downloads,[]);
+  assert.deepEqual(h.downloads,['log']);
+  assert.equal(h.tasks.length,0);
   await h.page(h.file('a.txt',Buffer.from('开头'),'a'),[h.file('b.md',Buffer.alloc(65531,97),'b'),text('一起看')]);
   await h.settled();
-  assert.deepEqual(h.downloads,['a']);
+  assert.deepEqual(h.downloads,['log','a']);
   assert.match(h.answers.at(-1).text,/64 KiB/);
   for(const data of [Buffer.from([0xc3,0x28]),Buffer.from('abc\x00z'),png,Buffer.from('%PDF-1.4'),
       Buffer.from('password=fixture-private'),Buffer.from('批准 12345678')]){

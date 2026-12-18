@@ -70,7 +70,8 @@ struct DiagnosisResult: Codable, Equatable {
         case unreadable, expired, offline, busy, workspace_missing, legacy_service, bundle_incomplete
         case lark_cli_unavailable, connecting, request_pending, recent_failure
         case codex_not_enabled, codex_auth_required, codex_limit, codex_access_denied, codex_permission_unsupported
-        case agy_permission_scope, agy_permission_unsupported, agy_permission_denied, agy_permission_changed, agy_empty_reply
+        case agy_permission_scope, agy_permission_unsupported, agy_permission_denied, agy_permission_timeout
+        case agy_approval_undelivered, agy_permission_changed, agy_empty_reply
         case agy_auth_required, agy_attachment_unavailable, file_blocked, file_changed
     }
     struct Check: Codable, Equatable {
@@ -117,7 +118,12 @@ struct DiagnosisResult: Codable, Equatable {
             add(area,.protection_unavailable,e)
         } else if !report.ready {
             add(area, report.codexBridgeUnavailable || report.issues.contains(where: { $0.contains("ACP") }) ? .runtime_error : .needs_login,e)
-        } else if report.nodeReady { add(area,.ready,e) }
+        } else if report.nodeReady {
+            add(area,.ready,e)
+            if !protected && e == .antigravity && !report.agyAttachmentIssue.isEmpty {
+                add(area,.agy_attachment_unavailable,e)
+            }
+        }
     }
 
     mutating func service(_ area: Area, engine e: Engine, enabled: Bool, expired: Bool,

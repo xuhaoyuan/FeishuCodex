@@ -252,9 +252,14 @@ test('untrusted, mismatched and unsupported attachments never reach the download
   assert.match(h.sends[0].text,/不支持/);
   assert.equal(h.downloads.length+h.tasks.length,0);
   const other=fixture(t,{engine:'antigravity'});
-  await other.msg('',image);await other.settle();
+  await other.msg('',attachment('om_zip','file','file_mock','archive.zip'));await other.settle();
   assert.equal(other.downloads.length+other.tasks.length,0);
   assert.match(other.sends[0].text,/Codex/);
+  await other.msg('',image);await other.msg('识别这张图');await other.settle();
+  assert.equal(other.tasks.length,1);
+  assert.equal(other.tasks[0].attachments[0].kind,'image');
+  assert.equal(other.bridge.id,undefined);
+  assert.deepEqual(readdirSync(other.inbox),[]);
 });
 
 test('Feishu post text can ask a question, but posts and quotes cannot approve, stop or switch threads',async t=>{

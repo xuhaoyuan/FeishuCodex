@@ -22,9 +22,18 @@ function setup(t,{engine,channel,access,panels=true,review=true}){
     ...(wx?{text:content}:{content,chatType:'p2p',senderType:'user',rawContentType:'text'})});
   const welcome=bridge.welcomeText();
   assert.equal(bridge.welcomeText(),welcome);
+  const switched=bridge.engineSwitchedText();
+  assert.equal(bridge.engineSwitchedText(),switched);
   assert.equal(messages.length+cards.length,0,'creating a welcome must not send it');
   assert.match(welcome,/已连接[\s\S]*试试发「.+」[\s\S]*\/状态[\s\S]*\/会话[\s\S]*\/帮助/);
   assert.ok(welcome.length<250);
+  assert.match(switched,new RegExp('已切换至 '+bridge.engineName+'，连接已就绪。'));
+  assert.match(switched,/\/状态[\s\S]*\/帮助/);
+  assert.doesNotMatch(switched,/fixture/);
+  assert.doesNotMatch(switched,engine==='codex'?/Antigravity/:/Codex/);
+  assert.equal(safeText(switched),switched);
+  if(engine==='antigravity'&&!['private','shared'].includes(access)&&review)assert.match(switched,/Auto/);
+  if(['private','shared'].includes(access))assert.match(switched,access==='private'?/专属工作区/:/共享工作区/);
   const check=text=>{
     assert.ok(text.startsWith(bridge.routeName));
     assert.doesNotMatch(text,/fixture/);
@@ -41,7 +50,7 @@ for(const engine of ['codex','antigravity']){
   const agy=engine==='antigravity';
   test('Feishu '+engine+' welcome and help preserve interactive controls and the full text fallback',async t=>{
     const {transport,send,cards,messages,welcome,check}=setup(t,{engine,channel:'feishu'});
-    assert.match(welcome,agy?/请发文字/:/截图或文件/);
+    assert.match(welcome,agy?/PDF|纯文本/:/截图或文件/);
     await send('/帮助');
     assert.equal(cards.length,1);
     assert.equal(messages.length,0);
@@ -49,7 +58,7 @@ for(const engine of ['codex','antigravity']){
     assert.deepEqual(actions.sort(),['projects','sessions','status','commands','new','section','search'].sort());
     const card=JSON.stringify(cards[0]);
     assert.equal(card.includes('/分支'),agy);
-    assert.equal(card.includes('截图'),!agy);
+    assert.equal(card.includes('截图'),true);
     assert.match(card,/完整说明/);
     await send('/指令');
     assert.equal(messages.length,1);
@@ -60,7 +69,10 @@ for(const engine of ['codex','antigravity']){
     assert.equal(help.includes('64 KiB'),agy);
     assert.match(help,/把报告发给我/);
     assert.equal(help.includes('/分支'),agy);
-    assert.doesNotMatch(help,/微信|\/自动审批|\/反馈/);
+    assert.equal(help.includes('/自动审批'),agy);
+    assert.equal(help.includes('/额度'),agy);
+    assert.equal(help.includes('/模型'),agy);
+    assert.doesNotMatch(help,agy?/微信|\/反馈/:/微信|\/自动审批|\/反馈/);
     transport.card=async()=>{throw Error('unavailable')};
     await send('/帮助');
     assert.deepEqual(messages,[help,help]);
@@ -83,7 +95,7 @@ for(const engine of ['codex','antigravity']){
       check(help);
       for(const text of [welcome,help]){
         assert.doesNotMatch(text,/飞书|卡片|\/(搜索|菜单|测试流式|流式)/);
-        assert.match(text,agy?/已转写的语音/:/截图或文件/);
+        assert.match(text,agy?(restricted?/已转写的语音/:/PDF|纯文本/):/截图或文件/);
         if(access)assert.match(text,({private:/专属工作区/,shared:/共享工作区/,owner:/主账号权限/})[access]);
       }
       for(const command of ['状态','停止','结果','项目','会话','分区','继续','新建','文件','清理附件','测试审批','反馈','进度'])

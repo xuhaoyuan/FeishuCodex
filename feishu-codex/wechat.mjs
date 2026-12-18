@@ -100,12 +100,15 @@ export class WeChat {
   #onFatal;
   #status;
   #welcome;
+  #switchKey;
+  #switchSeen;
+  #switchPending;
   #buf='';
   #seen=new Map();
   #typing;
   #typingQueue=Promise.resolve();
 
-  constructor({botId,owner,token,baseURL,boundAt,welcome,store,log=()=>{},fetchImpl=globalThis.fetch}={}) {
+  constructor({botId,owner,token,baseURL,boundAt,welcome,engineNoticeID,store,log=()=>{},fetchImpl=globalThis.fetch}={}) {
     if (typeof baseURL!=='string' || !/^https:\/\/ilinkai\d{0,56}\.weixin\.qq\.com\/?$/.test(baseURL) ||
         typeof owner!=='string' || !/^[\w.-]{1,128}@im\.wechat$/.test(owner) ||
         typeof botId!=='string' || !/^[\w.-]{1,128}@im\.bot$/.test(botId) ||
@@ -115,6 +118,8 @@ export class WeChat {
         typeof fetchImpl!=='function' || typeof log!=='function') throw error();
     this.#identity={owner,botId,boundAt};
     if (welcome===true) this.#welcome='initial';
+    if (typeof engineNoticeID==='string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(engineNoticeID))
+      this.#switchKey=digest(engineNoticeID.toLowerCase());
     this.#binding=digest(JSON.stringify([owner,botId,boundAt]));
     this.#token=token;
     this.#endpoint=baseURL.replace(/\/$/,'')+'/ilink/bot/';
@@ -195,14 +200,21 @@ export class WeChat {
   }
   #snapshot(next) {
     return {binding:this.#binding,get_updates_buf:next,seen:[...this.#seen],
-      ...(this.#welcome ? {welcomePending:this.#welcome} : {})};
+      ...(this.#welcome ? {welcomePending:this.#welcome} : {}),
+      ...(this.#switchSeen ? {switchSeen:this.#switchSeen} : {}),
+      ...(this.#switchPending ? {switchPending:this.#switchPending} : {})};
   }
-  // Changes to the optional welcome alone must never break ordinary polling.
-  async #saveWelcome() {
+  // Changes to optional startup notices alone must never break ordinary polling.
+  async #saveNotice(kind) {
     try { await this.#store.write(this.#snapshot(this.#buf)); return true; }
     catch {
-      this.#welcome=undefined;
-      this.#record('welcome_unavailable');
+      if (kind==='welcome') {
+        this.#welcome=undefined;
+        this.#record('welcome_unavailable');
+      } else {
+        this.#switchPending=undefined;
+        this.#record('engine_switch_notice_unavailable');
+      }
       return false;
     }
   }
@@ -218,9 +230,24 @@ export class WeChat {
       // A cursor for this exact binding is authoritative, including old cursors
       // and completed sends. Replaying the boot flag cannot rearm a greeting.
       this.#welcome=['initial','reply'].includes(state.welcomePending) ? state.welcomePending : undefined;
+      this.#switchSeen=typeof state.switchSeen==='string' && /^[a-f0-9]{64}$/.test(state.switchSeen)
+        ? state.switchSeen : undefined;
+      const savedSwitch=['initial','reply'].includes(state.switchPending) ? state.switchPending : undefined;
+      if (this.#switchKey && this.#switchKey!==this.#switchSeen) {
+        this.#switchSeen=this.#switchKey;
+        if (!this.#welcome) this.#switchPending='initial';
+        await this.#saveNotice(this.#welcome ? 'welcome' : 'switch');
+      } else {
+        this.#switchPending=savedSwitch;
+      }
     } else if (this.#welcome) {
+      if (this.#switchKey) this.#switchSeen=this.#switchKey;
       // Save the one-shot boot request before the first long poll can be interrupted.
-      await this.#saveWelcome();
+      await this.#saveNotice('welcome');
+    } else if (this.#switchKey) {
+      this.#switchSeen=this.#switchKey;
+      this.#switchPending='initial';
+      await this.#saveNotice('switch');
     }
     let timeout=35000, failures=0, refusals=0;
     while (!signal.aborted && !this.#closing) {
@@ -271,18 +298,26 @@ export class WeChat {
     const pending=this.#welcome && typeof greeting?.text==='function' && Number.isSafeInteger(greeting.since);
     const first=pending && batch.find(({message})=>message.createTime>=greeting.since);
     const welcome=pending && (first || this.#welcome==='initial');
-    // Consume before any network send. The greeting and the first accepted
+    const switchPending=!pending && this.#switchPending &&
+      typeof greeting?.switchText==='function' && Number.isSafeInteger(greeting.since);
+    const switchFirst=switchPending && batch.find(({message})=>message.createTime>=greeting.since);
+    const notifySwitch=switchPending && (switchFirst || this.#switchPending==='initial');
+    // Consume before any network send. The notice and the first accepted
     // message share one atomic cursor write, with no text or token persisted.
     if (welcome) this.#welcome=undefined;
+    if (notifySwitch) this.#switchPending=undefined;
     if (changed || batch.length) {
       await this.#store.write(this.#snapshot(next));
       this.#buf=next;
-    } else if (welcome && !await this.#saveWelcome()) return 0;
+    } else if ((welcome || notifySwitch) && !await this.#saveNotice(welcome ? 'welcome' : 'switch')) return 0;
     if (welcome && !this.#closing && !this.#stop.signal.aborted) {
-      const attempt=this.#greet(greeting.text,first?.token);
+      const attempt=this.#greet(greeting.text,first?.token,'welcome');
       // Never wait on a greeting ahead of an eligible user message. With no
       // such message, finish the bounded attempt before polling for a reply.
       if (!first) await attempt;
+    } else if (notifySwitch && !this.#closing && !this.#stop.signal.aborted) {
+      const attempt=this.#greet(greeting.switchText,switchFirst?.token,'switch');
+      if (!switchFirst) await attempt;
     }
     for (const {message,token} of batch) {
       if (this.#stop.signal.aborted || this.#closing) return;
@@ -372,20 +407,23 @@ export class WeChat {
     if (typeof text!=='string' || !text.trim() || Array.from(text).length>4000) throw error();
     return this.#deliver({type:1,text_item:{text}},runId);
   }
-  async #greet(makeText,token) {
+  async #greet(makeText,token,kind='welcome') {
+    const ok=kind==='welcome' ? 'welcome_submitted' : 'engine_switched_notified';
+    const fail=kind==='welcome' ? 'welcome_unavailable' : 'engine_switch_notice_unavailable';
     try {
       const text=makeText();
       if (typeof text!=='string' || !text.trim() || Array.from(text).length>4000) throw error();
-      // Only this local, one-shot greeting may be submitted without a token.
-      // Its target is always the authenticated owner, never a page sender.
+      // Only these local, one-shot notices may be submitted without a token.
+      // Their target is always the authenticated owner, never a page sender.
       await this.#submit({type:1,text_item:{text}},token,undefined,3000);
-      this.#record('welcome_submitted');
+      this.#record(ok);
     } catch (e) {
       if (this.#stop.signal.aborted || this.#closing) return;
       if (!token && e instanceof RejectedSend) {
-        this.#welcome='reply';
-        await this.#saveWelcome();
-      } else this.#record('welcome_unavailable');
+        if (kind==='welcome') this.#welcome='reply';
+        else this.#switchPending='reply';
+        await this.#saveNotice(kind);
+      } else this.#record(fail);
     }
   }
   #submit(item,token,runId,timeout,signal) {

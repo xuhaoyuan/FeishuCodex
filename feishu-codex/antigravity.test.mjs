@@ -310,17 +310,20 @@ if (process.argv[2] === 'acp') {
     await assert.rejects(wx.run({cwd:here,text:'hello',autoReview:true}),/无法确认默认权限模式/);
     assert.ok(!trace(here).some(x=>x.startsWith('session/prompt')));
   });
-  test('Auto stays scoped to the WeChat preference and a mid-turn mode change cancels it',async()=>{
+  test('Auto works on both WeChat and Feishu when enabled, stays off when disabled, and cancels on mid-turn mode change',async()=>{
     for(const channel of ['wechat','feishu']){
       const worker=new Antigravity({bin,channel}),reviews=[];
-      const here=dir('offer-auto-already');
-      await worker.run({cwd:here,text:'hello',autoReview:channel==='feishu',onReview:s=>reviews.push(s)});
+      const disabled=dir('offer-auto-already');
+      await worker.run({cwd:disabled,text:'hello',autoReview:false,onReview:s=>reviews.push(s)});
       assert.deepEqual(reviews,[]);
-      assert.deepEqual(trace(here).slice(-2),['session/set_mode new','session/prompt new']);
+      assert.deepEqual(trace(disabled).slice(-2),['session/set_mode new','session/prompt new']);
+      const enabled=dir('offer-auto-expect-auto');
+      await worker.run({cwd:enabled,text:'hello',autoReview:true,onReview:s=>reviews.push(s)});
+      assert.deepEqual(reviews,['active']);
+      for(const text of ['changed','changed_config'])
+        await assert.rejects(worker.run({cwd:dir('offer-auto-expect-auto'),text,autoReview:true}),/权限模式变化/);
+      await worker.close();
     }
-    const wx=new Antigravity({bin,channel:'wechat'});
-    for(const text of ['changed','changed_config'])
-      await assert.rejects(wx.run({cwd:dir('offer-auto-expect-auto'),text,autoReview:true}),/权限模式变化/);
   });
   test('missing, cross-root, multi-root and unverified sessions fail closed',async()=>{
     for(const threadId of ['wrong','multiple','stale',''])await assert.rejects(run('hello',{threadId}),/^Error: Antigravity /);

@@ -62,7 +62,17 @@ struct Config:Codable {
     var agy:String?
     var bindings=Bindings(feishu:.codex)
     var welcomeID:UUID?
+    var engineNoticeID:UUID?
     var paths: Paths {Paths(node:node ?? "",codex:codex,lark:lark,agy:agy ?? "")}
+    static func updated(from previous:Config?,result:Report,projects:[Project],reset:Bool=false,enabled:Bool=true)->Config {
+        let switched = previous != nil && !reset && previous?.bindings.feishu != result.engine
+        return Config(owner:result.owner,appId:result.appId,
+                      codex:result.codex.isEmpty ? previous?.codex ?? "" : result.codex,
+                      lark:result.lark,projects:projects,node:result.node,enabled:enabled,
+                      agy:result.agy.isEmpty ? previous?.agy : result.agy,bindings:Bindings(feishu:result.engine),
+                      welcomeID:previous == nil || reset ? UUID() : previous?.welcomeID,
+                      engineNoticeID:previous == nil || reset ? nil : (switched ? UUID() : previous?.engineNoticeID))
+    }
 }
 struct Health:Codable,Equatable {
     var pid:Int32 = 0
@@ -105,7 +115,8 @@ struct Health:Codable,Equatable {
 // No service response, account identifier, command or file path is shown here.
 enum AgentFailure:String,CaseIterable {
     case codex_not_enabled, codex_auth_required, codex_limit, codex_access_denied, codex_permission_unsupported
-    case agy_permission_scope, agy_permission_unsupported, agy_permission_denied, agy_permission_changed, agy_empty_reply
+    case agy_permission_scope, agy_permission_unsupported, agy_permission_denied, agy_permission_timeout
+    case agy_approval_undelivered, agy_permission_changed, agy_empty_reply
     case agy_auth_required, agy_attachment_unavailable, file_blocked, file_changed
 
     var engine:Engine? {
@@ -131,6 +142,10 @@ enum AgentFailure:String,CaseIterable {
             return ("无法审批","Antigravity 的权限请求无法安全转交。请指定目标目录和文件名，或在 Mac 上核对操作。")
         case .agy_permission_denied:
             return ("未获批准","Antigravity 的操作未获批准。请核对操作内容，需要时重新发起。")
+        case .agy_permission_timeout:
+            return ("审批超时","Antigravity 的审批请求已超时未确认，操作未执行。请核对已完成步骤，需要时重新发起。")
+        case .agy_approval_undelivered:
+            return ("审批未送达","Antigravity 的审批消息未能送达私聊，操作已取消。请检查聊天连接后重试。")
         case .agy_permission_changed:
             return ("审批已失效","审批期间 Antigravity 的操作或目标发生变化，原批准未生效。请重新核对目标。")
         case .agy_auth_required:
@@ -148,6 +163,7 @@ enum AgentFailure:String,CaseIterable {
 }
 let eventText=[
     "welcome_submitted":"已提交连接欢迎消息","welcome_unavailable":"欢迎消息未确认，可发送 /帮助",
+    "engine_switched_notified":"已提交智能体切换通知","engine_switch_notice_unavailable":"切换通知未确认，可发送 /状态",
     "review_enabled":"已设置为优先自动审核","review_disabled":"已关闭自动审核",
     "review_unreadable":"未能读取自动审核设置，使用人工审批",
     "review_active":"本轮使用自动审核","review_manual":"本轮使用人工审批",
@@ -485,11 +501,7 @@ func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
     }
     func apply(_ result:Report,reset:Bool=false,enabled:Bool=true,keepDraft:Bool=false){
         let list=reset ? [Project(name:"飞书工作区",cwd:home.appendingPathComponent("Projects/FeishuWorkspace").path)]:projects
-        let cfg=Config(owner:result.owner,appId:result.appId,
-                       codex:result.codex.isEmpty ? config?.codex ?? "" : result.codex,
-                       lark:result.lark,projects:list,node:result.node,enabled:enabled,
-                       agy:result.agy.isEmpty ? config?.agy : result.agy,bindings:Bindings(feishu:result.engine),
-                       welcomeID:config == nil || reset ? UUID() : config?.welcomeID)
+        let cfg=Config.updated(from:config,result:result,projects:list,reset:reset,enabled:enabled)
         reconfigure(cfg,reset:reset,verified:result.engine,keepDraft:keepDraft)
     }
     func reconfigure(_ cfg:Config,reset:Bool=false,verified:Engine?=nil,keepDraft:Bool=false){

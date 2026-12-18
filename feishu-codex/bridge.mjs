@@ -7,7 +7,7 @@ import {taskProgress} from './progress.mjs';
 import {taskFeedback,wechatAssistant} from './feedback.mjs';
 import {assistantFeedback,cleanFeedback} from './lark-assistant.mjs';
 import {answerStream,testStream} from './lark-stream.mjs';
-import {welcomeText,helpMenu,helpText} from './welcome-help.mjs';
+import {welcomeText,engineSwitchedText,helpMenu,helpText} from './welcome-help.mjs';
 import {searchSessions} from './session-search.mjs';
 import {LarkPanels,browse,dashboard,deliver,trackTurn,shortcutsByLabel,searchView} from './lark-chat.mjs';
 import {isAbsolute} from 'node:path';
@@ -15,7 +15,8 @@ import {idString as wechatMessageId} from './wechat.mjs';
 
 export const agentErrors=new Set([
   'codex_not_enabled','codex_auth_required','codex_limit','codex_access_denied','codex_permission_unsupported',
-  'agy_permission_scope','agy_permission_unsupported','agy_permission_denied','agy_permission_changed','agy_empty_reply',
+  'agy_permission_scope','agy_permission_unsupported','agy_permission_denied','agy_permission_timeout',
+  'agy_approval_undelivered','agy_permission_changed','agy_empty_reply',
   'agy_auth_required','agy_attachment_unavailable','file_blocked','file_changed'
 ]);
 const approvalLabels={command:'命令审批',edit:'文件修改审批',read:'文件读取审批',search:'文件搜索审批',transfer:'文件发送审批',demo:'模拟审批'};
@@ -58,7 +59,7 @@ function approvalCard(p,detail,state='pending'){
   return {config:{wide_screen_mode:true,enable_forward:false,update_multi:true},
     header:{template,title:plain(title+' · '+status)},elements};
 }
-const commandMap={help:'帮助',status:'状态',new:'新建',stop:'停止',projects:'项目',use:'切换',sessions:'会话',resume:'继续',approve:'批准',deny:'拒绝',file:'文件'};
+const commandMap={help:'帮助',status:'状态',new:'新建',stop:'停止',projects:'项目',use:'切换',sessions:'会话',resume:'继续',approve:'批准',deny:'拒绝',file:'文件',usage:'额度',model:'模型',effort:'思考'};
 const resolveCommand=(word)=>Object.hasOwn(commandMap,word)?commandMap[word]:word;
 export function storeState(path) {
   return {
@@ -144,11 +145,11 @@ export class Bridge {
     const previousState=store.read();
     const scope=wechat?member?.scope??tag(JSON.stringify([owner,botId,boundAt])):undefined;
     this.autoReview=false;
-    if(wechat&&reviewStore&&!this.protectedMember){
+    if((wechat||engine==='antigravity')&&reviewStore&&!this.protectedMember){
       this.reviewStore=reviewStore;
       // Preserve the original Codex preference format. Even a copied preference
-      // file cannot opt another binding or engine into automatic review.
-      this.reviewScope=engine==='codex'?scope:tag(JSON.stringify([scope,engine]));
+      // file cannot opt another binding, channel or engine into automatic review.
+      this.reviewScope=engine==='codex'?scope:tag(JSON.stringify([wechat?scope:['feishu',owner],engine]));
       try{
         const missing=Symbol();
         const pref=reviewStore.read(missing);
@@ -185,6 +186,7 @@ export class Bridge {
       this.panels=new LarkPanels(transport,log);
       this.larkProgressDelay=progressDelay;
       this.progressOptions=progressOptions;
+      this.feedbackOptions=feedbackOptions;
       this.inbox=new Inbox({base:inboxBase,channel,transport,suspect,groupMs,log,
         scope:()=>JSON.stringify([owner,this.engine,this.project.cwd,this.id])});
     }
@@ -195,19 +197,22 @@ export class Bridge {
   get id(){return this.threads[this.project.cwd]}
   get engineName(){return engineNames[this.engine]}
   get antigravityReview(){
-    if(this.channel!=='wechat'||this.engine!=='antigravity'||this.protectedMember)return;
+    if(this.engine!=='antigravity'||this.protectedMember)return;
     return this.autoReview?(this.lastReview??'preferred'):'manual';
   }
   get reviewLabel(){
     if(this.protectedMember)return this.member.access==='private'?'仅专属工作区 · 受保护':'已开放全部工作区 · 受保护，仅限当前目录';
+    if(this.engine==='antigravity'){
+      const prefix=this.member?'主账号权限 · ':'';
+      return prefix+({
+        preferred:'优先使用 Auto，待下一轮确认',
+        active:'最近一轮使用 Auto，必要时请你确认',
+        manual:'Auto 已关闭，使用默认审批',
+        fallback:'Auto 不可用，最近一轮使用默认审批',
+      })[this.antigravityReview];
+    }
     if(this.channel!=='wechat')return '按需审批';
     const prefix=this.member?'主账号权限 · ':'';
-    if(this.engine==='antigravity')return prefix+({
-      preferred:'优先使用 Auto，待下一轮确认',
-      active:'最近一轮使用 Auto，必要时请你确认',
-      manual:'Auto 已关闭，使用默认审批',
-      fallback:'Auto 不可用，最近一轮使用默认审批',
-    })[this.antigravityReview];
     if(!this.autoReview)return prefix+'按需人工审批';
     return prefix+(this.manualFallback?'本轮转人工审批':'自动审批已开启，必要时请你确认');
   }
@@ -238,6 +243,7 @@ export class Bridge {
     }
   }
   welcomeText(){return welcomeText(this)}
+  engineSwitchedText(){return engineSwitchedText(this)}
   get routeName(){return 'AgentLink · '+channelNames[this.channel]+' → '+this.engineName}
   get activity(){
     if(this.uploading)return 'uploading';
@@ -344,15 +350,15 @@ export class Bridge {
       if(message&&(message.kind==='input'||(this.inbox.busy&&!control&&!quote))){
         const inline=this.engine==='antigravity'&&!this.protectedMember;
         if(this.engine!=='codex'&&message.media?.some(x=>
-           !(inline&&x.type===(this.channel==='wechat'?4:'file'))&&
+           !(inline&&[2,3,4,'image','file'].includes(x.type))&&
            !(x.type===3&&typeof x.voice_item?.text==='string'&&x.voice_item.text.trim())))
           return this.say(this.protectedMember?'Antigravity 仅支持文字和微信已转写的语音。要发送图片或文件，请在 Mac 上为此成员选择 Codex。':
-            'Antigravity 可分析 UTF-8 文本附件。图片或其他文件请改用 Codex，语音请先转写成文字。');
+            '当前连接正常。Antigravity 支持隔离分析 UTF-8 文本（TXT、MD、CSV、JSON、LOG，合计最多 64 KiB）、图片（PNG、JPG、GIF、WebP）、PDF 及微信语音。其他格式请改用 Codex 或让我直接查找 Mac 本地文件。');
         // Downloads run outside the control queue. Approval and stop must stay responsive.
         return this.inbox.push(message,(prepared,signal)=>this.#enqueue(()=>{
           if(!this.closed&&!signal.aborted){
             if(this.engine!=='codex'&&prepared.attachments?.length&&(!inline||this.protectedMember||
-               prepared.attachments.some(a=>a.kind!=='text')))return this.say('引用包含附件，请改用 Codex 或单独粘贴文字。');
+               prepared.attachments.some(a=>!['text','image','pdf','audio'].includes(a.kind))))return this.say('引用包含附件，请改用 Codex 或单独粘贴文字。');
             return this.#dispatch(prepared.text,chatId,createdAt,undefined,prepared);
           }
         }),msg=>this.say(msg),{inline});
@@ -488,7 +494,8 @@ export class Bridge {
     if(cmd==='帮助'||cmd==='start'||(cmd==='指令'&&this.panels))return this.say(helpText(this));
     if(cmd==='自动审批'&&this.protectedMember)return this.say(this.reviewLabel+'。权限只能由 Mac 上的管理者更改。');
     if(cmd==='自动审批'&&this.reviewStore){
-      if(!arg)return this.say('微信 '+this.engineName+' · '+this.reviewLabel+'。\n'+
+      if(!arg)return this.say(channelNames[this.channel]+' '+this.engineName+' · '+this.reviewLabel+'。\n'+
+        (this.engine==='antigravity'?'当前偏好：'+(this.autoReview?'优先使用 Auto':'默认审批')+'；工作区外访问、高风险命令和发送本机文件仍需本人确认。\n':'')+
         (this.antigravityReview==='fallback'?'请在 Mac 上检查 Antigravity CLI 版本、账号权限和终端沙箱。\n':'')+
         '发 /自动审批 开启 或 /自动审批 关闭 可保存设置。');
       if(!['开启','关闭'].includes(arg))return this.say('请发 /自动审批 开启 或 /自动审批 关闭。');
@@ -499,7 +506,7 @@ export class Bridge {
       this.autoReview=enabled;
       this.lastReview=undefined;
       this.log(enabled?'review_enabled':'review_disabled');
-      if(this.engine==='antigravity')return this.say('当前微信绑定的 Antigravity 已保存设置，重启后保留。'+
+      if(this.engine==='antigravity')return this.say('当前'+channelNames[this.channel]+'绑定的 Antigravity 已保存设置，重启后保留。'+
         (enabled?'下轮优先使用 Auto，可直接修改文件、执行安全命令。需要确认的操作仍会发给你。':'已关闭 Auto，使用默认审批。'));
       return this.say('当前微信绑定的 Codex 自动审批已'+arg+'，重启后保留。'+
         (enabled?'需要人工确认的命令仍会发给你。':'需要审批的命令会发给你确认。'));
@@ -540,7 +547,8 @@ export class Bridge {
       return this.say('已清除当前'+channelNames[this.channel]+'绑定的临时附件和引用缓存。项目文件和对话历史未改动。');
     }
     if(cmd==='状态'){
-      const fallback=this.routeName+(this.engine==='codex'||this.channel==='wechat'?' · '+this.reviewLabel:'')+'\n'+(this.protectedMember||this.engine==='antigravity'?'本机分组 ':'渠道分区 ')+this.sectionName+'\nMac 已连接 · '+this.project.name+'\n会话 '+(this.id?this.id.slice(-8):'新对话')+'\n'+
+      const fallback=this.routeName+(this.engine==='codex'||this.engine==='antigravity'||this.channel==='wechat'?' · '+this.reviewLabel:'')+'\n'+(this.protectedMember||this.engine==='antigravity'?'本机分组 ':'渠道分区 ')+this.sectionName+'\nMac 已连接 · '+this.project.name+'\n会话 '+(this.id?this.id.slice(-8):'新对话')+'\n'+
+      (this.engine==='antigravity'&&!this.protectedMember&&(this.s.agyModel||this.s.agyEffort)?'模型 '+(this.s.agyModel||'默认')+(this.s.agyEffort?' · 思考 '+this.s.agyEffort:'')+'\n':'')+
       (this.inbox?.busy?'正在接收附件\n':'')+
       ({approval:'等待审批',running:'任务执行中',retrying:'Codex 正在重连，请勿重复发送任务。可发 /停止 中断。',stopping:'正在中断',uploading:'文件上传中',idle:'空闲'})[this.activity]+
       (this.follow?.count?'\n本轮已收到 '+this.follow.count+' 条补充，待交给助手 '+this.follow.queue.length+' 条。':'')+
@@ -548,7 +556,7 @@ export class Bridge {
       if(!this.panels)return this.say(fallback);
       const known=this.menu?.rows.find(x=>x.id===this.id)??(this.selected?.id===this.id?this.selected:null);
       return this.#panel(chatId,dashboard({engine:this.engineName,project:short(this.project.name),section:this.sectionName,
-        session:this.id?(known?.title?short(known.title):'已关联'):'新对话',activity:this.activity,review:this.engine==='codex'?this.reviewLabel:'',
+        session:this.id?(known?.title?short(known.title):'已关联'):'新对话',activity:this.activity,review:this.engine==='codex'||this.engine==='antigravity'?this.reviewLabel:'',
         queued:this.follow?.queue.length,receiving:this.inbox.busy,
         canRecall:this.#lastResult?.chatId===chatId&&this.#lastResult.until>Date.now()}),fallback,input.panelId);
     }
@@ -570,6 +578,10 @@ export class Bridge {
         if(this.pending&&!follow.approvalNotified){
           follow.approvalNotified=true;
           return this.say('补充已收到。当前审批仍需单独批准或拒绝。');
+        }
+        if(this.engine==='antigravity'&&!follow.steer&&!follow.queuedNotified){
+          follow.queuedNotified=true;
+          return this.say('补充已排队，将在本轮结束后按顺序处理，不会中断正在执行的步骤。如需立即中止，请发 /停止。');
         }
         return;
       }
@@ -668,6 +680,62 @@ export class Bridge {
       if(!row||this.menu.cwd!==this.project.cwd||Date.now()>this.menu.until)return this.say('请先发 /会话，再选择列表中的编号。');
       this.remember(row.id);this.selected={id:row.id,title:short(row.title)};this.#clearResult();this.menu=null;this.log('thread_selected');
       return this.#confirmation(chatId,input,'已切换会话','已选中「'+short(row.title)+'」。下一条消息会接着聊'+(this.protectedMember?'。':'，请避免在电脑上同时运行这段对话。'));
+    }
+    if(cmd==='额度'){
+      if(this.protectedMember)return this.say('受保护的成员账号不支持查询本机额度。');
+      if(this.engine!=='antigravity'||typeof this.agent.usage!=='function')return this.say('当前智能体暂不支持 /额度，请在本机检查用量。');
+      try{
+        const text=await this.agent.usage(this.project.cwd,this.id);
+        return this.say(text);
+      }catch(e){
+        return this.say(e?.message?.startsWith('Antigravity ')?e.message:'未能读取 Antigravity 额度，请检查本机 CLI 版本和登录状态。');
+      }
+    }
+    if(cmd==='思考'||cmd==='模型'){
+      if(this.protectedMember)return this.say('受保护的成员账号不支持切换模型或思考档位。');
+      if(this.engine!=='antigravity')return this.say('当前智能体暂不支持 /模型 切换，请在本机设置。');
+      const effortAlias={低:'low',中:'medium',高:'high',极高:'xhigh',extra:'xhigh',low:'low',medium:'medium',high:'high',xhigh:'xhigh'};
+      if(cmd==='思考'){
+        if(!arg)return this.say('当前思考档位：'+(this.s.agyEffort||'CLI 默认')+'。\n发 /思考 low、medium、high、xhigh（或 低/中/高/极高），发 /思考 默认 恢复默认。');
+        if(arg==='默认'||arg==='default'){
+          delete this.s.agyEffort;this.save();
+          return this.say('已恢复 Antigravity 默认思考档位，从下一轮生效。');
+        }
+        const level=effortAlias[arg.toLowerCase()];
+        if(!level)return this.say('不支持该思考档位。可选：low、medium、high、xhigh（或 低、中、高、极高）。');
+        this.s.agyEffort=level;this.save();
+        return this.say('已将思考档位设为 '+level+'，从下一轮生效。');
+      }
+      if(!arg){
+        let catalog;
+        try{ catalog=typeof this.agent.models==='function'?await this.agent.models(this.project.cwd,this.id):null; }
+        catch{ catalog=null; }
+        const list=catalog?.models??[];
+        if(list.length)this.modelMenu={rows:list,until:Date.now()+600000};
+        const currentModel=this.s.agyModel||catalog?.model||'CLI 默认';
+        const currentEffort=this.s.agyEffort||catalog?.effort||'CLI 默认';
+        const lines=[
+          'Antigravity 模型设置',
+          '当前模型：'+currentModel,
+          '思考档位：'+currentEffort,
+          ...(list.length?['可用模型：',...list.map((m,i)=>(i+1)+'  '+m.name+'（'+m.value+'）')]:[]),
+          '发 /模型 编号 或 /模型 模型ID 切换；发 /模型 默认 恢复默认；发 /思考 high 调整思考档位。'
+        ];
+        return this.say(lines.join('\n'));
+      }
+      if(arg==='默认'||arg==='default'){
+        delete this.s.agyModel;delete this.s.agyEffort;this.save();
+        return this.say('已恢复 Antigravity 默认模型和思考档位，从下一轮生效。');
+      }
+      let chosen;
+      if(/^[1-9]\d?$/.test(arg)&&this.modelMenu&&Date.now()<=this.modelMenu.until){
+        chosen=this.modelMenu.rows[Number(arg)-1]?.value;
+      }else if(/^[a-z0-9][a-z0-9._-]{1,63}$/i.test(arg)){
+        chosen=arg;
+      }
+      if(!chosen)return this.say('未识别该模型。请先发 /模型 查看编号，再发 /模型 编号 或 /模型 默认。');
+      this.s.agyModel=chosen;this.save();
+      return this.say('已将 Antigravity 模型设为 '+chosen+'，从下一轮生效。');
     }
     if(cmd==='文件')return this.file(arg,chatId);
     if(cmd)return this.say('不认识这条指令。发 /帮助 查看用法。');
@@ -769,10 +837,11 @@ export class Bridge {
       this.changed();
     }
   }
-  async ask(chatId,detail,kind='command',turnOnly=false){
+  async ask(chatId,detail,kind='command',turnOnly=false,outcome){
     const transfer=kind==='transfer',demo=kind==='demo';
     if(this.pending||this.closed||this.running?.signal.aborted||!Object.hasOwn(approvalLabels,kind)||
        typeof detail!=='string'||!detail.trim()||detail.length>1800||suspect.test(detail)||hidden.test(detail)){
+      if(outcome)outcome.reason=this.closed||this.running?.signal.aborted?'cancelled':'unsupported';
       await this.say('操作内容不适合完整展示，已拒绝。请在电脑上核对。');return false;
     }
     let finish;
@@ -799,11 +868,13 @@ export class Bridge {
         pending.delivered=true;
         if(!pending.messageId)this.log('wechat_approval_no_receipt');
       }catch{
+        if(outcome)outcome.reason='undelivered';
         pending.finish(false);
         if(!this.closed)this.log('send_error');
         return false;
       }
       const granted=await ready;
+      if(outcome&&!granted)outcome.reason=pending.state;
       if(!this.closed&&(demo||pending.state==='expired')){
         const status={approved:turnOnly?'已允许本轮读取':'已批准一次',denied:'已拒绝',expired:'已超时，自动拒绝',cancelled:'已取消'}[pending.state];
         await this.say(label+' · '+status+(demo?'，未执行任何操作。':'。')).catch(()=>this.log('send_error'));
@@ -817,6 +888,7 @@ export class Bridge {
       pending.delivered=true;
       this.log('card_sent');
     }catch{
+      if(outcome)outcome.reason='undelivered';
       pending.finish(false);
       if(!this.closed){
         this.log('card_failed');
@@ -825,6 +897,7 @@ export class Bridge {
       return false;
     }
     const granted=await ready;
+    if(outcome&&!granted)outcome.reason=pending.state;
     if(!this.closed){
       // The decision is final before the cosmetic update. A failed PATCH cannot grant or retry anything.
       this.transport.updateCard(pending.messageId,approvalCard(pending,detail,pending.state))
@@ -902,15 +975,20 @@ export class Bridge {
     const tracking=this.panels?trackTurn({panels:this.panels,chatId,messageId:replyTo,engine:this.engineName,
       project:short(this.project.name),delay:this.larkProgressDelay,token:ticket,enabled:this.s.larkProgress!==false,
       interval:this.progressOptions?.interval}):undefined;
-    const feishuFeedback=tracking&&this.s.larkProgress!==false?assistantFeedback(this.engine,action=>{
-      if(!finished&&!this.closed&&!this.pending&&!ctl.signal.aborted&&this.running===ctl&&this.#turn===ticket)
-        tracking.request(action);
-    }):undefined;
     const native=wechat&&this.s.toolProgress!==false;
     const tools=native&&this.transport.progress?taskProgress(this.transport,this.log,this.progressOptions):undefined;
     const feedback=this.feedback=wechat&&this.transport.feedback
       ?taskFeedback({...this.feedbackOptions,enabled:this.s.taskFeedback!==false,log:this.log,
-        filter:feedbackText,send:(value,signal)=>this.transport.feedback(value,signal)}):undefined;
+        filter:feedbackText,send:(value,signal)=>this.transport.feedback(value,signal)})
+      :this.panels&&this.s.larkProgress!==false&&typeof this.transport.send==='function'
+        ?taskFeedback({...this.feedbackOptions,enabled:true,log:this.log,
+          filter:feedbackText,send:async value=>{await this.transport.send(value)}})
+        :undefined;
+    const feishuFeedback=tracking&&this.s.larkProgress!==false?assistantFeedback(this.engine,(action,value)=>{
+      if(finished||this.closed||this.pending||ctl.signal.aborted||this.running!==ctl||this.#turn!==ticket)return;
+      if(action==='Note')feedback?.update(value);
+      else tracking.request(action);
+    },{notes:!!feedback}):undefined;
     const reviewNotes=new Set();
     this.lastReview=undefined;
     const onReview=status=>{
@@ -977,33 +1055,37 @@ export class Bridge {
       this.changed();
     };
     ctl.signal.addEventListener('abort',stopProgress,{once:true});
-    const onApproval=async request=>{
+    const onApproval=async (request,outcome)=>{
       // Protected agents must not obtain host command/edit access via chat.
       if(this.protectedMember)return false;
       recovered();
       const {kind,command,cwd:dir}=request??{};
       const edit=kind==='edit',turnOnly=request?.scope==='turn';
-      if(finished||this.closed||ctl.signal.aborted||!['edit','command','read','search'].includes(kind)||
+      const reject=reason=>{if(outcome&&typeof outcome==='object')outcome.reason=reason;return false};
+      if(finished||this.closed||ctl.signal.aborted)return reject('cancelled');
+      if(!['edit','command','read','search'].includes(kind)||
          (request?.scope!=null&&(!turnOnly||kind!=='read'))||
-         typeof command!=='string'||!command.trim()||typeof dir!=='string'||!isAbsolute(dir)||/[\n\t]/.test(dir))return false;
+         typeof command!=='string'||!command.trim()||typeof dir!=='string'||!isAbsolute(dir)||/[\n\t]/.test(dir))return reject('unsupported');
       tools?.finish('unknown');
       stream?.hide();
       tracking?.set('approval');
       feedback?.pause();
       stopProgress();
       if(progress)await progress;
-      if(finished||this.closed||ctl.signal.aborted)return false;
+      if(finished||this.closed||ctl.signal.aborted)return reject('cancelled');
       const action={edit:'修改文件',read:'读取文件或目录',search:'搜索文件',command:'执行命令'}[kind];
       const warning=(request.external?'，涉及工作区外的访问':'')+
         (kind==='command'?'，命令可能影响工作区外的文件':'')+
         (turnOnly?'。仅本轮允许，可多次读取下列范围':'');
       const reason=this.autoReview&&typeof request.reason==='string'?request.reason.trim():'';
       const purpose=reason&&reason.length<=240&&!/[\r\n]/.test(reason)&&!suspect.test(reason)&&!hidden.test(reason)
-        ?'\n申请说明 '+reason:'';
+        ?'\n申请说明 '+reason
+        :(this.engine==='antigravity'&&this.autoReview&&this.lastReview==='active'?'\n当前为 Auto 模式，此操作仍需本人确认':'');
       const detail=this.engineName+' 请求'+action+warning+'。\n目录 '+dir+
           (edit?'\n修改内容\n':kind==='command'?'\n命令\n':'\n范围和参数\n')+command;
+      const info=outcome&&typeof outcome==='object'?outcome:undefined;
       try{
-        return await this.ask(chatId,detail.length+purpose.length<=1800?detail+purpose:detail,kind,turnOnly);
+        return await this.ask(chatId,detail.length+purpose.length<=1800?detail+purpose:detail,kind,turnOnly,info);
       }finally{tracking?.set('running');feedback?.resume();startTyping()}
     };
     try{
@@ -1038,7 +1120,11 @@ export class Bridge {
           if(!finished&&!this.closed&&!ctl.signal.aborted&&agentErrors.has(code))this.log(code);
         },
         onAnswerDelta:stream?value=>{
-          if(!finished&&!this.closed&&!this.pending&&!ctl.signal.aborted&&this.running===ctl)stream.update(typeof value==='string'?cleanFeedback(publicPart(value)):value);
+          if(!finished&&!this.closed&&!this.pending&&!ctl.signal.aborted&&this.running===ctl){
+            const visible=typeof value==='string'?cleanFeedback(publicPart(value)):value;
+            if(typeof visible==='string'&&visible.trim())feedback?.close();
+            stream.update(visible);
+          }
         }:undefined,
         onStage:feishuFeedback?event=>{
           if(!finished&&!this.closed&&!ctl.signal.aborted&&(!this.pending||event?.phase==='end'))tracking.stage(event);
@@ -1051,6 +1137,7 @@ export class Bridge {
           pauseTyping();
         }:undefined,
         autoReview:this.autoReview,onReview,attachments,onTool,
+        ...(this.engine==='antigravity'&&!this.protectedMember?{model:this.s.agyModel,effort:this.s.agyEffort}:{}),
         onSteerReady:send=>{
           if(finished||this.closed||ctl.signal.aborted||this.follow!==follow)return;
           follow.steer=send;
@@ -1084,6 +1171,7 @@ export class Bridge {
       const proposed=proposal?.extract(result.text)??{text:String(result.text)};
       if(proposed.invalid)this.log('file_blocked');
       const body=visibleReply(this.panels||wechat?cleanFeedback(proposed.text):proposed.text);
+      if(this.engine==='antigravity'&&!proposed.invalid&&!proposed.paths&&!body)this.log('agy_empty_reply');
       const reply=withReviewNotes(proposed.invalid?'没有取得可核对的文件清单，未发送。请让我核对具体文件或使用 /文件 相对路径。':
         proposed.paths?(body||'已整理文件，发送前请逐个核对。'):body||'本轮没有可展示的文字答复。');
       this.#cacheResult(chatId,reply);

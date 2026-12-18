@@ -312,10 +312,13 @@ struct WeChatPane: View {
                     if wx.bound { management }
                 }
                 if wx.bound { WeChatAccountLinks(m: m, account: wx) }
-                if (wx.bound && (wx.locked || !wx.problem.isEmpty || !wx.note.isEmpty)) || (!wx.bound && (ready || wx.report == nil) && !wx.issue.isEmpty) {
+                let attachmentNote = wx.actual == .antigravity && wx.report?.engine == .antigravity &&
+                    wx.report?.agyReady == true ? (wx.report?.agyAttachmentIssue ?? "") : ""
+                let displayNote = wx.note.isEmpty ? attachmentNote : wx.note
+                if (wx.bound && (wx.locked || !wx.problem.isEmpty || !displayNote.isEmpty)) || (!wx.bound && (ready || wx.report == nil) && !wx.issue.isEmpty) {
                     HStack(spacing: 10) {
                         if wx.locked { ProgressView().controlSize(.small) }
-                        Text(wx.locked ? "正在检查微信连接和本机环境…" : wx.problem.isEmpty ? wx.note : wx.problem)
+                        Text(wx.locked ? "正在检查微信连接和本机环境…" : wx.problem.isEmpty ? displayNote : wx.problem)
                             .foregroundColor(wx.problem.isEmpty ? .secondary : .orange)
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer()
@@ -361,7 +364,7 @@ struct WeChatPane: View {
                     tip("开始使用", wx.bound ? "发送 /帮助 查看用法，发送 /会话 继续历史对话。也可以直接说「把报告发给我」，核对后逐个批准发送。" :
                         "手机微信需支持 ClawBot 插件。扫码授权后，回到这台 Mac 核对账号。")
                     tip("主账号", wx.actual.connectionHint + (wx.actual == .antigravity ?
-                        "支持临时分析小型纯文本附件。微信默认优先使用 Auto。空闲时发送 /自动审批 关闭 可切回默认审批。" : ""))
+                        "支持临时隔离分析纯文本、截图、PDF 和语音，以及 /额度、/模型。默认优先使用 Auto，空闲时发 /自动审批 关闭 可切回默认审批。" : ""))
                     if wx.bound {
                         tip("微信成员", "每人单独选择智能体，分别保存会话。授权范围由这台 Mac 管理，切换智能体不会扩大权限。")
                     }

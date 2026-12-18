@@ -64,7 +64,7 @@ codesign --verify --deep --strict "$APP"
 | `codex_limit` | 触发用量或频率限制，请本人核对用量或稍后再试。不要以新建会话或反复调用验证。 |
 | `codex_access_denied` | 服务拒绝请求。提示本人核对账号、模型和组织权限。一般拒绝或 403 不足以证明未开通。 |
 | `codex_permission_unsupported`、`agy_permission_unsupported` | 申请无法安全转交审批。建议缩小操作范围，在 Mac 上核对，不要放宽权限。 |
-| `agy_permission_scope`、`agy_permission_denied`、`agy_permission_changed` | 依次表示路径范围无法核实、未获批准、审批中操作或目标变化。请本人核对原请求，不代批或重放。 |
+| `agy_permission_scope`、`agy_permission_denied`、`agy_permission_timeout`、`agy_approval_undelivered`、`agy_permission_changed` | 依次表示路径范围无法核实、未获批准、审批超时未确认、审批消息未能送达、审批中操作或目标变化。请本人核对原请求或聊天连接，不代批或重放。 |
 | `agy_auth_required` | Antigravity 需要重新登录。请本人在 Mac 上完成授权。 |
 | `agy_attachment_unavailable` | 未能启动临时分析。检查 Antigravity CLI 与本机沙箱环境。请勿绕过隔离或改用常规高权限会话分析原附件。 |
 | `agy_empty_reply` | 模型未返回可显示的文字。提醒本人先检查任务实际结果，避免重复执行。 |

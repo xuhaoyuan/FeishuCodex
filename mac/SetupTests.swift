@@ -105,7 +105,24 @@ struct SetupTests {
         for wechat in [false,true] {
             precondition(activityText("codex_retry",wechat:wechat) == "Codex 正在重连")
             precondition(activityText("result_recalled",wechat:wechat)?.contains("上次回复") == true)
+            precondition(activityText("engine_switched_notified",wechat:wechat)?.contains("切换通知") == true)
+            precondition(activityText("engine_switch_notice_unavailable",wechat:wechat)?.contains("切换通知") == true)
         }
+        // Feishu Config.updated emits engineNoticeID only on actual engine switches, never on bind/reset/same-engine.
+        let firstBind = Config.updated(from:nil, result:report, projects:[project])
+        precondition(firstBind.welcomeID != nil && firstBind.engineNoticeID == nil)
+        let sameEngine = Config.updated(from:firstBind, result:report, projects:[project])
+        precondition(sameEngine.welcomeID == firstBind.welcomeID && sameEngine.engineNoticeID == nil)
+        var switchToAgyReport = report
+        switchToAgyReport.engine = .antigravity; switchToAgyReport.agy = "/sandbox/test/agy"
+        let switchedToAgy = Config.updated(from:firstBind, result:switchToAgyReport, projects:[project])
+        precondition(switchedToAgy.welcomeID == firstBind.welcomeID && switchedToAgy.engineNoticeID != nil)
+        let sameAgy = Config.updated(from:switchedToAgy, result:switchToAgyReport, projects:[project])
+        precondition(sameAgy.engineNoticeID == switchedToAgy.engineNoticeID)
+        let switchedBack = Config.updated(from:switchedToAgy, result:report, projects:[project])
+        precondition(switchedBack.engineNoticeID != nil && switchedBack.engineNoticeID != switchedToAgy.engineNoticeID)
+        let resetBind = Config.updated(from:switchedBack, result:report, projects:[project], reset:true)
+        precondition(resetBind.welcomeID != nil && resetBind.welcomeID != switchedBack.welcomeID && resetBind.engineNoticeID == nil)
         for code in ["reply_sent","result_delivered","result_recalled"] {
             precondition(activityText(code,wechat:true)?.contains("已提交微信") == true)
         }
@@ -401,7 +418,8 @@ struct SetupTests {
             let indicator=decoded.reviewIndicator(channel:.wechat,engine:.antigravity)
             precondition(indicator?.text.contains(hint)==true && indicator?.active == (mode=="active"))
             precondition(decoded.reviewIndicator(channel:.wechat,engine:.codex)?.active==readout.codexAutoReview)
-            precondition(decoded.reviewIndicator(channel:.feishu,engine:.antigravity)==nil)
+            let feishuAgy=decoded.reviewIndicator(channel:.feishu,engine:.antigravity)
+            precondition(feishuAgy?.text.contains(hint)==true && feishuAgy?.active == (mode=="active"))
             precondition(decoded.reviewIndicator(channel:.feishu,engine:.codex)?.active==false)
         }
         readout.antigravityReview="unknown"

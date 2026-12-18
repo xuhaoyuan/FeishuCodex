@@ -68,7 +68,11 @@ struct FeishuAccountPane: View {
         if !m.authState.isEmpty { return m.authState }
         if m.checking { return "正在检查飞书连接和 " + m.engine.title + "…" }
         if !m.problem.isEmpty { return m.problem }
-        return m.info
+        if !m.info.isEmpty { return m.info }
+        if m.activeEngine == .antigravity && m.report.engine == .antigravity && m.report.agyReady && !m.report.agyAttachmentIssue.isEmpty {
+            return m.report.agyAttachmentIssue
+        }
+        return ""
     }
     private var identity: some View {
         HStack(spacing: 11) {
@@ -167,7 +171,7 @@ struct FeishuAccountPane: View {
                     Text("在机器人私聊中发 /帮助 查看用法，发 /会话 选择历史对话。也可以直接说「把报告发给我」，核对文件后逐个批准发送。")
                     Text(m.activeEngine.connectionHint)
                     if m.activeEngine == .antigravity {
-                        Text("纯文本附件最多 64 KiB，临时分析时不会调用电脑工具。追问请重新附文件。")
+                        Text("默认优先使用 Auto 自动审批，发 /自动审批 关闭 可切回默认审批。支持 /额度 查看配额、/模型 切换模型，以及临时隔离分析纯文本、截图和 PDF（不调用电脑工具，追问请重新附文件）。")
                     }
                     Text(Channel.feishu.approvalHint)
                 }

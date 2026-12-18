@@ -15,6 +15,7 @@ const fixture={
   baseURL:'https://ilinkai.weixin.qq.com',boundAt:Date.now()-20000,
 };
 const text='测试连接成功，发送 /帮助 查看功能。';
+const switchText='已切换至 Antigravity，连接已就绪。';
 const page=(...msgs)=>({ret:0,msgs,get_updates_buf:'cursor'});
 const message=(id,overrides={})=>({
   from_user_id:fixture.owner,to_user_id:fixture.botId,message_type:1,message_state:2,
@@ -34,7 +35,7 @@ const hang=signal=>new Promise((resolve,reject)=>{
   signal.addEventListener('abort',()=>reject(signal.reason),{once:true});
 });
 async function connect(t,pages,{store=memory(),cfg={},replies=[],since=fixture.boundAt,
-                                 provide=()=>text,handler}={}){
+                                 provide=()=>text,provideSwitch=()=>switchText,handler}={}){
   const sent=[],received=[],logs=[],fatal=[],polls=[];
   const config=await readSetup([JSON.stringify({...fixture,...cfg,projects:[{name:'Fixture',cwd:'/tmp/fixture'}]})]);
   const client=new WeChat({...config,store,log:code=>logs.push(code),fetchImpl:async(url,opts)=>{
@@ -45,14 +46,14 @@ async function connect(t,pages,{store=memory(),cfg={},replies=[],since=fixture.b
       return new Response(JSON.stringify(pages.shift()));
     }
     assert.ok(url.endsWith('/sendmessage'));
-    sent.push({msg:body.msg,pending:store.read()?.welcomePending});
+    sent.push({msg:body.msg,pending:store.read()?.welcomePending,switchPending:store.read()?.switchPending});
     const reply=replies.shift() ?? {ret:0};
     if(reply==='stall')return hang(opts.signal);
     if(reply instanceof Error)throw reply;
     return reply instanceof Response ? reply : new Response(JSON.stringify(reply));
   }});
   t.after(()=>client.close());
-  await client.start(m=>{received.push(m);return handler?.(client,m)},reason=>fatal.push(reason),{since,text:provide});
+  await client.start(m=>{received.push(m);return handler?.(client,m)},reason=>fatal.push(reason),{since,text:provide,switchText:provideSwitch});
   return {client,store,sent,received,logs,fatal,polls};
 }
 
@@ -209,4 +210,104 @@ test('worker wires the authenticated startup flag to the private member welcome,
   const log=readFileSync(join(home,'service.log'),'utf8');
   assert.equal(log.match(/welcome_submitted/g)?.length,1);
   assert.doesNotMatch(log,/private-project|@im\.|fake-secret|专属工作区/);
+});
+
+test('WeChat engine switch notice sends once per switch on an existing cursor and handles back-and-forth switches',async t=>{
+  const store=memory();
+  const initial=await connect(t,[page(message(1))],{store,cfg:{welcome:true}});
+  await until(()=>initial.logs.includes('welcome_submitted'));
+  assert.equal(initial.sent.length,1);
+  await initial.client.close();
+  // First switch: Codex -> Antigravity
+  const switch1=randomUUID();
+  const a=await connect(t,[page()],{store,cfg:{engineNoticeID:switch1}});
+  await until(()=>a.logs.includes('engine_switched_notified'));
+  assert.equal(a.sent.length,1);
+  assert.equal(a.sent[0].switchPending,undefined);
+  assert.equal(a.sent[0].msg.context_token,undefined);
+  assert.equal(a.sent[0].msg.item_list[0].text_item.text,switchText);
+  assert.doesNotMatch(JSON.stringify(store.read()),new RegExp(switch1+'|已切换|private-|@im\\.', 'i'));
+  await a.client.close();
+  // Restart with the same switch ID (different casing) must not resend.
+  const b=await connect(t,[page(message(2))],{store,cfg:{engineNoticeID:switch1.toUpperCase()}});
+  await until(()=>b.received.length);
+  assert.equal(b.sent.length,0);
+  await b.client.close();
+  // Second switch back: Antigravity -> Codex (new UUID) sends again.
+  const switch2=randomUUID();
+  const c=await connect(t,[page()],{store,cfg:{engineNoticeID:switch2},provideSwitch:()=>'已切换至 Codex，连接已就绪。'});
+  await until(()=>c.logs.includes('engine_switched_notified'));
+  assert.equal(c.sent.length,1);
+  assert.equal(c.sent[0].msg.item_list[0].text_item.text,'已切换至 Codex，连接已就绪。');
+  await c.client.close();
+});
+
+test('WeChat engine switch refusal defers once to next eligible owner DM and never leaks across bindings',async t=>{
+  const store=memory();
+  const id=randomUUID();
+  const a=await connect(t,[{ret:0,msgs:[]}],{store,cfg:{engineNoticeID:id},replies:[{ret:-2}]});
+  await until(()=>store.read()?.switchPending==='reply');
+  assert.equal(a.sent.length,1);
+  await a.client.close();
+  // Different owner/bot/boundAt cannot inherit pending switch notice.
+  for(const change of [{boundAt:fixture.boundAt+1},{botId:'other@im.bot'},{owner:'other@im.wechat'}]){
+    const other=await connect(t,[page(message(9,{from_user_id:change.owner ?? fixture.owner,to_user_id:change.botId ?? fixture.botId}))],
+      {cfg:change,store:memory()});
+    await other.client.close();
+  }
+  const isolated=await connect(t,[page(message(10,{from_user_id:'other@im.wechat'}))],{cfg:{owner:'other@im.wechat'},store});
+  await until(()=>isolated.received.length);
+  assert.equal(isolated.sent.length,0);
+  await isolated.client.close();
+  // Re-arm on fresh store and verify deferred reply works across restart even after engineNoticeID is retired.
+  const store2=memory();
+  const d=await connect(t,[{ret:0,msgs:[]}],{store:store2,cfg:{engineNoticeID:id},replies:[{ret:-2}]});
+  await until(()=>store2.read()?.switchPending==='reply');
+  await d.client.close();
+  const since=Date.now();
+  const e=await connect(t,[page(message(11)),page(message(12))],{store:store2,since,
+    handler:(client,m)=>client.send('reply-'+m.messageId)});
+  await until(()=>e.sent.length===3);
+  assert.deepEqual(e.sent.map(({msg})=>[msg.context_token,msg.item_list[0].text_item.text]),[
+    ['private-context-11',switchText],['private-context-11','reply-11'],['private-context-12','reply-12']]);
+  assert.equal(store2.read().switchPending,undefined);
+  await e.client.close();
+});
+
+test('worker sends engine switch confirmation when switching back and forth between Codex and Antigravity',t=>{
+  const base=realpathSync(mkdtempSync(join(tmpdir(),'agentlink-switch-')));
+  t.after(()=>rmSync(base,{recursive:true,force:true}));
+  const id=randomUUID().toUpperCase(),home=join(base,'wechat',randomUUID().toUpperCase());
+  const cwd=join(base,'wechat','members',id,'workspace');
+  mkdirSync(cwd,{mode:0o700,recursive:true});
+  const baseCfg={...fixture,bin:join(base,'unused'),memberID:id,
+    memberAccess:'private',memberAccessAt:fixture.boundAt,projects:[{name:'private-project',cwd}]};
+  const run=(engine,extra={})=>{
+    const result=spawnSync(process.execPath,['--input-type=module','-e',
+      'await ('+simulatedWorker.toString()+')()',fileURLToPath(new URL('./wechat-main.mjs',import.meta.url))],{
+      cwd:base,input:JSON.stringify({...baseCfg,engine,...extra})+'\n',timeout:5000,encoding:'utf8',
+      env:{HOME:base,FEISHU_CODEX_PARENT:String(process.pid),AGENTLINK_MEMBER_ID:id,
+        AGENTLINK_WECHAT_HOME:home,AGENTLINK_LOCK_DIR:join(base,'locks')},
+    });
+    assert.equal(result.status,23,result.stderr||String(result.error));
+    return result.stdout.trim();
+  };
+  // Initial Codex bind sends welcome.
+  assert.ok(JSON.parse(run('codex',{welcome:true})).item_list[0].text_item.text.includes('Codex'));
+  // Switch to Antigravity sends switch notice once.
+  const toAgyID=randomUUID();
+  const toAgy=JSON.parse(run('antigravity',{engineNoticeID:toAgyID,memberEngineAt:fixture.boundAt+10}));
+  const agyText=toAgy.item_list[0].text_item.text;
+  assert.match(agyText,/已切换至 Antigravity/);
+  assert.match(agyText,/专属工作区/);
+  assert.doesNotMatch(agyText,/private-project|@im\.|fake-secret/);
+  // Reconnect with same switch ID sends nothing.
+  assert.equal(run('antigravity',{engineNoticeID:toAgyID,memberEngineAt:fixture.boundAt+10}),'');
+  // Switch back to Codex sends switch notice once.
+  const toCodexID=randomUUID();
+  const toCodex=JSON.parse(run('codex',{engineNoticeID:toCodexID,memberEngineAt:fixture.boundAt+20}));
+  assert.match(toCodex.item_list[0].text_item.text,/已切换至 Codex/);
+  const log=readFileSync(join(home,'service.log'),'utf8');
+  assert.equal(log.match(/engine_switched_notified/g)?.length,2);
+  assert.doesNotMatch(log,/private-project|@im\.|fake-secret|已切换/);
 });

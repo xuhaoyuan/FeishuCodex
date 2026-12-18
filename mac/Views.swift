@@ -752,18 +752,18 @@ extension Health {
     func reviewIndicator(channel:Channel,engine:Engine)->(text:String,active:Bool)? {
         switch (channel,engine) {
         case (.feishu,.codex):return ("飞书 · 人工审批",false)
-        case (.feishu,.antigravity):return nil
+        case (.feishu,.antigravity), (.wechat,.antigravity):
+            let name = channel.title
+            switch antigravityReview {
+            case "preferred":return (name + " · 优先使用 Auto，待下轮确认",false)
+            case "active":return (name + " · 最近一轮使用 Auto",true)
+            case "manual":return (name + " · Auto 已关闭，使用默认审批",false)
+            case "fallback":return (name + " · Auto 不可用，最近一轮使用默认审批",false)
+            default:return nil
+            }
         case (.wechat,.codex):
             guard let auto=codexAutoReview else{return nil}
             return (auto ? "微信 · 已开启自动审核":"微信 · 已关闭自动审核",auto)
-        case (.wechat,.antigravity):
-            switch antigravityReview {
-            case "preferred":return ("微信 · 优先使用 Auto，待下轮确认",false)
-            case "active":return ("微信 · 最近一轮使用 Auto",true)
-            case "manual":return ("微信 · Auto 已关闭，使用默认审批",false)
-            case "fallback":return ("微信 · Auto 不可用，最近一轮使用默认审批",false)
-            default:return nil
-            }
         }
     }
 }

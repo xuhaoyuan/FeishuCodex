@@ -5,8 +5,8 @@ import {shortcuts} from './lark-chat.mjs';
 function inputs({channel,engine,inbox,protectedMember}){
   if(channel==='wechat')return engine==='codex'
     ?'可以发文字、语音、截图或文件。'
-    :protectedMember?'可以发文字或微信已转写的语音，保护模式不接收附件。':'可以发文字、微信已转写的语音或小型纯文本附件。';
-  return !inbox?'请发文字提问。':engine==='codex'?'可以发文字、截图或文件。':'请发文字提问，也可附小型纯文本文件。';
+    :protectedMember?'可以发文字或微信已转写的语音，保护模式不接收附件。':'可以发文字、语音、截图、PDF 或纯文本附件。';
+  return !inbox?'请发文字提问。':engine==='codex'?'可以发文字、截图或文件。':'可以发文字、截图、PDF 或纯文本附件。';
 }
 
 function scope({member}){
@@ -25,6 +25,21 @@ export function welcomeText(route){
     '试试发「帮我列一份周末出行清单，按用途分类」。',
     scope(route),
     '/状态 看进度  ·  /会话 续聊  ·  /帮助 看全部用法',
+  ].filter(Boolean).join('\n');
+}
+
+export function engineSwitchedText(route){
+  const agy=route.engine==='antigravity';
+  const mode=route.protectedMember
+    ? scope(route)
+    : agy
+      ? (route.autoReview?'当前默认开启自动审批（Auto），必要时仍会请你确认。':'当前使用默认审批，发 /自动审批 可随时切换。')
+      : (route.channel==='wechat'&&route.autoReview?'当前已开启自动审批，必要时仍会请你确认。':'');
+  return [
+    '已切换至 '+route.engineName+'，连接已就绪。',
+    '后续消息将由 '+route.engineName+' 处理，两种智能体的历史对话会分别保留。',
+    mode,
+    '发 /状态 查看当前配置，发 /帮助 查看全部用法。',
   ].filter(Boolean).join('\n');
 }
 
@@ -49,7 +64,7 @@ export function helpText(route){
       (inbox?(member?'可引用本账号当前对话中能核对的消息追问。':'可引用当前对话中能核对的消息追问。'):''),
       panels&&'/菜单 打开快捷操作卡片，或发 /指令 查看这份说明。'),
     section('【任务】',
-      agy||protectedMember?'直接发消息交代任务，补充要求会在本轮正常结束后处理。':
+      protectedMember?'直接发消息交代任务，补充要求会在本轮正常结束后处理。':
         '直接发消息交代任务。中途可以补充要求，赶不上本轮的会在本轮正常结束后处理。',
       '/状态　查看当前工作区、会话和进度',
       '/停止　中断任务并清空待处理消息，已开始的上传无法撤回',
@@ -63,10 +78,12 @@ export function helpText(route){
       panels&&'/搜索 关键词　搜索会话标题和预览，多个词用空格隔开',
       '/继续 编号　接着聊，列表 10 分钟内有效',
       '/新建　下一条消息开始新对话',
+      agy&&!protectedMember&&'/额度　查看当前会话上下文与账号剩余额度（不消耗模型调用）',
+      agy&&!protectedMember&&'/模型　查看或切换模型；/思考 可调整思考档位',
       agy&&!protectedMember&&'/分支　从当前对话另开分支，需本机版本支持',
       agy&&!protectedMember&&'这里的会话不包含 Antigravity 桌面版和编辑器中的聊天。'),
     section('【文件与审批】',
-      agy&&!protectedMember&&inbox&&'可以发 UTF-8 纯文本附件给我分析，支持 txt、md、csv、json、log，每批合计最多 64 KiB。临时分析不调用电脑工具，追问请重新附文件。',
+      agy&&!protectedMember&&inbox&&'可发 UTF-8 文本（txt、md、csv、json、log，合计最多 64 KiB）、截图（单张最多 4 MiB）、PDF（最多 8 MiB）'+(wechat?'或语音':'')+'给我临时分析，不调用电脑工具，追问请重新附文件。',
       '直接说「把报告发给我」，也可发 /文件 报告.pdf。每轮最多 5 个，单个最多 30 MB，发送前逐个确认。',
       protectedMember?'取回文件只能用当前工作区的相对路径。':'可以请我在桌面、下载或文稿中查找文件。工作区外使用完整路径，如 ~/Downloads/report.pdf。',
       !protectedMember&&!agy&&'标为「仅本轮允许」的读取授权，本轮可多次读取列出的文件或目录。',
@@ -74,8 +91,8 @@ export function helpText(route){
       inbox&&'/清理附件　清除本机临时附件和引用缓存，保留项目文件',
       protectedMember?'成员可在当前目录读写、删除文件。任务命令不能联网或越过目录，只有 Mac 管理者能更改权限。':
         agy?'普通编辑可能直接执行，请先核对工作区。':'按需审批。允许范围内可直接执行命令、修改或删除工作区文件。',
-      wechat&&reviewStore&&!protectedMember&&('/自动审批　查看设置，加「开启」或「关闭」可切换。'+
-        (agy?'开启后优先使用 Auto，仍可能需要确认。':'仅对本账号的当前智能体生效。')),
+      (wechat||agy)&&reviewStore&&!protectedMember&&('/自动审批　查看设置，加「开启」或「关闭」可切换。'+
+        (agy?'默认优先使用 Auto，仍可能需要确认。':'仅对本账号的当前智能体生效。')),
       '/测试审批　试用'+(wechat?'文字审批':'审批卡片')+'，不执行命令或传文件',
       wechat?'核对后引用审批消息回复「批准」或「拒绝」，也可复制带口令的一整行发送。':
         '核对后在审批卡片点「批准一次」或「拒绝」。',

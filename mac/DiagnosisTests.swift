@@ -170,6 +170,21 @@ import Darwin
         precondition(h.agentProblem(for:.codex)?.contains("未开放") == false)
         h.lastAgentError = "codex_not_enabled"
         precondition(h.agentProblem(for:.codex)?.contains("未开放 Codex") == true)
+        precondition(Doctor.attachmentAnalysisIssue("agy acp --sandbox --disable-telemetry", sandboxAvailable: true) != nil)
+        precondition(Doctor.attachmentAnalysisIssue("agy acp --sandbox --disable-telemetry --gemini-dir --include-default-customizations", sandboxAvailable: true) == nil)
+        precondition(Doctor.attachmentAnalysisIssue("agy acp --sandbox --disable-telemetry --gemini-dir --include-default-customizations", sandboxAvailable: false) != nil)
+        var partial = Report()
+        partial.engine = .antigravity
+        partial.node = marker
+        partial.agy = marker
+        partial.nodeReady = true
+        partial.agyReady = true
+        partial.agyAttachmentReady = false
+        partial.agyAttachmentIssue = Doctor.attachmentAnalysisIssue("agy acp --sandbox --disable-telemetry", sandboxAvailable: true) ?? ""
+        var envResult = DiagnosisResult(DiagnosisScope(engine: .antigravity, channel: .feishu))
+        envResult.environment(partial, area: .feishu, protected: false)
+        precondition(envResult.checks.contains(Check(area: .feishu, engine: .antigravity, code: .ready)))
+        precondition(envResult.checks.contains(Check(area: .feishu, engine: .antigravity, code: .agy_attachment_unavailable)))
         print("PASS · Per-account model and file failures survive heartbeats, with safe activity and diagnosis codes")
     }
 

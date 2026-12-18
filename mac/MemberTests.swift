@@ -70,7 +70,16 @@ import SwiftUI
         let original=try JSONDecoder().decode(WeChatProfile.self,from:legacy)
         var fresh=original;fresh.welcome=true
         let greeting=try JSONSerialization.jsonObject(with:fresh.bootData(personal)) as! [String:Any]
-        precondition(greeting["welcome"] as? Bool == true)
+        precondition(greeting["welcome"] as? Bool == true && greeting["engineNoticeID"]==nil)
+        var primarySwitch=original
+        primarySwitch.applyEngine(.codex,bin:owner.bin,node:owner.node,recordSwitch:true)
+        precondition(primarySwitch.engineNoticeID==nil)
+        primarySwitch.applyEngine(.antigravity,bin:"/test/agy",node:owner.node,recordSwitch:false)
+        precondition(primarySwitch.engineNoticeID==nil)
+        primarySwitch.applyEngine(.codex,bin:owner.bin,node:owner.node,recordSwitch:true)
+        precondition(primarySwitch.engineNoticeID != nil)
+        let primaryWire=try JSONSerialization.jsonObject(with:primarySwitch.bootData(personal)) as! [String:Any]
+        precondition(primaryWire["engineNoticeID"] as? String==primarySwitch.engineNoticeID?.uuidString)
         let originalBody=try JSONSerialization.jsonObject(with:original.bootData(personal)) as! [String:Any]
         precondition(originalBody["welcome"]==nil)
         precondition(originalBody["memberID"]==nil && originalBody["memberAccess"]==nil && originalBody["memberEngineAt"]==nil)
@@ -208,11 +217,13 @@ import SwiftUI
         r.issues=[]
         let next=p.switchingMember(to:.antigravity,verified:r,available:[work,unshared])!
         precondition(next.engine == .antigravity && next.bin==r.agy && !next.enabled)
+        precondition(next.engineNoticeID != nil)
         precondition(next.memberEngineAt != nil && next.memberAccessAt==p.memberAccessAt)
         precondition(next.memberID==p.memberID && next.key==p.key && next.directory==p.directory)
         precondition(next.memberAccess==p.memberAccess && next.projects==p.projects && next.ownerLabel==p.ownerLabel)
         let wire=try JSONSerialization.jsonObject(with:next.bootData(login)) as! [String:Any]
         precondition(wire["engine"] as? String=="antigravity" && wire["bin"] as? String==r.agy)
+        precondition(wire["engineNoticeID"] as? String==next.engineNoticeID?.uuidString)
         precondition(wire["boundAt"] as? Int64==login.boundAt && wire["memberAccessAt"] as? Int64==p.memberAccessAt)
         precondition(wire["memberEngineAt"] as? Int64==next.memberEngineAt && wire["memberAccess"] as? String==p.memberAccess?.rawValue)
         let saved=try JSONDecoder().decode(WeChatProfile.self,from:JSONEncoder().encode(next))
@@ -224,6 +235,7 @@ import SwiftUI
         r.engine = .codex;r.codex=p.bin;r.codexReady=true;r.agyReady=false
         let back=saved.switchingMember(to:.codex,verified:r,available:[work,unshared])!
         precondition(back.engine == .codex && back.bin==p.bin && back.key==p.key && back.projects==p.projects)
+        precondition(back.engineNoticeID != nil && back.engineNoticeID != saved.engineNoticeID)
         precondition(back.memberAccessAt==p.memberAccessAt && back.memberEngineAt!>saved.memberEngineAt!)
         if saved.memberAccess != .private {
             let removed=saved.switchingMember(to:.codex,verified:r,available:[unshared])!

@@ -105,8 +105,25 @@ export async function welcomeFeishu({base,cfg,transport,bridge,log}) {
   } catch { log('welcome_unavailable'); }
 }
 
+// Engine switch confirmation is claimed once per switch UUID before sending.
+export async function notifyFeishuSwitch({base,cfg,transport,bridge,log}) {
+  const id=cfg.engineNoticeID;
+  if(typeof id!=='string'||!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id))return;
+  try {
+    writeFileSync(resolve(base,'.switch-'+id.toLowerCase()),'',{flag:'wx',mode:0o600});
+  } catch(error) {
+    if(error.code!=='EEXIST')log('engine_switch_notice_unavailable');
+    return;
+  }
+  try {
+    await transport.send(bridge.engineSwitchedText());
+    log('engine_switched_notified');
+  } catch { log('engine_switch_notice_unavailable'); }
+}
+
 const EVENTS = new Set([
-  ...ERRORS, ...agentErrors, 'welcome_submitted', 'welcome_unavailable', 'starting', 'ready', 'stopping', 'restart_requested', 'lark_ws_connected',
+  ...ERRORS, ...agentErrors, 'welcome_submitted', 'welcome_unavailable',
+  'engine_switched_notified', 'engine_switch_notice_unavailable', 'starting', 'ready', 'stopping', 'restart_requested', 'lark_ws_connected',
   'approval_requested', 'approval_granted', 'approval_denied', 'stop_requested',
   'owner_message', 'reply_sent', 'project_changed', 'project_reset', 'thread_selected',
   'thread_new', 'thread_forked', 'manual_fork', 'section_failed', 'turn_start', 'turn_completed', 'turn_cancelled', 'result_delivered',
@@ -275,17 +292,18 @@ export async function serve({channel,base,readConfig,createTransport}) {
     bridge = new Bridge({ owner: cfg.owner, projects: cfg.projects, channel,
       botId:cfg.botId, boundAt:cfg.boundAt, acquire, transport,
       inboxBase:base,
-      reviewStore:channel==='wechat'&&(!binding.member||binding.member.access==='owner')?storeState(resolve(base,binding.engine+'-review.json')):undefined,
+      reviewStore:(channel==='wechat'||binding.engine==='antigravity')&&(!binding.member||binding.member.access==='owner')?storeState(resolve(base,binding.engine+'-review.json')):undefined,
       store: storeState(resolve(base, 'state.json')), ...binding, log:whileActive, changed:update });
     bind(bridge);
     heartbeat = setInterval(update, 15000);
     await transport.start(m => bridge.receive(m), reason => {
       if (channel==='wechat') fail(reason);
       else void end(1);
-    },channel==='wechat' ? {since:bridge.boundAt,text:()=>bridge.welcomeText()} : undefined);
+    },channel==='wechat' ? {since:bridge.boundAt,text:()=>bridge.welcomeText(),switchText:()=>bridge.engineSwitchedText()} : undefined);
     if (!exiting && channel==='feishu') {
       log('ready');
       await welcomeFeishu({base,cfg,transport,bridge,log:whileActive});
+      await notifyFeishuSwitch({base,cfg,transport,bridge,log:whileActive});
     }
   } catch (error) {
     if (!exiting) fail(ERRORS.has(error.message) ? error.message : 'startup_error');
