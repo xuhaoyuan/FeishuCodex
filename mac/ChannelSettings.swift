@@ -46,9 +46,12 @@ struct SetupCard: View {
     @State private var preview = false
     @State private var copyFailed = false
 
-    init(m: Model, channel: Channel = .feishu) {
+    let embedded: Bool
+
+    init(m: Model, channel: Channel = .feishu, embedded: Bool = false) {
         self.m = m
         self.channel = channel
+        self.embedded = embedded
     }
 
     private var wechat: Bool { channel == .wechat }
@@ -71,6 +74,9 @@ struct SetupCard: View {
     }
     private var nextStep: String {
         if copied {
+            if wechat && bound {
+                return "把指令粘贴给本机 AI。完成后回到这里检查主账号环境。"
+            }
             return "打开能操作这台 Mac 的 AI 对话，按 ⌘V 粘贴并发送。\n" +
                 (wechat ? "按提示完成登录，再回到这里扫码并确认微信账号。" : "按提示完成登录，再回到这里核对飞书账号并绑定。")
         }
@@ -108,18 +114,33 @@ struct SetupCard: View {
     }
 
     var body: some View {
+        if embedded {
+            content
+        } else {
+            content.padding(17)
+                .background(LinearGradient(colors: [channel.tint.opacity(0.10), teal.opacity(0.045)], startPoint: .topLeading, endPoint: .bottomTrailing), in: RoundedRectangle(cornerRadius: 14))
+                .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(channel.tint.opacity(0.18), lineWidth: 0.8))
+        }
+    }
+
+    private var content: some View {
         VStack(alignment: .leading, spacing: 13) {
-            HStack(spacing: 11) {
-                Label(wechat && !m.members.isEmpty ? "微信主账号" : channel.title, systemImage: channel.symbol).font(.headline)
-                Image(systemName: "arrow.right").foregroundStyle(.secondary)
-                Picker(channel.title + "智能体", selection: Binding(get: { engine }, set: choose)) {
-                    ForEach(Engine.allCases) { option in Text(option.title).tag(option) }
-                }.pickerStyle(.segmented).labelsHidden().frame(width: 236)
-                    .disabled(busy || locked)
-                Spacer(minLength: 6)
-                Text(selectionHint).font(.callout).foregroundColor(pending ? ink : .secondary)
+            if !embedded {
+                HStack(spacing: 11) {
+                    Label(wechat && !m.members.isEmpty ? "微信主账号" : channel.title, systemImage: channel.symbol).font(.headline)
+                    Image(systemName: "arrow.right").foregroundStyle(.secondary)
+                    Picker(channel.title + "智能体", selection: Binding(get: { engine }, set: choose)) {
+                        ForEach(Engine.allCases) { option in Text(option.title).tag(option) }
+                    }.pickerStyle(.segmented).labelsHidden().frame(width: 236)
+                        .disabled(busy || locked)
+                    Spacer(minLength: 6)
+                    Text(selectionHint).font(.callout).foregroundColor(pending ? ink : .secondary)
+                }
+                Divider()
+            } else if pending {
+                Text("准备切换至 " + engine.title + " · 当前使用 " + m.channelEngine(channel).title)
+                    .font(.callout).foregroundColor(ink)
             }
-            Divider()
             if recommendsAI {
                 HStack(spacing: 14) {
                     Mark(icon: "sparkles", tint: .blue, size: 42)
@@ -151,6 +172,9 @@ struct SetupCard: View {
                     Button("直接在本机配置") { if validAlternatePath(m) { m.beginSetup() } }
                         .disabled(locked || busy)
                 } else if wechat && bound && !m.wx.expired && m.wx.dirty {
+                    if pending {
+                        Button("取消切换") { choose(m.wx.actual) }.disabled(locked || busy)
+                    }
                     Button("应用更改") { m.wx.check(.apply, projects: m.projects) }
                         .disabled(locked || busy)
                 } else {
@@ -167,9 +191,7 @@ struct SetupCard: View {
                     .padding(12).frame(maxWidth: .infinity, alignment: .leading)
                     .background(.background, in: RoundedRectangle(cornerRadius: 8))
             }
-        }.padding(17)
-            .background(LinearGradient(colors: [channel.tint.opacity(0.10), teal.opacity(0.045)], startPoint: .topLeading, endPoint: .bottomTrailing), in: RoundedRectangle(cornerRadius: 14))
-            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(channel.tint.opacity(0.18), lineWidth: 0.8))
+        }
     }
 }
 struct AgentSetupRow:View {
@@ -394,10 +416,14 @@ private struct ChannelPaths: View {
     var body: some View {
         VStack(spacing: 10) {
             row("Node.js", $paths.node)
-            if !wechat || engine == .codex { row("Codex", $paths.codex) }
-            if !wechat || engine == .antigravity { row("Antigravity", $paths.agy) }
+            row("Codex", $paths.codex)
+            row("Antigravity", $paths.agy)
             if !wechat { row("飞书 CLI", $paths.lark) }
         }.disabled(locked || busy)
+        if wechat {
+            Text("检测依赖只检查主账号使用的智能体。微信成员在添加、切换智能体或重新连接时使用新路径。")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
         HStack(spacing: 10) {
             if locked { ProgressView().controlSize(.small) }
             feedback.font(.callout).fixedSize(horizontal: false, vertical: true)
@@ -430,7 +456,7 @@ private struct ChannelPaths: View {
         } else if needsBinding {
             Text("选择的路径将在绑定" + channel + "时保存。").foregroundStyle(.secondary)
         } else if dirty {
-            Text(enabled ? "应用后会重新连接" + channel + "。" : "应用后" + channel + "仍保持暂停。")
+            Text(enabled ? "应用后会重新连接" + (wechat ? "微信主账号" : channel) + "。" : "应用后" + (wechat ? "微信主账号" : channel) + "仍保持暂停。")
                 .foregroundStyle(.secondary)
         } else if action == .apply {
             Label("路径已保存", systemImage: "checkmark.circle.fill").foregroundStyle(teal)

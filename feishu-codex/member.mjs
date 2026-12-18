@@ -7,7 +7,7 @@ import {memberCommand} from './member-command.mjs';
 
 const uuid=/^[0-9A-F]{8}-(?:[0-9A-F]{4}-){3}[0-9A-F]{12}$/;
 const hash=value=>createHash('sha256').update(value).digest('hex');
-const fail=()=>{throw Error('Codex 无法确认成员工作区保护，已停止。请在 Mac 上检查 Codex CLI 版本与配置。')};
+const fail=()=>{throw Error('当前账号或项目无法确认成员工作区保护，已停止。请在 Mac 上检查智能体版本与配置。')};
 const empty=list=>Array.isArray(list)&&list.length===0;
 
 function checkRoot(path) {
@@ -23,7 +23,10 @@ export function memberPolicy(cfg,base,expected){
   const {memberID:id,memberAccess:access,memberAccessAt:since=cfg.boundAt,projects}=cfg;
   if(!uuid.test(id)||id!==expected||!['private','shared','owner'].includes(access)||
      !Number.isSafeInteger(since)||since<cfg.boundAt||since>Date.now()+30000||
-     cfg.engine!=='codex'||!uuid.test(basename(base))||basename(dirname(base))!=='wechat')fail();
+     !Number.isSafeInteger(cfg.boundAt)||cfg.boundAt<=0||
+     ('memberEngineAt' in cfg&&(!Number.isSafeInteger(cfg.memberEngineAt)||cfg.memberEngineAt<cfg.boundAt||
+       cfg.memberEngineAt>Date.now()+30000))||
+     !['codex','antigravity'].includes(cfg.engine)||!uuid.test(basename(base))||basename(dirname(base))!=='wechat')fail();
   checkRoot(base);
   const data=dirname(dirname(base)),personal=join(dirname(base),'members',id,'workspace');
   if(!projects.length||projects[0].cwd!==personal||(access==='private'&&projects.length!==1))fail();
@@ -36,7 +39,9 @@ export function memberPolicy(cfg,base,expected){
     roots.set(cwd,fileID);
   }
   const scope=hash(JSON.stringify([id,access,since,[...roots],cfg.owner,cfg.botId,cfg.boundAt]));
-  return {access,scope,since,check(cwd){
+  // Switching engines fences late messages without invalidating the other
+  // engine's history. Changing the grant invalidates both histories.
+  return {access,engine:cfg.engine,scope,since:Math.max(since,cfg.memberEngineAt??0),check(cwd){
     if(!roots.has(cwd)||checkRoot(cwd)!==roots.get(cwd))fail();
   }};
 }
@@ -111,15 +116,18 @@ function prepareInput(base,cwd,text,attachments,files){
 // A new tool-less host environment for every protected turn. Only the broker
 // below can start an actual command. It has no unsandboxed fallback.
 export class MemberAgent {
-  #active=new Set();
+  #active=new Map();
   constructor({bin,base,policy,history,safeText}){
     Object.assign(this,{bin,base,policy,history,safeText});
     this.dir=join(base,'isolated');
     mkdirSync(this.dir,{recursive:true,mode:0o700});
     checkRoot(this.dir);
+    // Keep the original Codex file format. Bind new histories to the provider
+    // too, so a renamed or misplaced history file cannot transfer a session.
+    this.historyScope=policy.engine==='codex'?policy.scope:hash(JSON.stringify([policy.scope,policy.engine]));
     const saved=history.read();
-    this.rows=saved?.scope===policy.scope&&Array.isArray(saved.rows)?saved.rows:[];
-    if(saved&&saved.scope!==policy.scope)history.write({scope:policy.scope,rows:[]});
+    this.rows=saved?.scope===this.historyScope&&Array.isArray(saved.rows)?saved.rows:[];
+    if(saved&&saved.scope!==this.historyScope)history.write({scope:this.historyScope,rows:[]});
   }
   async list(cwd){
     this.policy.check(cwd);
@@ -128,17 +136,28 @@ export class MemberAgent {
   async run({cwd,text,threadId,attachments=[],wechatFeedback,onAnswerReady,onTool,onRetry,signal}){
     this.policy.check(cwd);
     const prior=this.rows.find(row=>row.cwd===cwd&&row.id===threadId);
-    if(threadId&&!prior)throw Error('Codex 成员会话已失效。发 /新建 继续。');
+    const agy=this.policy.engine==='antigravity';
+    if(threadId&&!prior)throw Error((agy?'Antigravity':'Codex')+' 成员会话已失效。发 /新建 继续。');
     const stop=new AbortController(),files=[];
     const abort=AbortSignal.any([stop.signal,AbortSignal.timeout(30*60*1000),...(signal?[signal]:[])]);
-    const profile='al_member_'+randomUUID().replaceAll('-','');
-    const env={PATH:process.env.PATH,LANG:'zh_CN.UTF-8',SHELL:'/bin/sh',HOME:this.dir,TMPDIR:this.dir,
-      CODEX_HOME:join(homedir(),'.codex')};
     let rpc,servers=[];
     const close=()=>{if(rpc&&!rpc.handle)void rpc.close()};
     abort.addEventListener('abort',close,{once:true});
-    this.#active.add(stop);
+    let finished;
+    this.#active.set(stop,new Promise(resolve=>{finished=resolve}));
     try{
+      if(agy){
+        if(attachments.length)throw Error('Antigravity 受保护成员目前只接收文字和语音转写。');
+        const {protectedTurn}=await import('./member-antigravity.mjs');
+        const answer=await protectedTurn({bin:this.bin,base:this.base,policy:this.policy,cwd,text,prior:prior?.turns,
+          signal:abort,onTool,wechatFeedback});
+        abort.throwIfAborted();
+        onAnswerReady?.();
+        return this.#save(cwd,threadId,prior,text,answer,false);
+      }
+      const profile='al_member_'+randomUUID().replaceAll('-','');
+      const env={PATH:process.env.PATH,LANG:'zh_CN.UTF-8',SHELL:'/bin/sh',HOME:this.dir,TMPDIR:this.dir,
+        CODEX_HOME:join(homedir(),'.codex')};
       // Config overrides are merged by Codex. Explicitly disable inherited MCP
       // servers before opening a thread, then recheck the effective config.
       for(let attempt=0;attempt<2;attempt++){
@@ -178,21 +197,35 @@ export class MemberAgent {
       const answer=await execute(rpc,{threadId:id,cwd:this.dir,input,member,review,wechat:true,
         onTool,onAnswerReady,onRetry,onCommentary:wechatFeedback?.commentary,signal:abort});
       abort.throwIfAborted();
-      const key=threadId??randomUUID();
-      const turns=[...(prior?.turns??[]),{user:this.safeText(current).slice(0,4000),
-        assistant:this.safeText(answer.text).slice(0,4000)}].slice(-8);
-      const row={cwd,id:key,updatedAt:Math.floor(Date.now()/1000),turns,
-        title:prior?.title??(attachments.length?'附件对话':this.safeText(current).replace(/\s+/g,' ').slice(0,48))};
-      this.rows=[row,...this.rows.filter(x=>x.id!==key)].slice(0,40);
-      this.history.write({scope:this.policy.scope,rows:this.rows});
-      return {threadId:key,text:answer.text};
+      return this.#save(cwd,threadId,prior,current,answer.text,attachments.length);
     }finally{
       stop.abort();
       abort.removeEventListener('abort',close);
-      await rpc?.close();
-      this.#active.delete(stop);
-      for(const path of files)try{this.policy.check(cwd);unlinkSync(path)}catch{}
+      try{
+        await rpc?.close();
+        for(const path of files)try{this.policy.check(cwd);unlinkSync(path)}catch{}
+      }finally{
+        this.#active.delete(stop);
+        finished();
+      }
     }
   }
-  async close(){for(const stop of this.#active)stop.abort()}
+  #save(cwd,threadId,prior,current,text,attached){
+    this.policy.check(cwd);
+    const key=threadId??randomUUID();
+    const turns=[...(prior?.turns??[]),{user:this.safeText(current).slice(0,4000),
+      assistant:this.safeText(text).slice(0,4000)}].slice(-8);
+    const row={cwd,id:key,updatedAt:Math.floor(Date.now()/1000),turns,
+      title:prior?.title??(attached?'附件对话':this.safeText(current).replace(/\s+/g,' ').slice(0,48))};
+    this.rows=[row,...this.rows.filter(x=>x.id!==key)].slice(0,40);
+    this.history.write({scope:this.historyScope,rows:this.rows});
+    return {threadId:key,text};
+  }
+  async close(){
+    // Let the adapter reap children and remove per-turn state before the
+    // worker exits on engine switch, revocation or application shutdown.
+    const pending=[...this.#active.values()];
+    for(const stop of this.#active.keys())stop.abort();
+    await Promise.allSettled(pending);
+  }
 }

@@ -33,6 +33,13 @@ import SwiftUI
         let personal=login("owner","primary"),family=login("family","second")
         let member=profile(first,.private),shared=profile(second,.shared)
         let root=WeChatMembers.workspace(first)
+        let usage="agy acp --sandbox --disable-telemetry --gemini-dir --include-default-customizations"
+        precondition(Doctor.memberProtectionIssue(usage,sandboxAvailable:true)==nil)
+        precondition(Doctor.memberProtectionIssue(usage,sandboxAvailable:false) != nil)
+        for flag in ["--gemini-dir","--include-default-customizations"] {
+            let unsupported=usage.replacingOccurrences(of:flag,with:flag+"-preview")
+            precondition(Doctor.memberProtectionIssue(unsupported,sandboxAvailable:true) != nil)
+        }
         precondition(WeChatMembers.validName(label) && !WeChatMembers.validName(label+"人"))
         precondition(!WeChatMembers.validName("  ") && !WeChatMembers.validName("a\nb"))
         let longest=String(repeating:"家",count:48)
@@ -62,7 +69,16 @@ import SwiftUI
         precondition(!String(decoding:legacy,as:UTF8.self).contains("member"))
         let original=try JSONDecoder().decode(WeChatProfile.self,from:legacy)
         let originalBody=try JSONSerialization.jsonObject(with:original.bootData(personal)) as! [String:Any]
-        precondition(originalBody["memberID"]==nil && originalBody["memberAccess"]==nil)
+        precondition(originalBody["memberID"]==nil && originalBody["memberAccess"]==nil && originalBody["memberEngineAt"]==nil)
+        var both=owner
+        both.alternateBin="/test/agy"
+        let saved=try JSONDecoder().decode(WeChatProfile.self,from:JSONEncoder().encode(both))
+        let paths=saved.preferences(Paths())
+        precondition(paths.agy=="/test/agy" && paths.codex==owner.bin)
+        let wire=try JSONSerialization.jsonObject(with:saved.bootData(personal)) as! [String:Any]
+        precondition(wire["alternateBin"]==nil && wire["bin"] as? String==owner.bin)
+        both.memberEngineAt=1234
+        precondition((try? both.bootData(personal))==nil)
         for level:MemberAccess in [.private,.shared,.owner] {
             let p=profile(first,level)
             let bytes=try JSONEncoder().encode(p)
@@ -74,6 +90,8 @@ import SwiftUI
             precondition(payload["memberID"] as? String == first.uuidString && payload["memberAccess"] as? String == level.rawValue)
             precondition(payload["memberName"]==nil && payload["engine"] as? String == "codex")
             precondition(payload["memberAccessAt"] as? Int64 == family.boundAt)
+            precondition(payload["memberEngineAt"]==nil)
+            try engineSelection(loaded,login:family,work:work,unshared:another)
             var changed=loaded
             changed.renewAccess()
             let next=try JSONSerialization.jsonObject(with:changed.bootData(family)) as! [String:Any]
@@ -110,7 +128,7 @@ import SwiftUI
         precondition((try? malformed.bootData(family))==nil)
         malformed.projects=[WeChatMembers.workspace(second)]
         precondition((try? malformed.bootData(family))==nil)
-        malformed=shared;malformed.engine = .antigravity
+        malformed=shared;malformed.engine = .antigravity;malformed.memberAccess = .private
         precondition((try? malformed.bootData(family))==nil)
         malformed=member;malformed.memberAccess=nil
         precondition((try? malformed.bootData(family))==nil)
@@ -149,15 +167,22 @@ import SwiftUI
         precondition(draft.memberWorkspace==Project(name:"家庭相册",cwd:originalWorkspace.cwd))
         precondition(draft.issue.isEmpty && model.projects==[work,another])
         model.members=[active,other]
+        precondition(!model.canSwitchMemberEngine(model.wx) && !model.canSwitchMemberEngine(draft))
+        precondition(model.canSwitchMemberEngine(active) && !model.switchMemberEngine(active,to:.codex))
+        active.checking=true
+        precondition(!model.switchMemberEngine(active,to:.antigravity) && model.canSwitchMemberEngine(other))
+        active.checking=false
         precondition(model.shownChannels.contains(.wechat) && model.weChatEnabled)
         model.navigate(3)
         active.showingQR=true
         model.navigate(4)
         precondition(model.tab==3 && model.weChatPairing && model.channelBusy)
+        precondition(!model.canSwitchMemberEngine(active) && !model.canSwitchMemberEngine(other))
         active.showingQR=false
         try projectSelection(model,privateMember:active,sharedMember:other,work:work,unshared:another)
         memberDialog(model,member:active)
         accountPages(model)
+        dashboard(model)
         let panel=NSHostingController(rootView:WeChatMembersPanel(m:model))
         let size=panel.sizeThatFits(in:CGSize(width:700,height:900))
         precondition(size.width<=701 && size.height<=901 && size.height>0,"Member list overflow: \(size)")
@@ -165,6 +190,47 @@ import SwiftUI
         let row=quick.sizeThatFits(in:CGSize(width:292,height:300))
         precondition(row.width<=293 && row.height<150,"Member quick row overflow: \(row)")
         print("PASS · WeChat member isolation, scopes, names, identity checks, legacy settings, lifecycle and layout")
+    }
+
+    private static func engineSelection(_ profile:WeChatProfile,login:WeChatCredential,work:Project,unshared:Project)throws {
+        var p=profile
+        p.memberAccessAt=login.boundAt+10
+        p.enabled=false
+        var r=Report()
+        r.engine = .antigravity;r.node=p.node;r.nodeReady=true;r.agy="/test/agy"
+        precondition(p.switchingMember(to:.antigravity,verified:r,available:[work,unshared])==nil)
+        r.agyReady=true;r.issues=["沙箱不可用"]
+        precondition(p.switchingMember(to:.antigravity,verified:r,available:[work,unshared])==nil)
+        r.issues=[]
+        let next=p.switchingMember(to:.antigravity,verified:r,available:[work,unshared])!
+        precondition(next.engine == .antigravity && next.bin==r.agy && !next.enabled)
+        precondition(next.memberEngineAt != nil && next.memberAccessAt==p.memberAccessAt)
+        precondition(next.memberID==p.memberID && next.key==p.key && next.directory==p.directory)
+        precondition(next.memberAccess==p.memberAccess && next.projects==p.projects && next.ownerLabel==p.ownerLabel)
+        let wire=try JSONSerialization.jsonObject(with:next.bootData(login)) as! [String:Any]
+        precondition(wire["engine"] as? String=="antigravity" && wire["bin"] as? String==r.agy)
+        precondition(wire["boundAt"] as? Int64==login.boundAt && wire["memberAccessAt"] as? Int64==p.memberAccessAt)
+        precondition(wire["memberEngineAt"] as? Int64==next.memberEngineAt && wire["memberAccess"] as? String==p.memberAccess?.rawValue)
+        let saved=try JSONDecoder().decode(WeChatProfile.self,from:JSONEncoder().encode(next))
+        let account=WeChatModel(memberID:saved.memberID,memberName:saved.memberName!,restored:saved)
+        precondition(account.bound && !account.enabled && account.engine == .antigravity && account.actual == .antigravity)
+        precondition(account.paths.agy==r.agy && account.memberWorkspace?.cwd==p.projects[0].cwd)
+        precondition(account.sharing==(p.memberAccess != .private) && account.ownerAccess==(p.memberAccess == .owner))
+        precondition(saved.switchingMember(to:.codex,verified:r,available:[work,unshared])==nil)
+        r.engine = .codex;r.codex=p.bin;r.codexReady=true;r.agyReady=false
+        let back=saved.switchingMember(to:.codex,verified:r,available:[work,unshared])!
+        precondition(back.engine == .codex && back.bin==p.bin && back.key==p.key && back.projects==p.projects)
+        precondition(back.memberAccessAt==p.memberAccessAt && back.memberEngineAt!>saved.memberEngineAt!)
+        if saved.memberAccess != .private {
+            let removed=saved.switchingMember(to:.codex,verified:r,available:[unshared])!
+            precondition(removed.projects==Array(p.projects.prefix(1)) && removed.memberAccessAt!>p.memberAccessAt!)
+            var restricted=saved
+            restricted.setProjects(Array(saved.projects.prefix(1)),access:.private)
+            precondition(restricted.memberAccessAt!>saved.memberAccessAt! && restricted.memberEngineAt==saved.memberEngineAt)
+            let limited=restricted.switchingMember(to:.codex,verified:r,available:[work,unshared])!
+            precondition(limited.memberAccess == .private && limited.projects.count==1)
+            precondition(limited.memberAccessAt==restricted.memberAccessAt && limited.key==p.key)
+        }
     }
 
     private static func memberDialog(_ model:Model,member:WeChatModel) {
@@ -181,6 +247,9 @@ import SwiftUI
             precondition(size.width<=449 && size.height>0 && size.height<555,"Member sheet overflow: \(size)")
         }
         checkSize()
+        setup.name="小雨"
+        precondition(setup.engine == nil && setup.prepare(in:model)==nil && !setup.issue.isEmpty)
+        setup.engine = .codex
         for (name,title) in [("  ",""),(member.memberName,"测试"),("小雨","１２３"),
                              ("小雨",model.projects[0].name),("小雨",member.memberWorkspace!.name)] {
             setup.name=name;setup.workspaceName=title
@@ -188,15 +257,22 @@ import SwiftUI
         }
         checkSize()
         setup.name="  小雨  ";setup.workspaceName=" "
+        precondition(setup.engine == .codex)
+        setup.engine = .antigravity
+        checkSize()
         let first=setup.prepare(in:model)!
+        precondition(first.engine == .antigravity && first.actual == .antigravity)
         precondition(first.memberName=="小雨" && first.memberWorkspace?.name=="小雨的工作区")
         precondition(!first.bound && !first.sharing && !first.ownerAccess && !model.weChatAccounts.contains{$0===first})
         first.checking=true
         checkSize()
         setup.back()
         precondition(setup.draft==nil && setup.cleanName=="小雨" && model.memberSetup===setup)
+        precondition(setup.engine == .antigravity)
+        setup.engine = .codex
         setup.workspaceName=" 家庭相册 "
         let second=setup.prepare(in:model)!
+        precondition(second.engine == .codex)
         precondition(second.memberWorkspace?.name=="家庭相册" && second.memberID != first.memberID)
         second.issue="请先登录 Codex 后重试。"
         checkSize()
@@ -208,6 +284,47 @@ import SwiftUI
         precondition(model.memberSetup==nil && !model.weChatPairing && setup.draft==nil)
         precondition(model.members.map(\.memberID)==before && setup.prepare(in:model)==nil)
         print("PASS · WeChat member form, validation, back, retry layout, binding lock and cancellation")
+    }
+
+    private static func dashboard(_ model:Model) {
+        model.navigate(0)
+        let count=model.members.count+(model.wx.bound ? 1:0)+(model.config == nil ? 0:1)
+        precondition(model.dashboardCount==count)
+        precondition(model.dashboardWeChat.compactMap(\.memberID)==model.members.compactMap(\.memberID))
+        precondition(!model.addUser(.feishu,engine:nil) && !model.addUser(model.addWeChatTarget,engine:nil))
+        precondition(model.tab==0 && model.memberSetup==nil)
+        if model.config != nil {precondition(!model.canAddUser(.feishu))}
+        if model.wx.bound {
+            precondition(!model.canAddUser(.primary))
+            let before=model.wx.actual
+            for selected in Engine.allCases {
+                precondition(model.addUser(.member,engine:selected))
+                let setup=model.memberSetup!
+                precondition(setup.engine==selected && setup.draft==nil && model.wx.actual==before)
+                precondition(!model.addUser(.member,engine:selected))
+                setup.cancel(in:model)
+            }
+        } else {precondition(!model.canAddUser(.member))}
+        let menu=NSHostingController(rootView:AddUserMenu(m:model,engine:.constant(nil),close:{}))
+        let menuSize=menu.sizeThatFits(in:CGSize(width:350,height:500))
+        precondition(menuSize.width<=351 && menuSize.height<=490)
+        for account in model.members {
+            model.navigate(3,account:account)
+            precondition(model.detail == .connection && model.routedWeChatAccount===account)
+            precondition(model.weChatRoute?.fromUserList==true)
+            let detail=NSHostingController(rootView:WindowRoot(m:model))
+            let size=detail.sizeThatFits(in:CGSize(width:760,height:555))
+            precondition(size.width<=761 && size.height<=556)
+            for section in [ChannelSection.workspace,.history] {
+                model.navigate(3,section:section,account:account)
+                precondition(model.detail==section && model.routedWeChatAccount===account)
+                model.backFromPage()
+                precondition(model.detail == .connection && model.routedWeChatAccount===account)
+            }
+            model.backFromPage()
+            precondition(model.tab==0 && model.weChatRoute==nil)
+        }
+        print("PASS · Per-user dashboard, engine-first setup, member detail and back navigation")
     }
 
     private static func accountPages(_ model:Model) {
@@ -257,6 +374,10 @@ import SwiftUI
         let request=model.projectRequest(work,in:.wechat,member:b,at:at)!
         precondition(request.index==1 && request.pid==122 && request.target?.directory==saved.directory)
         precondition(request.target?.memberID==b.memberID && request.target?.directory != a.profile?.directory)
+        precondition(request.target?.engine==b.actual)
+        var stale=b.health
+        stale.engine = .antigravity
+        precondition(request.result(stale,now:at) == .unknown)
         let wire=try JSONSerialization.jsonObject(with:JSONEncoder().encode(request)) as! [String:Any]
         precondition(Set(wire.keys)==["pid","at","index"])
         func pending() {
@@ -268,6 +389,7 @@ import SwiftUI
         }
         pending()
         precondition(model.isSelecting(.wechat,member:b) && !model.isSelecting(.wechat,member:a))
+        precondition(!model.canSwitchMemberEngine(b) && model.canSwitchMemberEngine(a))
         precondition(!model.isSelecting(.wechat) && !model.isSelecting(.feishu))
         precondition(!model.renameMemberWorkspace(b,name:"等待回执时禁止修改名称"))
         // Deliberately collide every wire field in unrelated heartbeats.
@@ -282,13 +404,15 @@ import SwiftUI
         precondition(model.selection==nil && !model.selectionFailed && model.currentProject(.wechat,member:b)==work)
         precondition(model.projectFeedback(.wechat,member:b)?.contains(work.title)==true)
         precondition(model.projectFeedback(.wechat,member:a)==nil && model.projectFeedback(.feishu)==nil)
-        for change in 0..<4 {
+        for change in 0..<6 {
             pending()
             var changed=saved
             switch change {
             case 0:changed.key=UUID()
             case 1:changed.memberAccessAt=at+1
             case 2:changed.projects=[shared];changed.memberAccess = .private
+            case 4:changed.engine = .antigravity;changed.bin="/test/agy"
+            case 5:changed.memberEngineAt=at+1
             default:break
             }
             let replacement=WeChatModel(memberID:b.memberID,memberName:b.memberName,restored:changed)

@@ -159,9 +159,10 @@ class Connection {
   pending = new Map();
   sequence = 0;
   calls = new Map();
-  constructor(bin, cwd) {
+  constructor(bin, cwd, isolatedChild) {
     this.cwd = cwd;
-    this.child = spawn(bin, ['acp','--sandbox','--disable-telemetry'],
+    this.isolated = !!isolatedChild;
+    this.child = isolatedChild ?? spawn(bin, ['acp','--sandbox','--disable-telemetry'],
       {cwd, env:environment(), stdio:['pipe','pipe','ignore']});
     this.exited = new Promise(resolve => this.child.once('close',resolve));
     const disconnected = () => this.fail(error('本地 CLI 连接已断开。'));
@@ -216,6 +217,13 @@ class Connection {
   receive({jsonrpc,id,method,params:p,result,error:rpcError}) {
     if (jsonrpc !== '2.0') return this.fail(error('本地 CLI 协议格式不兼容。'));
     if (method) {
+      // Protected ACP is text-only. A permission request cannot be approved
+      // by the member, even if a future client adds a new privileged method.
+      if (this.isolated && (id != null || ['tool_call','tool_call_update'].includes(p?.update?.sessionUpdate))) {
+        if (id != null) this.send(method==='session/request_permission'?{id,result:cancelled}:
+          {id,error:{code:-32601,message:'Unsupported client method'}});
+        return this.cancel(error('受保护模式禁止调用原生工具。本轮已停止。'));
+      }
       if (id != null) {
         if (method === 'session/request_permission') this.approve(id,p);
         else this.send({id,error:{code:-32601,message:'Unsupported client method'}});
@@ -430,9 +438,13 @@ class Connection {
     return 'default';
   }
   async prompt({threadId,text,onApproval,onProgress,onAnswerDelta,hints,onStage,wechat,autoReview,onReview}) {
-    const {sessionId,info}=await this.open(threadId);
+    // Only the broker's bounded follow-ups may reuse this one scratch session.
+    const session=this.scratchSession??await this.open(threadId);
+    if (this.isolated) this.scratchSession=session;
+    const {sessionId,info}=session;
     const preferAuto=wechat && autoReview===true;
-    const mode=await this.selectMode(sessionId,info,preferAuto);
+    const mode=session.mode??await this.selectMode(sessionId,info,preferAuto);
+    if (this.isolated) session.mode=mode;
     if (preferAuto) onReview?.(mode==='auto'?'active':'manual');
     // Ignore replayed content and permission requests until our own prompt begins.
     const turn=this.turn={sessionId,mode,onApproval,onProgress,onAnswerDelta,hints,onStage,wechat,
@@ -466,6 +478,23 @@ class Connection {
     },3000);
     try { await this.exited; }
     finally { clearTimeout(term);clearTimeout(kill); }
+  }
+}
+
+// The protected transport can only use a child that has already been launched
+// inside the OS sandbox. It cannot load, search or fork any local CLI session.
+export async function isolatedConversation(child,cwd,signal,action){
+  if(!child)throw error('成员隔离环境不可用。');
+  const rpc=new Connection(null,cwd,child);
+  const abort=()=>rpc.cancel();
+  signal.addEventListener('abort',abort,{once:true});
+  try{
+    signal.throwIfAborted();
+    await rpc.init();
+    return await action(async(text,hints)=>(await rpc.prompt({text,hints,wechat:true})).text);
+  }finally{
+    signal.removeEventListener('abort',abort);
+    await rpc.close();
   }
 }
 

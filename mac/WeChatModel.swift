@@ -20,9 +20,20 @@ struct WeChatProfile: Codable {
     // The first message eligible for this grant must postdate the change.
     // Keep the original binding timestamp for the WeChat transport cursor.
     var memberAccessAt: Int64?
+    // Reject messages queued before an engine switch without changing the
+    // access scope. Switching back can then resume that engine's own history.
+    var memberEngineAt: Int64?
+    // The primary WeChat preferences can supply both executables to members.
+    // Only the selected executable is ever sent to a worker.
+    var alternateBin: String?
     mutating func renewAccess() {
         guard memberID != nil else {return}
-        memberAccessAt=Int64((Date().timeIntervalSince1970 * 1000).rounded(.up))
+        memberAccessAt=Self.nextTimestamp(after:memberAccessAt)
+    }
+    private static func nextTimestamp(after prior:Int64?)->Int64 {
+        let now=Int64((Date().timeIntervalSince1970 * 1000).rounded(.up))
+        guard let prior,prior>=now,prior<Int64.max else {return now}
+        return prior+1
     }
     // Display names are independent of the worker's scope and session history.
     mutating func setProjects(_ dirs:[Project],access:MemberAccess?) {
@@ -55,7 +66,13 @@ struct WeChatProfile: Codable {
     func preferences(_ other:Paths) -> Paths {
         var value=other
         value.node=node
-        if engine == .codex {value.codex=bin} else {value.agy=bin}
+        if engine == .codex {
+            value.codex=bin
+            if let alternateBin {value.agy=alternateBin}
+        } else {
+            value.agy=bin
+            if let alternateBin {value.codex=alternateBin}
+        }
         return value
     }
     static func valid(_ values:[Project]) -> Bool {
@@ -65,29 +82,53 @@ struct WeChatProfile: Codable {
             ($0.cwd+$0.name).rangeOfCharacter(from:.controlCharacters)==nil
         }
     }
+    private var validMemberScope:Bool {
+        guard let id=memberID,let access=memberAccess,
+              let first=projects.first,first.cwd==WeChatMembers.workspace(id).cwd,
+              WeChatMembers.validWorkspaceName(first.name),memberWorkspaceName==nil || memberWorkspaceName==first.name,
+              !projects.dropFirst().contains(where:{WeChatMembers.sameWorkspaceName(first.name,$0.name)}),
+              access != .private || projects.count==1 else {return false}
+        return projects.dropFirst().allSatisfy(WeChatMembers.shareable)
+    }
+    func switchingMember(to selected:Engine,verified report:Report,available:[Project])->Self? {
+        let executable=selected == .codex ? report.codex:report.agy
+        guard memberID != nil,let access=memberAccess,selected != engine,report.engine==selected,report.issues.isEmpty,
+              report.nodeReady,report.ready,report.node.hasPrefix("/"),executable.hasPrefix("/") else {return nil}
+        var next=self
+        // A failed startup check may have delayed syncing the project list.
+        // Drop stale grants, but never add a directory during an engine switch.
+        if access != .private {
+            let allowed=Set(available.map(\.cwd))
+            let retained=Array(projects.prefix(1))+projects.dropFirst().filter{allowed.contains($0.cwd)}
+            next.setProjects(retained,access:access)
+        }
+        guard next.validMemberScope else {return nil}
+        next.engine=selected
+        next.bin=executable
+        next.node=report.node
+        next.memberEngineAt=Self.nextTimestamp(after:memberEngineAt)
+        return next
+    }
     func bootData(_ login:WeChatCredential) throws -> Data {
         guard login.isValid, Self.valid(projects), node.hasPrefix("/"),bin.hasPrefix("/") else {
             throw CocoaError(.fileReadCorruptFile)
         }
-        if let id=memberID {
-            guard engine == .codex,let access=memberAccess,
-                  let first=projects.first,first.cwd==WeChatMembers.workspace(id).cwd,
-                  WeChatMembers.validWorkspaceName(first.name),memberWorkspaceName==nil || memberWorkspaceName==first.name,
-                  !projects.dropFirst().contains(where:{WeChatMembers.sameWorkspaceName(first.name,$0.name)}),
-                  access != .private || projects.count==1,
-                  projects.dropFirst().allSatisfy(WeChatMembers.shareable) else {throw CocoaError(.fileReadCorruptFile)}
-        }else if memberAccess != nil || memberName != nil || memberWorkspaceName != nil || memberAccessAt != nil {throw CocoaError(.fileReadCorruptFile)}
+        if memberID != nil {
+            guard validMemberScope else {throw CocoaError(.fileReadCorruptFile)}
+        }else if memberAccess != nil || memberName != nil || memberWorkspaceName != nil ||
+                 memberAccessAt != nil || memberEngineAt != nil {throw CocoaError(.fileReadCorruptFile)}
         struct Input: Encodable {
             let owner:String, botId:String, token:String, baseURL:String, boundAt:Int64
             let engine:Engine, bin:String, projects:[Project]
             let memberID:String?, memberAccess:MemberAccess?
-            let memberAccessAt:Int64?
+            let memberAccessAt:Int64?,memberEngineAt:Int64?
         }
         let dirs=memberID == nil ? WeChatMembers.weChatProjects(projects):projects
         var bytes=try JSONEncoder().encode(Input(owner:login.owner,botId:login.botId,token:login.token,
             baseURL:login.baseURL,boundAt:login.boundAt,engine:engine,bin:bin,projects:dirs,
             memberID:memberID?.uuidString,memberAccess:memberAccess,
-            memberAccessAt:memberID == nil ? nil:max(login.boundAt,memberAccessAt ?? 0)))
+            memberAccessAt:memberID == nil ? nil:max(login.boundAt,memberAccessAt ?? 0),
+            memberEngineAt:memberEngineAt.map{max(login.boundAt,$0)}))
         bytes.append(10)
         guard bytes.count <= 1024*1024 else {throw CocoaError(.fileWriteOutOfSpace)}
         return bytes
@@ -149,7 +190,31 @@ enum WeChatKeychain {
     @Published private(set) var pairing=false
     @Published var binding=false
     @Published var engine:Engine = .codex
+    @Published private(set) var pendingEngine:Engine?
     @Published var paths=Paths()
+    var weChatDefaults:(()->Paths?)?
+    // Do not run unsaved edits from the primary account's path fields when
+    // a different member starts or reconnects. Legacy profiles have one bin.
+    var savedPaths:Paths {
+        guard let p=profile else {return paths}
+        var defaults=paths
+        if memberID==nil {
+            if p.engine == .codex {defaults.agy=originalAlternate}
+            else {defaults.codex=originalAlternate}
+        }
+        return p.preferences(defaults)
+    }
+    private var memberPaths:Paths {
+        var value=savedPaths
+        if let defaults=weChatDefaults?() {
+            if !defaults.node.isEmpty {value.node=defaults.node}
+            if !defaults.codex.isEmpty {value.codex=defaults.codex}
+            if !defaults.agy.isEmpty {value.agy=defaults.agy}
+        }
+        return value
+    }
+    private var alternatePath:String {engine == .codex ? paths.agy:paths.codex}
+    private var originalAlternate=""
     @Published var health=Health()
     @Published var report:Report?
     @Published var events:[Activity]=[]
@@ -172,7 +237,8 @@ enum WeChatKeychain {
     var expired:Bool {profile?.expired==true}
     var dirty:Bool {
         guard let p=profile else {return false}
-        return p.engine != engine || p.node != paths.node || p.bin != (engine == .codex ? paths.codex : paths.agy)
+        return p.engine != engine || p.node != paths.node || p.bin != (engine == .codex ? paths.codex : paths.agy) ||
+            (memberID==nil && originalAlternate != alternatePath)
     }
     var online:Bool {worker?.isRunning==true && health.connection=="online" && time()-health.updatedAt<65000}
     var busy:Bool {worker?.isRunning==true && health.hasTask}
@@ -203,7 +269,8 @@ enum WeChatKeychain {
         draftWorkspaceName=workspaceName ?? WeChatMembers.defaultWorkspaceName(memberName)
         let saved=memberID == nil ? decode(WeChatProfile.location,WeChatProfile.self):restored
         if var p=saved,p.memberID==memberID,
-           memberID == nil ? (p.memberAccess==nil && p.memberName==nil && p.memberWorkspaceName==nil) : (p.memberAccess != nil && p.engine == .codex) {
+           memberID == nil ? (p.memberAccess==nil && p.memberName==nil && p.memberWorkspaceName==nil &&
+                              p.memberAccessAt==nil && p.memberEngineAt==nil) : p.memberAccess != nil {
             if memberID != nil && !p.setWorkspaceName(p.memberWorkspaceName ?? draftWorkspaceName) {
                 issue="成员工作区名称或路径无效，请检查成员配置。";return
             }
@@ -211,6 +278,7 @@ enum WeChatKeychain {
         }
         if let p=profile {
             engine=p.engine;paths=p.preferences(Paths());events=readEvents(p.log,wechat:true)
+            originalAlternate=alternatePath
         }else if fm.fileExists(atPath:location.path){
             issue="微信配置不可读，已保留原文件。请先检查数据目录。"
         }
@@ -244,6 +312,7 @@ enum WeChatKeychain {
     }
     func begin(paths defaults:Paths,projects:[Project]) {
         paths=profile?.preferences(defaults) ?? defaults
+        originalAlternate=alternatePath
         guard let p=profile else {return}
         if !p.enabled || p.expired {
             if memberID != nil {syncProjects(projects)}
@@ -251,25 +320,76 @@ enum WeChatKeychain {
         }
         check(.restore,projects:projects)
     }
+    // Keep the old listener and saved profile until the target CLI is verified.
+    // A revocation or shutdown increments version and invalidates a late result.
+    func switchEngine(to selected:Engine,available:@escaping ()->[Project]?)->Bool {
+        readHealth()
+        guard let id=memberID,let p=profile,p.memberID==id,p.memberAccess != nil,
+              selected != p.engine,!locked,!busy,pendingProjects==nil else {return false}
+        let target=memberPaths,request=version
+        pendingEngine=selected;checking=true;issue="";note=""
+        DispatchQueue.global(qos:.userInitiated).async { [weak self] in
+            let result=Doctor.inspect(node:target.node,codex:target.codex,lark:"",verify:true,
+                                      agy:target.agy,engine:selected,requireFeishu:false,protectedMember:p.memberAccess != .owner)
+            DispatchQueue.main.async { [weak self] in
+                guard let self,!self.closing,self.version==request,self.pendingEngine==selected else {return}
+                self.pendingEngine=nil;self.checking=false;self.report=result
+                self.readHealth()
+                guard let current=self.profile,current.key==p.key,current.memberID==id,
+                      current.engine==p.engine,current.memberAccess==p.memberAccess,
+                      current.memberAccessAt==p.memberAccessAt,current.projects==p.projects,
+                      self.pendingProjects==nil,!self.locked,!self.busy,let projects=available() else {
+                    self.issue="任务或工作区状态已变化，未切换智能体。请稍后重试。";return
+                }
+                guard let next=current.switchingMember(to:selected,verified:result,available:projects) else {
+                    self.issue="未切换智能体。"+(result.issues.first ?? "请检查成员工作区和智能体配置。");return
+                }
+                do {
+                    try WeChatMembers.prepare(next)
+                    try write(next,self.location)
+                } catch {
+                    self.issue="无法保存智能体选择，已保留原设置。";return
+                }
+                self.profile=next;self.engine=selected;self.paths=next.preferences(target)
+                self.issue=""
+                self.note="已切换到 "+selected.title+"。"+(next.memberAccessAt==current.memberAccessAt
+                    ? "各智能体的会话分别保留。":"已移除失效的共享目录，并重开成员会话。")
+                self.stop {
+                    self.health=Health()
+                    if next.enabled && !next.expired && self.pendingProjects==nil {self.start(next)}
+                }
+            }
+        }
+        return true
+    }
     enum Action {case inspect,pair,restore,apply,resume}
     func check(_ action:Action = .inspect, projects:[Project]) {
-        guard !locked,!busy else {return}
+        guard !locked,!busy,memberID==nil || action != .apply else {return}
         if !bound && fm.fileExists(atPath:location.path) {
             issue="已有微信配置无法识别，请先检查数据目录。";return
         }
         let saved=action == .restore || action == .resume
-        let selected:Engine=memberID == nil ? (saved ? actual:engine):.codex
-        let target=saved ? profile?.preferences(paths) ?? paths:paths
+        let selected:Engine=saved || memberID != nil ? actual:engine
+        let target=memberID != nil ? memberPaths : saved ? savedPaths:paths
+        let protectedMember=memberID != nil && !ownerAccess
         checking=true;pairing=action == .pair;issue="";note=""
         let request=version
         DispatchQueue.global(qos:.userInitiated).async { [weak self] in
             let r=Doctor.inspect(node:target.node,codex:target.codex,lark:"",verify:true,
-                                 agy:target.agy,engine:selected,requireFeishu:false)
+                                 agy:target.agy,engine:selected,requireFeishu:false,protectedMember:protectedMember)
             DispatchQueue.main.async { [weak self] in
                 guard let self=self,!self.closing,self.version==request else {return}
                 self.checking=false;self.pairing=false
                 self.report=r
-                if !saved || !self.dirty {
+                let alternate=selected == .codex ? r.agy:r.codex
+                if self.memberID==nil && action == .apply && selected==self.actual &&
+                    alternate.isEmpty && !self.alternatePath.isEmpty &&
+                    self.alternatePath != self.originalAlternate {
+                    self.issue="另一智能体的程序路径无效，请选择可执行文件或将路径留空。"
+                    return
+                }
+                let keepDraft=saved && self.dirty
+                if !keepDraft {
                     if !r.node.isEmpty {self.paths.node=r.node}
                     if !r.agy.isEmpty {self.paths.agy=r.agy}
                     if !r.codex.isEmpty {self.paths.codex=r.codex}
@@ -285,6 +405,10 @@ enum WeChatKeychain {
                 case .apply,.restore,.resume:
                     guard var p=self.profile,!p.expired else {return}
                     p.engine=selected;p.bin=selected == .codex ? r.codex:r.agy;p.node=r.node
+                    if self.memberID==nil && !keepDraft {
+                        p.alternateBin=alternate
+                        self.paths=p.preferences(self.paths)
+                    }
                     if action == .resume {p.enabled=true}
                     let dirs=self.allowed(self.pendingProjects ?? projects)
                     p.setProjects(dirs,access:p.memberAccess)
@@ -296,7 +420,7 @@ enum WeChatKeychain {
     func finishBinding(_ credential:WeChatCredential,key:UUID,available:[Project],onSaved:((WeChatModel)->Void)?=nil) {
         let selected=allowed(available)
         guard credential.isValid,let r=report,r.ready,r.nodeReady,r.engine==engine,
-              memberID == nil || engine == .codex,WeChatProfile.valid(selected),!busy,!locked else {
+              memberID == nil || actual==engine,WeChatProfile.valid(selected),!busy,!locked else {
             WeChatKeychain.remove(key,memberID:memberID)
             issue="绑定未完成，请重新检查连接。";return
         }
@@ -305,7 +429,8 @@ enum WeChatKeychain {
                   memberID:memberID,memberName:memberID == nil ? nil:memberName,
                   memberWorkspaceName:memberWorkspace?.name,
                   memberAccess:memberID == nil ? nil:profile?.memberAccess ?? .private,
-                  memberAccessAt:memberID == nil ? nil:credential.boundAt)
+                  memberAccessAt:memberID == nil ? nil:credential.boundAt,
+                  alternateBin:memberID == nil ? (engine == .codex ? r.agy:r.codex):nil)
         replace(next,newKey:true,onSaved:onSaved)
     }
 
@@ -319,7 +444,7 @@ enum WeChatKeychain {
         let reducing=access.rank < previous.rank ||
             !Set(p.projects.map{$0.cwd}).isSubset(of:Set(dirs.map{$0.cwd}))
         guard reducing || (!locked && !busy) else {issue="请等待成员任务结束后再开放工作区。";return false}
-        guard p.memberID==id,p.engine == .codex else {return false}
+        guard p.memberID==id else {return false}
         if p.memberAccess==access && p.projects==dirs {return true}
         p.setProjects(dirs,access:access)
         pendingProjects=nil
@@ -423,6 +548,7 @@ enum WeChatKeychain {
             if let id=p.memberID {UserDefaults.standard.removeObject(forKey:WeChatMembers.recoveryKey(id))}
             if let pending=self.pendingProjects,self.allowed(pending)==p.projects {self.pendingProjects=nil}
             self.profile=p;self.issue="";self.note=""
+            if self.memberID==nil {self.originalAlternate=p.alternateBin ?? self.originalAlternate}
             if newKey,let old=prior,old.key != p.key,!WeChatKeychain.remove(old.key,memberID:self.memberID) {
                 self.issue="已换绑，原授权仍保留在登录钥匙串。请在旧微信中解除授权。"
             }
@@ -431,7 +557,7 @@ enum WeChatKeychain {
         }
     }
     private func stop(_ done:@escaping ()->Void) {
-        version+=1;checking=false;pairing=false;readingLogin=false;retryAt=nil;changing=true
+        version+=1;checking=false;pendingEngine=nil;pairing=false;readingLogin=false;retryAt=nil;changing=true
         let finish={ [weak self] in
             guard let self=self,!self.closing else{return}
             self.changing=false;done()
@@ -455,6 +581,7 @@ enum WeChatKeychain {
             guard let self,!self.closing,self.version==request else{return}
             self.readingLogin=false
             guard let saved=self.profile,saved.key==p.key,saved.enabled,!saved.expired,
+                  saved.engine==p.engine,saved.memberEngineAt==p.memberEngineAt,
                   saved.memberAccess==p.memberAccess,saved.memberAccessAt==p.memberAccessAt,saved.projects==p.projects,
                   self.worker==nil,self.pendingProjects==nil else{return}
             guard let input else {

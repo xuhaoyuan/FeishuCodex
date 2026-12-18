@@ -2,9 +2,10 @@ import AppKit
 import SwiftUI
 
 extension Model {
-    var memberPresence: String {
+    var memberPresence: String { "成员 " + memberOnlineCount }
+    var memberOnlineCount: String {
         let online = members.filter { $0.online }.count
-        return "成员 \(online)/\(members.count) 在线"
+        return "\(online)/\(members.count) 在线"
     }
 }
 
@@ -27,14 +28,18 @@ extension Model {
     }
 
     private var form: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 15) {
             HStack(spacing: 13) {
                 Mark(icon: "person.badge.plus", tint: teal, size: 42)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("添加微信成员").font(.title2.bold())
-                    Text("填写成员信息，再请本人用微信扫码。")
+                    Text("先选择智能体，填写称呼后请本人扫码。")
                         .font(.callout).foregroundStyle(.secondary)
                 }
+            }
+            VStack(alignment: .leading, spacing: 7) {
+                Text("智能体").font(.headline)
+                EnginePicker(selection: $setup.engine)
             }
             VStack(alignment: .leading, spacing: 7) {
                 Text("成员称呼").font(.headline)
@@ -50,7 +55,7 @@ extension Model {
                 Text("留空时按称呼生成，也可填写「家庭相册」。")
                     .font(.callout).foregroundStyle(.secondary)
             }
-            Label("默认只开放专属工作区。成员的会话和审批独立，共用这台 Mac 的 Codex 登录和额度。",
+            Label("每位成员有独立会话，默认只开放专属工作区。" + (setup.engine?.memberHint ?? "请选择这台 Mac 已登录的智能体。"),
                   systemImage: "lock.shield")
                 .font(.callout).fixedSize(horizontal: false, vertical: true)
                 .padding(12).frame(maxWidth: .infinity, alignment: .leading)
@@ -66,7 +71,7 @@ extension Model {
                 Button { setup.check(in: m) } label: {
                     Label("生成二维码", systemImage: "qrcode")
                 }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
-                    .disabled(setup.cleanName.isEmpty || !m.wx.bound || m.isBindingWeChat)
+                    .disabled(setup.engine == nil || setup.cleanName.isEmpty || !m.wx.bound || m.isBindingWeChat)
             }
         }
         .textFieldStyle(.roundedBorder).controlSize(.large)
@@ -82,7 +87,7 @@ extension Model {
     var body: some View {
         if account.showingQR {
             WeChatLoginView(memberName: account.memberName, workspaceName: account.memberWorkspace?.name,
-                            onSuccess: { m.bindWeChat(account, credential: $0) },
+                            engine: account.actual, onSuccess: { m.bindWeChat(account, credential: $0) },
                             onCancel: { setup.cancel(in: m) }, onBack: { setup.back() })
         } else {
             let saving = account.binding || account.changing || account.bound
@@ -90,15 +95,20 @@ extension Model {
             VStack(spacing: 16) {
                 Text("为「" + account.memberName + "」绑定微信").font(.title2.bold()).lineLimit(2)
                 if let project = account.memberWorkspace {
-                    Label(project.name, systemImage: "folder")
-                        .font(.headline).foregroundStyle(.secondary).lineLimit(2)
+                    HStack(spacing: 12) {
+                        Label(account.actual.title, systemImage: "cpu").fixedSize()
+                        Label(project.name, systemImage: "folder").lineLimit(2)
+                    }.font(.headline).foregroundStyle(.secondary)
                 }
                 VStack(spacing: 14) {
                     if failed {
                         Image(systemName: "exclamationmark.circle").font(.largeTitle).foregroundStyle(.orange)
                         Text(account.issue).font(.headline).fixedSize(horizontal: false, vertical: true)
+                        if account.missingDependencies != nil {
+                            MemberDependencyHelp(engine: account.actual)
+                        }
                     } else {
-                        ProgressView(saving ? "正在核对微信账号并保存绑定…" : "正在检查 Node.js 和 Codex 登录状态…")
+                        ProgressView(saving ? "正在核对微信账号并保存绑定…" : "正在检查 Node.js 和 " + account.actual.title + " 登录状态…")
                     }
                 }.frame(maxWidth: .infinity, minHeight: 216)
                 Divider()
@@ -117,48 +127,85 @@ extension Model {
     }
 }
 
+private extension WeChatModel {
+    var missingDependencies: Engine? {
+        guard let report, !issue.isEmpty, !checking,
+              !report.nodeReady || !report.ready || !report.issues.isEmpty else { return nil }
+        return report.engine
+    }
+}
+
+private struct MemberDependencyHelp: View {
+    let engine: Engine
+    @State private var copied: Bool?
+
+    var body: some View {
+        VStack(spacing: 9) {
+            HStack(spacing: 14) {
+                Button {
+                    let board = NSPasteboard.general
+                    board.clearContents()
+                    copied = board.setString(Setup.memberPrompt(for: engine), forType: .string)
+                } label: {
+                    Label(copied == true ? "已复制，粘贴给 AI" : "复制指令给 AI", systemImage: "sparkles")
+                }.controlSize(.regular).help("只协助准备成员需要的依赖，不更改主账号")
+                Link("安装 " + engine.title + " CLI", destination: engine == .codex ? codexLink : agyLink)
+            }
+            if copied == false {
+                Text(Setup.memberPrompt(for: engine)).font(.callout).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
 struct WeChatMembersPanel: View {
     @ObservedObject var m: Model
     @State private var editingID: UUID?
     private var canPair: Bool { m.wx.bound && !m.weChatPairing && !m.isBindingWeChat }
 
     var body: some View {
-        Panel {
-            VStack(alignment: .leading, spacing: 13) {
-                HStack(spacing: 13) {
-                    Mark(icon: "person.2.fill", tint: teal, size: 38)
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack(spacing: 9) {
-                            Text("微信成员").font(.headline)
-                            if !m.members.isEmpty {
-                                Text(m.memberPresence).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
-                            }
-                        }
-                        Text("每人用自己的微信扫码，默认使用专属工作区和独立会话，共用这台 Mac 的 Codex 额度。")
-                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer(minLength: 4)
-                    Button {
-                        guard canPair else { return }
-                        m.memberSetup = MemberSetup()
-                    } label: {
-                        Label("添加成员", systemImage: "person.badge.plus")
-                    }.controlSize(.large).buttonStyle(.borderedProminent).disabled(!canPair || editingID != nil)
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Label("微信成员", systemImage: "person.2.fill").font(.headline)
+                if !m.members.isEmpty {
+                    Text(m.memberOnlineCount).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
                 }
-                if !m.wx.bound {
-                    Text("绑定主账号后可以继续添加成员。").font(.callout).foregroundStyle(.secondary)
-                }
-                if !m.memberIssue.isEmpty {
-                    Text(m.memberIssue).font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                }
-                ForEach(m.members, id: \.memberID) { member in
-                    Divider()
-                    MemberRow(m: m, member: member, editingID: $editingID).id(member.memberID)
-                }
-            }.padding(17)
+                Spacer()
+                Button {
+                    guard canPair else { return }
+                    m.memberSetup = MemberSetup()
+                } label: {
+                    Label("添加成员", systemImage: "person.badge.plus")
+                }.buttonStyle(.borderedProminent).disabled(!canPair || editingID != nil)
+            }.padding(.horizontal, 3)
+            if !m.wx.bound {
+                Text("绑定主账号后可以继续添加成员。").font(.callout).foregroundStyle(.secondary)
+            } else if m.members.isEmpty {
+                Text("成员用自己的微信扫码，可以单独选择智能体。每人默认使用专属工作区，共用这台 Mac 上所选智能体的登录和额度。")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            if !m.memberIssue.isEmpty {
+                Text(m.memberIssue).font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
+            ForEach(m.members, id: \.memberID) { member in
+                MemberRow(m: m, member: member, editingID: $editingID).id(member.memberID)
+            }
         }
         .sheet(item: $m.memberSetup) { setup in
             AddMemberSheet(m: m, setup: setup)
+        }
+    }
+}
+
+struct MemberSettings: View {
+    @ObservedObject var m: Model
+    @ObservedObject var member: WeChatModel
+    @State private var editingID: UUID?
+    var body: some View {
+        ScrollView {
+            MemberRow(m: m, member: member, editingID: $editingID, showAccess: true)
+                .padding(.horizontal, 24).padding(.vertical, 18)
         }
     }
 }
@@ -168,6 +215,7 @@ private struct MemberRow: View {
     @ObservedObject var member: WeChatModel
     @Binding var editingID: UUID?
     @State private var draft = ""
+    @State var showAccess = false
     @FocusState private var editing: Bool
 
     private var renaming: Bool { editingID != nil && editingID == member.memberID }
@@ -202,16 +250,34 @@ private struct MemberRow: View {
     private var pairingLocked: Bool {
         member.locked || busy || m.weChatPairing || m.isBindingWeChat
     }
-    private var color: Color {
-        if !member.problem.isEmpty || member.health.activity == "approval" { return .orange }
-        return member.online ? teal : .secondary
+    private var permissionTitle: String {
+        member.ownerAccess ? "主账号权限" : member.sharing ? "全部工作区" : "仅专属工作区"
+    }
+
+    private var permissionButton: some View {
+        Button {
+            showAccess.toggle()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: member.ownerAccess ? "exclamationmark.shield" : member.sharing ? "folder" : "lock.shield")
+                Text(permissionTitle)
+                Image(systemName: showAccess ? "chevron.up" : "chevron.down").font(.caption.bold())
+            }
+            .font(.callout.weight(.medium)).foregroundColor(member.ownerAccess ? .orange : .weChatStatus)
+            .padding(.horizontal, 10).padding(.vertical, 5)
+            .background((member.ownerAccess ? Color.orange : teal).opacity(0.09), in: Capsule())
+        }
+        .buttonStyle(.plain).fixedSize()
+        .help("管理" + member.memberName + "的工作区权限")
+        .accessibilityLabel(member.memberName + "的权限")
+        .accessibilityValue(permissionTitle + (showAccess ? "，已展开" : "，已收起"))
     }
 
     private func changeAccess(sharing: Bool, ownerAccess: Bool) {
         let name = "「" + member.memberName + "」"
         if ownerAccess {
             guard confirm("授予" + name + "主账号权限？",
-                          "这会同时开放主账号现有和今后添加的全部工作区。成员可以让 Codex 执行命令、修改或删除文件，还可能访问工作区外的本机文件。仅向完全信任的人开放。",
+                          "这会同时开放主账号现有和今后添加的全部工作区。成员可通过所选智能体执行命令、修改或删除文件，还可能访问工作区外的本机文件。切换智能体后仍保留此权限。仅向完全信任的人开放。",
                           "授予主账号权限") else { return }
         } else if sharing && !member.sharing {
             guard confirm("向" + name + "开放全部工作区？",
@@ -226,26 +292,28 @@ private struct MemberRow: View {
     }
 
     private var access: some View {
-        HStack(spacing: 18) {
-            Toggle("开放其他工作区", isOn: Binding(get: { member.sharing }, set: { enabled in
-                changeAccess(sharing: enabled, ownerAccess: false)
-            }))
-            .disabled(busy && !member.sharing)
-            .help("开启后自动共享现在和今后添加的工作区。关闭时同时收回主账号权限。")
-            Divider().frame(height: 15)
-            Toggle("与主账号相同权限", isOn: Binding(get: { member.ownerAccess }, set: { enabled in
-                changeAccess(sharing: true, ownerAccess: enabled)
-            }))
-            .disabled(busy && !member.ownerAccess)
-            .help("开启后自动开放其他工作区，允许成员以主账号的 Codex 权限执行任务。")
-            Spacer(minLength: 0)
-            Label(member.ownerAccess ? "主账号权限" : member.sharing ? "全部工作区" : "仅专属工作区",
-                  systemImage: member.ownerAccess ? "exclamationmark.shield" : member.sharing ? "folder" : "lock.shield")
+        VStack(alignment: .leading, spacing: 10) {
+            Divider()
+            HStack(spacing: 18) {
+                Toggle("开放其他工作区", isOn: Binding(get: { member.sharing }, set: { enabled in
+                    changeAccess(sharing: enabled, ownerAccess: false)
+                }))
+                .disabled((busy || member.locked) && !member.sharing)
+                .help("开启后自动共享现在和今后添加的工作区。关闭时同时收回主账号权限。")
+                Divider().frame(height: 15)
+                Toggle("与主账号相同权限", isOn: Binding(get: { member.ownerAccess }, set: { enabled in
+                    changeAccess(sharing: true, ownerAccess: enabled)
+                }))
+                .disabled((busy || member.locked) && !member.ownerAccess)
+                .help("同时开放其他工作区，允许使用完整智能体，可能访问工作区以外的本机文件。")
+            }.toggleStyle(.switch).controlSize(.small)
+            Text(member.ownerAccess ? "此成员可能访问工作区外的文件。关闭共享也会收回主账号权限。" :
+                 member.sharing ? "共享主账号现有和今后添加的工作区。成员只能在当前所选目录里处理文件。" :
+                 "开启共享后，成员可切换到主账号现有和今后添加的工作区。")
                 .font(.callout).foregroundColor(member.ownerAccess ? .orange : .secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Text("更改权限会回到专属工作区，并开启新会话。").font(.callout).foregroundStyle(.secondary)
         }
-        .toggleStyle(.switch).controlSize(.small)
-        .padding(.horizontal, 13).padding(.vertical, 9)
-        .background((member.ownerAccess ? Color.orange : teal).opacity(0.07), in: RoundedRectangle(cornerRadius: 9))
         .disabled(member.changing || m.weChatPairing || m.isBindingWeChat)
     }
 
@@ -256,6 +324,11 @@ private struct MemberRow: View {
 
     private var actions: some View {
         Menu {
+            if let project = member.memberWorkspace {
+                Button { browse(URL(fileURLWithPath: project.cwd)) } label: {
+                    Label("在访达中显示专属目录", systemImage: "folder")
+                }.disabled(!fm.fileExists(atPath: project.cwd))
+            }
             Button {
                 draft = workspaceName
                 editingID = member.memberID
@@ -280,50 +353,36 @@ private struct MemberRow: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 12) {
-                Mark(icon: "person.fill", tint: teal, size: 38)
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 7) {
-                        Text(member.memberName).font(.headline).lineLimit(1).help(member.memberName)
-                        Dot(color: color)
-                        Text(member.checking ? "正在检查 Codex…" : member.label)
-                            .font(.callout).foregroundColor(color).fixedSize()
+        Panel {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 12) {
+                    WeChatIdentity(account: member)
+                    Spacer(minLength: 3)
+                    if member.bound { permissionButton }
+                    if member.bound && !member.expired {
+                        ServiceButton(m: m, channel: .wechat, member: member)
+                    } else {
+                        Button(action: pair) {
+                            Label(member.expired ? "重新扫码" : "扫码绑定", systemImage: "qrcode")
+                        }.disabled(pairingLocked)
                     }
-                    if let profile = member.profile {
-                        Text("尾号 " + profile.ownerLabel + "  ·  Codex")
-                            .foregroundStyle(.secondary).font(.callout).lineLimit(1)
+                    actions
+                }
+                if member.bound { WeChatAccountLinks(m: m, account: member) }
+                if renaming { renameForm }
+                if !member.problem.isEmpty || !member.note.isEmpty {
+                    Text(member.problem.isEmpty ? member.note : member.problem)
+                        .foregroundColor(member.problem.isEmpty ? .secondary : .orange)
+                        .font(.callout).fixedSize(horizontal: false, vertical: true)
+                    if let engine = member.missingDependencies {
+                        MemberDependencyHelp(engine: engine).id(engine)
                     }
                 }
-                Spacer(minLength: 3)
-                if let project = member.memberWorkspace {
-                    Button { browse(URL(fileURLWithPath: project.cwd)) } label: {
-                        Label("专属目录", systemImage: "folder")
-                    }.buttonStyle(.link).disabled(!fm.fileExists(atPath: project.cwd))
-                        .help("在访达中显示 " + project.display)
-                }
-                if member.bound && !member.expired {
-                    ServiceButton(m: m, channel: .wechat, member: member)
-                } else {
-                    Button(action: pair) {
-                        Label(member.expired ? "重新扫码" : "扫码绑定", systemImage: "qrcode")
-                    }.disabled(pairingLocked)
-                }
-                actions
-            }
-            if renaming { renameForm }
-            if !member.problem.isEmpty || !member.note.isEmpty {
-                Text(member.problem.isEmpty ? member.note : member.problem)
-                    .foregroundColor(member.problem.isEmpty ? .secondary : .orange)
-                    .font(.callout).fixedSize(horizontal: false, vertical: true)
-            }
-            if member.bound {
-                WeChatAccountLinks(m: m, account: member)
-                access
-            }
+                if member.bound && showAccess { access }
+            }.padding(.horizontal, 16).padding(.vertical, 14)
         }
         .sheet(isPresented: $member.showingQR) {
-            WeChatLoginView(memberName: member.memberName, workspaceName: workspaceName,
+            WeChatLoginView(memberName: member.memberName, workspaceName: workspaceName, engine: member.actual,
                             sharing: member.sharing, ownerAccess: member.ownerAccess,
                             onSuccess: { m.bindWeChat(member, credential: $0) }, onCancel: { member.showingQR = false })
         }

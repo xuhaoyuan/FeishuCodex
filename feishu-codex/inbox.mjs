@@ -78,9 +78,11 @@ export class Inbox {
   #controller=new AbortController();
   #serial=Promise.resolve();
   #pending=0;
-  constructor({base,scope,transport,suspect,log,groupMs=2800,channel='wechat'}){
+  constructor({base,scope,transport,suspect,log,groupMs=2800,channel='wechat',requireLocalQuote=false,onBusyChange}){
     Object.assign(this,{scope,transport,suspect,log,groupMs});
     this.feishu=channel==='feishu';
+    this.requireLocalQuote=this.feishu||requireLocalQuote;
+    this.onBusyChange=onBusyChange;
     this.label=this.feishu?'飞书':'微信';
     if(!base)return;
     this.#root=join(base,'inbox');
@@ -156,7 +158,9 @@ export class Inbox {
     const row=id&&this.#history.get(hash(this.scope()+'|'+id));
     const embedded=inner?.text_item?.text;
     const current=row&&Date.now()-row.at<=lifetime;
-    const raw=current?row.text:this.feishu?undefined:embedded;
+    // An embedded copy has no binding, grant, engine or workspace identity.
+    // When member access changes it must not restore a previous context.
+    const raw=current?row.text:this.requireLocalQuote?undefined:embedded;
     if(typeof raw!=='string'||raw.length>16000||controlled(raw)||sensitive(raw,this.suspect))fail(lost);
     const attachments=[];
     if(current)for(const file of row.files){
@@ -275,7 +279,11 @@ export class Inbox {
     if(count>9)return notify('一次最多接收 9 个附件，这一条没有接收。请稍后单独发送。');
     clearTimeout(this.#timer);
     const run=AsyncResource.bind(fn=>fn());
+    const idle=!this.busy;
     batch.push({message});
+    // Mark the worker busy immediately, including the attachment grouping
+    // delay. An engine switch must not discard a pending batch.
+    if(idle)this.onBusyChange?.();
     const flush=()=>{
       this.#draft=[];
       this.#pending++;
@@ -291,7 +299,10 @@ export class Inbox {
           await notify(e instanceof InputError?e.message:e.message==='wechat_media_too_large'
             ?'附件过大，请分批发送，每批不超过 30 MB。':'附件接收失败，本批没有交给助手。请重新发送。');
         }
-      })).catch(()=>this.log('inbox_error')).finally(()=>{this.#pending--});
+      })).catch(()=>this.log('inbox_error')).finally(()=>{
+        this.#pending--;
+        if(!this.busy)this.onBusyChange?.();
+      });
     };
     if(message.media?.length&&!message.text.trim()&&!message.ref&&message.media.every(i=>[2,4,'image','file'].includes(i.type))){
       this.#timer=setTimeout(flush,this.groupMs);
@@ -299,10 +310,12 @@ export class Inbox {
     }else flush();
   }
   cancel(){
+    const active=this.busy;
     clearTimeout(this.#timer);
     this.#draft=[];
     this.#controller.abort();
     this.#controller=new AbortController();
+    if(active&&!this.busy)this.onBusyChange?.();
   }
   clear(){
     this.#history.clear();

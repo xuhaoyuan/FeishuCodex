@@ -16,24 +16,26 @@ const engineNames={codex:'Codex',antigravity:'Antigravity'};
 const channelNames={feishu:'飞书',wechat:'微信'};
 const reviewEvents={active:'review_active',manual:'review_manual',approved:'review_approved',
   denied:'review_denied',timedOut:'review_timed_out',aborted:'review_aborted'};
-const help=({engine,channel,routeName,protectedMember})=>[
+const help=({engine,channel,routeName,member,protectedMember})=>[
   routeName+' · 仅限本人私聊',
   '直接发文字即可提问或交代任务。默认在独立工作区运行。',
-  '执行中可以直接补充要求或提出新问题。'+(engine==='codex'?'我会按顺序接收，赶不上本轮的消息会接着处理。':'本轮结束后会接着处理。'),
+  '执行中可以直接补充要求或提出新问题。'+(engine==='codex'&&!protectedMember?'我会按顺序接收，赶不上本轮的消息会接着处理。':'本轮结束后会接着处理。'),
   '普通消息不会批准操作。发 /停止 可中断任务并清空待处理消息。',
   '/项目 [关键词]　查看项目',
   '/切换 名称或编号　选择目录',
-  engine==='antigravity'?'/会话 [关键词]　查看 Antigravity CLI 会话，不含桌面版和 IDE 的聊天':'/会话 [关键词]　查看当前项目最近的对话',
+  member?'/会话 [关键词]　只看本账号在当前项目的 '+engineNames[engine]+' 对话':
+    engine==='antigravity'?'/会话 [关键词]　查看 Antigravity CLI 会话，不含桌面版和 IDE 的聊天':'/会话 [关键词]　查看当前项目最近的对话',
   '/分区 [关键词]　只看当前渠道和项目的分组对话',
   '/继续 编号　接续选中的对话',
-  ...(engine==='antigravity'?['/分支　复制当前 CLI 对话，下一条消息在新分支继续']:[]),
+  ...(engine==='antigravity'&&!protectedMember?['/分支　复制当前 CLI 对话，下一条消息在新分支继续']:[]),
   '/新建　下一条消息开启新对话',
   '/状态　查看工作区、会话和进度',
   '/结果　取回最近一次答复，30 分钟内有效',
   ...(channel==='wechat'?[
     protectedMember?'工作区权限只能由 Mac 管理。成员任务不能申请扩大权限。':'/自动审批　查看设置，可加「开启」或「关闭」。按微信绑定和智能体分别保存，切换项目或重启后保留。',
-    ...(engine==='antigravity'?['默认优先使用 Antigravity Auto，允许直接修改文件及运行安全命令。需要你确认的操作仍会发来审批。']:[]),
-    '发截图、语音、日志或文件即可提问。多图可连续发送，再补一句问题。引用旧消息可以接着问。',
+    ...(engine==='antigravity'&&!protectedMember?['默认优先使用 Antigravity Auto，允许直接修改文件及运行安全命令。需要你确认的操作仍会发来审批。']:[]),
+    (engine==='antigravity'?'可发送文字或微信已转写的语音。':'发截图、语音、日志或文件即可提问。多图可连续发送，再补一句问题。')+
+      (member?'引用追问只支持当前对话中可核对的消息。':'引用旧消息可以接着问。'),
     '/文件 相对路径　取回项目内的日志、图片、报告或构建包，单个最多 30 MB',
     '/清理附件　清除当前微信绑定的本地附件和引用缓存',
     '/反馈 自动 或 /反馈 关闭　让助手按需发送文字进展',
@@ -146,6 +148,7 @@ export class Bridge {
       Number.isSafeInteger(boundAt)&&boundAt>0
     ):channel==='feishu'&&/^ou_[\w-]+$/.test(owner);
     if(!identityOK||!projects.length||typeof engine!=='string'||!Object.hasOwn(engineNames,engine)||
+       (member&&(!wechat||member.engine!==engine))||
        !agent||!transport)throw Error('bad setup');
     Object.assign(this,{owner,projects,store,engine,agent,channel,transport,boundAt,acquire,log,changed,timeout,progressDelay:progressDelay??5000});
     this.member=member;
@@ -172,17 +175,23 @@ export class Bridge {
     const seen=member&&Array.isArray(previousState?.seen)?previousState.seen.slice(-1000):[];
     this.s=previousState && previousState.scope===scope ? previousState : {idx:0,threads:{},seen,scope};
     this.threads=threadsFor(this.s,channel,engine);
+    // A selected member thread is valid only if it was also linked to this
+    // engine's group in this exact workspace. Don't import orphaned IDs.
+    if(member)for(const [cwd,id] of Object.entries(this.threads)){
+      if(!this.#linked(cwd).includes(id))delete this.threads[cwd];
+    }
     const previous=this.s.current;
     const index=projects.findIndex(p=>p.cwd===previous);
     this.s.idx=index<0?0:index;
     this.s.current=projects[this.s.idx].cwd;
-    if(engine==='antigravity' && this.id)this.remember(this.id);
+    if(!member&&engine==='antigravity'&&this.id)this.remember(this.id);
     if(previous && index<0)this.s.projectReset=true;
     this.save();
     if(wechat){
       this.progressOptions=progressOptions;
       this.feedbackOptions=feedbackOptions;
-      this.inbox=new Inbox({base:inboxBase,transport,suspect,groupMs,log,
+      this.inbox=new Inbox({base:inboxBase,transport,suspect,groupMs,log,requireLocalQuote:!!member,
+        onBusyChange:()=>{if(!this.closed)this.changed()},
         scope:()=>JSON.stringify([scope,this.engine,this.project.cwd,this.id])});
     }else if(transport.panels===true){
       this.panels=new LarkPanels(transport,log);
@@ -198,35 +207,42 @@ export class Bridge {
   get id(){return this.threads[this.project.cwd]}
   get engineName(){return engineNames[this.engine]}
   get antigravityReview(){
-    if(this.channel!=='wechat'||this.engine!=='antigravity')return;
+    if(this.channel!=='wechat'||this.engine!=='antigravity'||this.protectedMember)return;
     return this.autoReview?(this.lastReview??'preferred'):'manual';
   }
   get reviewLabel(){
-    if(this.protectedMember)return this.member.access==='private'?'仅专属工作区 · 受保护':'已开放全部工作区 · 限当前目录';
-    if(this.member)return '主账号权限 · '+(this.autoReview?'自动审核':'按需审批');
+    if(this.protectedMember)return this.member.access==='private'?'仅专属工作区 · 受保护':'已开放全部工作区 · 受保护，仅限当前目录';
     if(this.channel!=='wechat')return '按需审批';
-    if(this.engine==='antigravity')return {
+    const prefix=this.member?'主账号权限 · ':'';
+    if(this.engine==='antigravity')return prefix+({
       preferred:'优先使用 Auto，待下一轮确认',
       active:'最近一轮使用 Auto，必要时请你确认',
       manual:'Auto 已关闭，使用默认审批',
       fallback:'Auto 不可用，最近一轮使用默认审批',
-    }[this.antigravityReview];
-    if(!this.autoReview)return '按需人工审批';
-    return this.manualFallback?'本轮转人工审批':'自动审批已开启，必要时请你确认';
+    })[this.antigravityReview];
+    if(!this.autoReview)return prefix+'按需人工审批';
+    return prefix+(this.manualFallback?'本轮转人工审批':'自动审批已开启，必要时请你确认');
   }
-  get sectionName(){return this.protectedMember?'微信成员会话':(this.channel==='wechat'?'Wechat':'Feishu')+this.engineName}
+  get sectionName(){return this.protectedMember?'微信成员会话 · '+this.engineName:(this.channel==='wechat'?'Wechat':'Feishu')+this.engineName}
+  // Version 1.11.1 only supported Codex for members. Preserve those IDs, but
+  // never import them into a different agent when switching providers.
+  get #groupKey(){return this.protectedMember&&this.engine==='codex'?'微信成员会话':this.sectionName}
+  #linked(cwd){
+    const ids=this.s.agentLinkGroups?.[this.#groupKey]?.[cwd];
+    return Array.isArray(ids)?ids.filter(id=>typeof id==='string'&&id):[];
+  }
   remember(id){
     const cwd=this.project.cwd;
+    this.member?.check(cwd);
     const previous=this.threads[cwd];
     const oldGroups=this.s.agentLinkGroups;
     this.threads[cwd]=id;
     if(this.engine==='antigravity'||this.member){
-      // Members never enumerate another user's conversations.
-      // ACP has no sidebar section API. Store only the IDs of CLI sessions
-      // previously linked to this binding. Always resolve titles via ACP.
-      const group=oldGroups?.[this.sectionName]??{};
-      const list=[id,...(group[cwd]??[]).filter(x=>x!==id)].slice(0,100);
-      this.s.agentLinkGroups={...oldGroups,[this.sectionName]:{...group,[cwd]:list}};
+      // Restrict member listings to this binding. ACP has no sidebar section
+      // API, so keep linked IDs here and ask the active agent for titles.
+      const group=oldGroups?.[this.#groupKey]??{};
+      const list=[id,...this.#linked(cwd).filter(x=>x!==id)].slice(0,100);
+      this.s.agentLinkGroups={...oldGroups,[this.#groupKey]:{...group,[cwd]:list}};
     }
     try{this.save();}
     catch(error){
@@ -288,8 +304,10 @@ export class Bridge {
     }
     const chars=Array.from(text);
     for(let i=0;i<chars.length;i+=2500){
+      if(this.closed)return;
       const part=chars.slice(i,i+2500).join('');
       const receipt=await this.transport.send(part,runId);
+      if(this.closed)return;
       if(archive&&receipt?.messageId)this.inbox?.remember([{id:receipt.messageId,text:part}]);
     }
     this.log('reply_sent');
@@ -337,8 +355,9 @@ export class Bridge {
       if(this.closed)return;
       const control=/^\/|^(批准|拒绝|approve|deny)(?:\s|$)|^(帮助|状态|停止|项目|会话)$/i.test(text);
       if(message&&(message.kind==='input'||(this.inbox.busy&&!control&&!quote))){
-        if(this.engine!=='codex'&&message.media?.some(x=>!x.voice_item?.text))
-          return this.say('图片和文件输入需要在'+channelNames[this.channel]+'连接设置中选择 Codex。');
+        if(this.engine!=='codex'&&message.media?.some(x=>x.type!==3||typeof x.voice_item?.text!=='string'||!x.voice_item.text.trim()))
+          return this.say(this.member?'Antigravity 仅支持文字和微信已转写的语音。要发送图片或文件，请在 Mac 上为此成员选择 Codex。':
+            '图片和文件输入需要在'+channelNames[this.channel]+'连接设置中选择 Codex。');
         // Downloads run outside the control queue. Approval and stop must stay responsive.
         return this.inbox.push(message,(prepared,signal)=>this.#enqueue(()=>{
           if(!this.closed&&!signal.aborted){
@@ -527,10 +546,10 @@ export class Bridge {
     if(cmd==='清理附件'&&this.inbox){
       if(this.activity!=='idle'||this.inbox.busy)return this.say('请等当前任务结束后再清理。');
       this.inbox.clear();
-      return this.say('已清除当前'+channelNames[this.channel]+'绑定的临时附件和引用缓存。项目文件和 Codex 会话未改动。');
+      return this.say('已清除当前'+channelNames[this.channel]+'绑定的临时附件和引用缓存。项目文件和对话历史未改动。');
     }
     if(cmd==='状态'){
-      const fallback=this.routeName+(this.engine==='codex'||this.channel==='wechat'?' · '+this.reviewLabel:'')+'\n'+(this.engine==='antigravity'?'本机分组 ':'渠道分区 ')+this.sectionName+'\nMac 已连接 · '+this.project.name+'\n会话 '+(this.id?this.id.slice(-8):'新对话')+'\n'+
+      const fallback=this.routeName+(this.engine==='codex'||this.channel==='wechat'?' · '+this.reviewLabel:'')+'\n'+(this.protectedMember||this.engine==='antigravity'?'本机分组 ':'渠道分区 ')+this.sectionName+'\nMac 已连接 · '+this.project.name+'\n会话 '+(this.id?this.id.slice(-8):'新对话')+'\n'+
       (this.inbox?.busy?'正在接收附件\n':'')+
       ({approval:'等待审批',running:'任务执行中',retrying:'Codex 正在重连，请勿重复发送任务。可发 /停止 中断。',stopping:'正在中断',uploading:'文件上传中',idle:'空闲'})[this.activity]+
       (this.follow?.count?'\n本轮已收到 '+this.follow.count+' 条补充，待交给助手 '+this.follow.queue.length+' 条。':'')+
@@ -598,9 +617,11 @@ export class Bridge {
       return this.#confirmation(chatId,input,'工作区已切换','已切换到 '+this.project.name+'\n'+(this.id?'继续该项目上次对话。':'下一条消息会开启新对话。')+'发 /会话 可选择历史记录。');
     }
     if(cmd==='分支'){
+      if(this.protectedMember)return this.say('受保护的成员会话不支持分支。发 /新建 可开启独立对话。');
       if(this.engine!=='antigravity')return this.say('Codex 检测到空闲会话被占用时会尝试自动分支。发 /新建 可从空白对话开始。');
       if(arg || !this.id)return this.say('请先用 /会话 和 /继续 选择对话，再单独发送 /分支。');
       const source=this.id, cwd=this.project.cwd;
+      this.member?.check(cwd);
       if(realpathSync(cwd)!==cwd)throw Error('directory changed');
       const release=this.acquire?.(cwd);
       if(this.acquire&&!release)return this.say('工作区正忙，未创建分支。请稍后再试。');
@@ -631,15 +652,17 @@ export class Bridge {
       this.menu=null;
       const sectionOnly=cmd==='分区';
       const local=!!this.member || (sectionOnly && this.engine==='antigravity');
-      const known=local?new Set([this.id,...(this.s.agentLinkGroups?.[this.sectionName]?.[this.project.cwd]??[])].filter(Boolean)):null;
+      this.member?.check(this.project.cwd);
+      const known=local?new Set(this.#linked(this.project.cwd)):null;
       const candidates=(this.member&&!known.size ? [] :
         await this.agent.list(this.project.cwd,search?{sectionOnly,search:true}:{sectionOnly:sectionOnly&&!this.member}))
         .filter(x=>x.cwd===this.project.cwd&&(!local||known.has(x.id)));
       const matches=search?searchSessions(candidates,arg):candidates.filter(x=>x.title.toLowerCase().includes(arg.toLowerCase()));
       const rows=matches.slice(0,search?50:20);
       if(this.closed)return;
+      this.member?.check(this.project.cwd);
       this.menu={rows,cwd:this.project.cwd,until:Date.now()+600000};
-      const source=sectionOnly?this.sectionName:this.engine==='antigravity'?'Antigravity CLI':this.engineName;
+      const source=sectionOnly?this.sectionName:this.engine==='antigravity'&&!this.protectedMember?'Antigravity CLI':this.engineName;
       const fallback=rows.length?[this.project.name+' · '+source+' 最近会话',...rows.map((x,i)=>(i+1)+'  '+short(x.title)+(x.id===this.id?'（当前）':'')),'10 分钟内发 /继续 编号'].join('\n'):'没有匹配的 '+source+' 对话。可以直接发消息开启新对话。';
       if(!this.panels)return this.say(fallback);
       if(!rows.length&&search)return this.#panel(chatId,{...searchView(short(this.project.name),source,'没有匹配的会话，请换个关键词'),
@@ -717,7 +740,7 @@ export class Bridge {
         const completed=await invoke(()=>this.run(text,chatId,ctl,f,input.attachments,input.replyTo));
         f.steer=null;
         if(f.sending)await f.sending;
-        if(completed)this.inbox?.remember(f.records);
+        if(completed&&!this.closed&&!f.signal.aborted)this.inbox?.remember(f.records);
         if(this.closed||f.signal.aborted||!f.queue.length)break;
         if(!completed||this.project.cwd!==f.cwd){
           this.follow=null;
@@ -965,6 +988,8 @@ export class Bridge {
     };
     ctl.signal.addEventListener('abort',stopProgress,{once:true});
     const onApproval=async request=>{
+      // Protected agents must not obtain host command/edit access via chat.
+      if(this.protectedMember)return false;
       recovered();
       const {kind,command,cwd:dir}=request??{};
       const edit=kind==='edit'&&this.engine==='antigravity';
@@ -1024,6 +1049,7 @@ export class Bridge {
           this.log('codex_retry');
         },onFork:newId=>{
           ctl.signal.throwIfAborted();
+          if(finished||this.closed||this.#turn!==ticket||this.protectedMember||this.engine!=='codex')return;
           this.remember(newId);
           this.log('thread_forked');
           branched=true;

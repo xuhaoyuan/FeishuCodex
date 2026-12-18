@@ -52,7 +52,7 @@ test('a partial, wrong, or overbroad WeChat member configuration never becomes a
   const other=account('second');
   const bind=(override={},id=cfg.memberID)=>bindAgent({...cfg,...override},'wechat',base,id);
   for(const changes of [{memberID:undefined},{memberAccess:undefined},{memberAccess:'admin'},
-    {engine:'antigravity'},{memberAccessAt:1},{projects:[other.personal]},
+    {engine:'unknown'},{memberEngineAt:null},{memberEngineAt:1},{memberEngineAt:Date.now()+60000},{memberAccessAt:1},{projects:[other.personal]},
     {projects:[personal,work]},{projects:[work,personal],memberAccess:'owner'}])
     await assert.rejects(bind(changes));
   await assert.rejects(bind({},key()));

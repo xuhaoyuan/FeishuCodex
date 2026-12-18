@@ -170,6 +170,13 @@ struct SetupTests {
                 precondition(prompt.contains(key), "WeChat setup prompt lacks \(key)")
             }
             checkPrivate(prompt)
+            let memberPrompt = Setup.memberPrompt(for: e)
+            checkPrivate(memberPrompt)
+            for key in ["微信成员", "签名", "Node.js", e.title + " CLI", "只核验依赖", "保留主账号", "权限"] {
+                precondition(memberPrompt.contains(key), "Incomplete member setup prompt")
+            }
+            precondition(!memberPrompt.contains(e == .codex ? "Antigravity":"Codex"))
+            precondition(!memberPrompt.contains("--wechat-setup") && !memberPrompt.contains("\n"))
             let wp=WeChatProfile(key:UUID(),ownerLabel:loginWX.ownerSuffix,engine:e,node:report.node,
                 bin:e == .codex ? report.codex:"/opt/fixture/bin/agy",enabled:true,expired:false,
                 projects:[Project(name:"飞书工作区",cwd:project.cwd)])
@@ -276,7 +283,7 @@ struct SetupTests {
         }
         m.wx.report = nil
         m.wx.copied = false
-
+        memberEngineControls()
         for key in ["按需审批","运行命令","修改或删除工作区文件","超出沙箱权限","申请批准"] {
             precondition(Engine.codex.connectionHint.contains(key))
         }
@@ -411,4 +418,33 @@ struct SetupTests {
         print("PASS · WeChat identity, credential isolation, channel visibility, navigation, project receipts, \(windows) app layouts, menu panel, 14 channel actions and review indicator")
         print("PASS · \(count) setup reports, 6 private pasteboard checks, \(layouts) SetupCard layouts")
     }
+    // Only render and measure synthetic bindings. Never submit a switch or contact a CLI.
+    private static func memberEngineControls() {
+        let m = Model()
+        var layouts = 0
+        for engine in Engine.allCases {
+            precondition(engine.memberHint.contains(engine.title))
+            precondition(engine.memberHint.contains("额度"))
+            for access: MemberAccess in [.private, .shared, .owner] {
+                let id = UUID()
+                let name = String(repeating: "家", count: 32)
+                let workspace = WeChatMembers.workspace(id, name: String(repeating: "图", count: 48))
+                let profile = WeChatProfile(key: UUID(), ownerLabel: "1234", engine: engine, node: "/test/node",
+                    bin: "/test/agent", enabled: false, expired: false, projects: [workspace],
+                    memberID: id, memberName: name, memberWorkspaceName: workspace.name, memberAccess: access)
+                let member = WeChatModel(memberID: id, memberName: name, restored: profile)
+                m.members = [member]
+                let chooser = NSHostingController(rootView: WeChatEngineChooser(m: m, account: member))
+                let size = chooser.sizeThatFits(in: CGSize(width: 328, height: 555))
+                precondition(size.width <= 329 && size.height > 0 && size.height <= 330, "Engine popover too large: \(size)")
+                let controls = NSHostingController(rootView: WeChatAccountLinks(m: m, account: member))
+                let row = controls.sizeThatFits(in: CGSize(width: 680, height: 110))
+                precondition(row.width <= 681 && row.height > 0 && row.height <= 62, "Account controls overflow: \(row)")
+                precondition(member.actual == engine && !member.enabled && member.profile?.memberAccess == access)
+                layouts += 1
+            }
+        }
+        print("PASS · \(layouts) WeChat engine pickers and account cards, engine-specific setup instructions")
+    }
+
 }

@@ -17,15 +17,17 @@ export async function bindAgent(cfg, channel, base, expected=process.env.AGENTLI
   if (engine !== 'codex' && engine !== 'antigravity') throw Error('invalid_binding');
   const bin = channel === 'wechat' ? cfg.bin : engine === 'codex' ? cfg.codex : cfg.agy;
   if (typeof bin !== 'string' || !isAbsolute(bin) || /[\0\r\n]/.test(bin)) throw Error('invalid_agent_path');
-  if(channel==='wechat'&&(expected!==undefined || 'memberID' in cfg || 'memberAccess' in cfg || 'memberAccessAt' in cfg)){
+  let member;
+  if(channel==='wechat'&&(expected!==undefined || ['memberID','memberAccess','memberAccessAt','memberEngineAt'].some(k=>k in cfg))){
     const {MemberAgent,memberPolicy}=await import('./member.mjs');
-    const member=memberPolicy(cfg,base,expected);
-    const agent=member.access==='owner'?new Codex({bin,channel}):
-      new MemberAgent({bin,base,policy:member,safeText,history:storeState(resolve(base,'member-history.json'))});
-    return {engine,member,agent};
+    member=memberPolicy(cfg,base,expected);
+    if(member.access!=='owner'){
+      const file=engine==='codex'?'member-history.json':'member-antigravity-history.json';
+      return {engine,member,agent:new MemberAgent({bin,base,policy:member,safeText,history:storeState(resolve(base,file))})};
+    }
   }
   const Adapter = engine === 'codex' ? Codex : (await import('./antigravity.mjs')).Antigravity;
-  return { engine, agent: new Adapter({ bin, channel }) };
+  return { engine, ...(member?{member}:{}), agent: new Adapter({ bin, channel }) };
 }
 
 // Publish a non-empty directory by rename. A process which dies before the

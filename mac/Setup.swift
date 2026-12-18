@@ -20,6 +20,10 @@ enum Setup {
     static func wechatPrompt(for engine: Engine) -> String {
         instruction(channel: .wechat, engine: engine)
     }
+    static func memberPrompt(for engine: Engine) -> String {
+        "请在这台 Mac 上为 AgentLink 的微信成员准备 " + engine.title + " CLI。先校验 AgentLink.app 的签名完整性，再按包内 Contents/Resources/AI-SETUP.md 的微信成员说明检查 Node.js 和 " +
+        engine.title + " CLI，缺失时从官方来源协助安装。登录由我确认，不输出凭据。保留主账号和成员的绑定、智能体、工作区及权限。只核验依赖，扫码和切换由我在 App 内完成。"
+    }
     static let ticket = file("setup-request.json")
     struct Request: Codable { let requestedAt: Int64; let engine:Engine?; var wechat:Bool? }
     static func claim() -> Request? {

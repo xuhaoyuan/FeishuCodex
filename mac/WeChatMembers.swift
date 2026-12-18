@@ -100,7 +100,7 @@ enum WeChatMembers {
         let url=location(id)
         guard safeDirectory(directory(id)),canonical(url.path),
               var p=decode(url,WeChatProfile.self),p.memberID==id,p.memberAccess != nil,
-              validName(p.memberName ?? ""),p.engine == .codex else {return nil}
+              validName(p.memberName ?? "") else {return nil}
         if UserDefaults.standard.bool(forKey:recoveryKey(id)) {
             p.enabled=false
             p.memberAccess = .private
@@ -134,6 +134,7 @@ enum WeChatMembers {
     let id = UUID()
     @Published var name = ""
     @Published var workspaceName = ""
+    @Published var engine: Engine?
     @Published private(set) var issue = ""
     @Published private(set) var draft: WeChatModel?
 
@@ -144,6 +145,7 @@ enum WeChatMembers {
 
     @discardableResult func prepare(in m: Model) -> WeChatModel? {
         guard m.memberSetup === self, draft == nil, !m.terminating else { return nil }
+        guard let engine else { issue = "请先选择 Codex 或 Antigravity。"; return nil }
         let clean = workspaceName.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = clean.isEmpty ? suggestedName : clean
         if let problem = m.memberNameIssue(cleanName, workspace: title) {
@@ -152,7 +154,8 @@ enum WeChatMembers {
         }
         issue = ""
         let candidate = WeChatModel(memberID: UUID(), memberName: cleanName, workspaceName: title)
-        candidate.paths = m.wx.paths
+        candidate.engine = engine
+        candidate.paths = m.wx.savedPaths
         draft = candidate
         return candidate
     }
@@ -160,8 +163,8 @@ enum WeChatMembers {
     func check(in m: Model) {
         guard m.memberSetup === self, !m.terminating, !m.isBindingWeChat else { return }
         guard m.wx.bound else { issue = "请先绑定微信主账号。"; return }
-        let account = draft ?? prepare(in: m)
-        account?.check(.pair, projects: m.projects)
+        guard let account = draft ?? prepare(in: m), account.engine == engine else { return }
+        account.check(.pair, projects: m.projects)
     }
 
     func back() {
@@ -219,7 +222,22 @@ enum WeChatMembers {
     }
     func observeMembers(){
         memberObservers=members.map { member in
-            member.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+            member.weChatDefaults={ [weak wx] in wx?.bound==true ? wx?.savedPaths:nil }
+            return member.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+        }
+    }
+    func canSwitchMemberEngine(_ member:WeChatModel)->Bool {
+        guard let id=member.memberID,let p=member.profile,p.memberID==id,p.memberAccess != nil,
+              members.contains(where:{$0===member}),
+              !weChatAccounts.contains(where:{$0 !== member && $0.profile?.key==p.key}) else {return false}
+        return !terminating && !weChatPairing && !isBindingWeChat && !member.locked &&
+            !member.busy && !isSelecting(.wechat,member:member)
+    }
+    @discardableResult func switchMemberEngine(_ member:WeChatModel,to engine:Engine)->Bool {
+        guard canSwitchMemberEngine(member),member.actual != engine else {return false}
+        return member.switchEngine(to:engine) { [weak self,weak member] in
+            guard let self,let member,self.canSwitchMemberEngine(member) else {return nil}
+            return self.projects
         }
     }
     private func workspaceNameIssue(_ name:String,excluding:WeChatModel?=nil)->String? {
@@ -260,7 +278,7 @@ enum WeChatMembers {
     }
     private func canBind(_ account:WeChatModel)->Bool {
         if let setup=memberSetup {
-            guard wx.bound,setup.draft===account,!account.bound,let id=account.memberID,
+            guard wx.bound,setup.draft===account,setup.engine==account.engine,!account.bound,let id=account.memberID,
                   !members.contains(where:{$0.memberID==id}),let workspace=account.memberWorkspace else {return false}
             return memberNameIssue(account.memberName,workspace:workspace.name)==nil
         }

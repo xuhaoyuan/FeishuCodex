@@ -292,6 +292,7 @@ private struct WeChatLoginAPI {
 @MainActor struct WeChatLoginView: View {
     var memberName: String? = nil
     var workspaceName: String? = nil
+    var engine: Engine = .codex
     var sharing = false
     var ownerAccess = false
     let onSuccess: (WeChatCredential) -> Void
@@ -305,8 +306,10 @@ private struct WeChatLoginAPI {
             Text(memberName.map { "为「" + $0 + "」绑定微信" } ?? "连接主账号微信")
                 .font(.title2.bold()).lineLimit(2)
             if let workspaceName {
-                Label(workspaceName,systemImage:"folder")
-                    .font(.headline).foregroundStyle(.secondary).lineLimit(2)
+                HStack(spacing: 12) {
+                    Label(engine.title, systemImage: "cpu").fixedSize()
+                    Label(workspaceName, systemImage: "folder").lineLimit(2)
+                }.font(.headline).foregroundStyle(.secondary)
             }
             content.frame(maxWidth: .infinity, minHeight: 242)
             Text("在手机微信「我 → 设置 → 插件」中查看或管理微信 ClawBot。")
@@ -402,7 +405,7 @@ private struct WeChatLoginAPI {
         guard memberName != nil else {
             return "主账号可使用本机项目清单，智能体可执行命令和修改文件。家人请从「微信成员」单独添加。"
         }
-        let login = "成员使用这台 Mac 的 Codex 登录和额度。"
+        let login = "成员使用这台 Mac 的 " + engine.title + " 登录和额度。"
         if ownerAccess { return login + "已授予主账号权限，可执行命令、修改本机文件，也可能访问工作区外的文件。" }
         if sharing { return login + "已开放全部现有及新增工作区，成员可查看、修改或删除所选目录中的文件。" }
         return login + "仅开放成员的专属工作区。"

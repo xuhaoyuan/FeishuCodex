@@ -37,7 +37,17 @@ struct Doctor {
         let apps: [App]
     }
 
-    static func inspect(node: String, codex: String, lark: String, verify: Bool, agy:String="", engine:Engine = .codex, requireFeishu:Bool=true) -> Report {
+    static func memberProtectionIssue(_ usage:String,sandboxAvailable:Bool)->String? {
+        guard sandboxAvailable else {return "此 Mac 缺少 sandbox-exec，无法启用受保护的 Antigravity 成员。"}
+        let flags=Set(usage.split(whereSeparator: \.isWhitespace))
+        guard flags.contains("--gemini-dir"),flags.contains("--include-default-customizations") else {
+            return "此版本的 Antigravity CLI 不支持隔离成员设置，请更新 CLI。"
+        }
+        return nil
+    }
+
+    static func inspect(node: String, codex: String, lark: String, verify: Bool, agy:String="", engine:Engine = .codex,
+                        requireFeishu:Bool=true,protectedMember:Bool=false) -> Report {
         var result = Report()
         result.engine=engine
         let dirs = lookupDirectories()
@@ -81,10 +91,14 @@ struct Doctor {
             let usage=runner.text(result.agy, ["acp","--help"]).lowercased()
             if !usage.contains("agy acp") || !usage.contains("--sandbox") || !usage.contains("--disable-telemetry") {
                 result.issues.append("当前 agy 缺少所需的 ACP 或沙箱选项，请更新 Antigravity CLI 并检查路径。")
+            } else if protectedMember,let problem=memberProtectionIssue(usage,
+                        sandboxAvailable:FileManager.default.isExecutableFile(atPath:"/usr/bin/sandbox-exec")) {
+                result.issues.append(problem)
             } else if runner.output(result.agy, ["login","--status"], timeout:10, includeError:false) != nil {
                 result.agyReady=true
             } else {
-                result.issues.append("未确认 Antigravity CLI 登录，请点「登录」或在终端运行 agy login。")
+                result.issues.append(requireFeishu ? "未确认 Antigravity CLI 登录，请点「登录」或在终端运行 agy login。" :
+                    "未确认 Antigravity CLI 登录，请在终端运行 agy login 后重试。")
             }
         }
         if engine == .codex && !result.codex.isEmpty {

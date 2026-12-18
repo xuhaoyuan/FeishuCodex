@@ -302,7 +302,8 @@ func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
             return
         }
         if damagedConfig {issue="现有配置无法读取。请先核对数据目录中的 settings.json。";return}
-        check(activate:config?.enabled==true)
+        // New installs inspect only the engine explicitly chosen when adding a user.
+        if let config {check(activate:config.enabled==true)}
     }
     func tick(){
         for account in weChatAccounts {account.tick()}

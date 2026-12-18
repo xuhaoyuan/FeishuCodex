@@ -1,6 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
+import {randomUUID} from 'node:crypto';
 import {lstatSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,realpathSync,rmSync,symlinkSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -122,13 +123,24 @@ async function simulatedWorker(quoted){
   await import(pathToFileURL(process.argv[1]));
 }
 
-for(const quoted of [true,false])test('isolated worker handles '+(quoted?'quoted approval':'fallback code')+' and result, persists clean state, exits 23 on expiry',t=>{
-  const {config,base,locks}=fixture(t,quoted?'offer-auto-expect-auto':'demo'),home=join(base,'wx');
+for(const [quoted,member] of [[true,false],[false,false],[true,true]])
+test((member?'full-access member':'primary')+' worker handles '+(quoted?'quoted approval':'fallback code')+' and result, persists clean state, exits 23 on expiry',t=>{
+  const {config,base,locks,cwd}=fixture(t,quoted?'offer-auto-expect-auto':'demo');
+  const home=member?join(cwd,'wechat',randomUUID().toUpperCase()):join(base,'wx');
+  if(member){
+    config.memberID=randomUUID().toUpperCase();
+    config.memberAccess='owner';
+    config.memberAccessAt=config.boundAt;
+    config.memberEngineAt=config.boundAt+1000;
+    config.projects=[{name:'Member',cwd:join(cwd,'wechat','members',config.memberID,'workspace')}];
+    mkdirSync(config.projects[0].cwd,{recursive:true,mode:0o700});
+  }
   const program=fileURLToPath(new URL('./wechat-main.mjs',import.meta.url));
   const result=spawnSync(process.execPath,['--input-type=module','-e',
     'await ('+simulatedWorker.toString()+')('+quoted+')',program],{
     cwd:base,input:JSON.stringify(config)+'\n',timeout:8000,encoding:'utf8',
     env:{PATH:process.env.PATH,HOME:base,AGENTLINK_WECHAT_HOME:home,
+      ...(member?{AGENTLINK_MEMBER_ID:config.memberID}:{}),
       AGENTLINK_LOCK_DIR:locks,FEISHU_CODEX_PARENT:String(process.pid)},
   });
   assert.equal(result.status,23,result.stderr||String(result.error));
@@ -142,6 +154,7 @@ for(const quoted of [true,false])test('isolated worker handles '+(quoted?'quoted
   assert.match(data('service.log'),/wechat_connected.*approval_requested.*approval_granted.*result_delivered.*wechat_expired/s);
   assert.deepEqual(readdirSync(locks),[]);
   assert.equal(JSON.parse(data('state.json')).channelThreads.wechat.antigravity[config.projects[0].cwd],'new');
+  if(member)assert.deepEqual(JSON.parse(data('state.json')).agentLinkGroups.WechatAntigravity[config.projects[0].cwd],['new']);
   assert.equal(JSON.parse(data('cursor.json')).get_updates_buf,'next');
   // Include the new inbox cache in the credential and approval-code check.
   const persisted=readdirSync(home,{recursive:true}).map(name=>{

@@ -112,7 +112,7 @@ test('WeChat refreshes native typing at five seconds without generating canned u
   assert.equal(start.ilink_user_id,owner);
   assert.equal(start.typing_ticket,config.typing_ticket);
   assert.equal(start.context_token,undefined);
-  assert.equal(start.base_info.bot_agent,'AgentLink/1.11.1');
+  assert.equal(start.base_info.bot_agent,'AgentLink/1.12.0');
   const before=Date.now();
   await until(()=>h.statuses().length===2,6500);
   assert.ok(Date.now()-before>=4500);

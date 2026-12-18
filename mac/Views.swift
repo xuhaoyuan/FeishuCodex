@@ -136,14 +136,16 @@ struct WindowRoot:View {
         }.background(Color(nsColor:.windowBackgroundColor))
         .frame(minWidth:760,idealWidth:798,minHeight:555,idealHeight:577)
     }
-    private var accountPage:Bool {channel == .wechat && m.detail != .connection}
+    private var accountPage:Bool {channel == .wechat && (m.detail != .connection || m.weChatRoute != nil)}
 
     @ViewBuilder private func page(_ c:Channel)->some View {
         if c == .wechat {
-            if m.detail == .connection {
+            if m.detail == .connection && m.weChatRoute == nil {
                 WeChatPane(m:m)
             } else if let account=m.routedWeChatAccount {
-                if m.detail == .workspace {
+                if m.detail == .connection {
+                    MemberSettings(m:m,member:account)
+                } else if m.detail == .workspace {
                     ProjectsPane(m:m,channel:c,member:account.memberID == nil ? nil:account)
                 } else {
                     ChannelActivity(m:m,channel:c,member:account)
@@ -151,7 +153,7 @@ struct WindowRoot:View {
             } else {
                 VStack(spacing:12) {
                     Text("微信绑定已变化，请重新选择账号。").foregroundStyle(.secondary)
-                    Button("返回微信设置"){m.backFromPage()}
+                    Button(m.weChatRoute?.fromUserList == true ? "返回首页":"返回微信设置"){m.backFromPage()}
                 }
             }
         } else {
@@ -187,7 +189,7 @@ struct WindowRoot:View {
                 Button {
                     if c == .wechat {m.wx.check(projects:m.projects)}else{m.check()}
                 } label:{
-                    Label(c == .wechat ? "检查微信环境":"检查飞书连接",systemImage:"arrow.clockwise")
+                    Label(c == .wechat ? (!m.members.isEmpty ? "检查主账号环境":"检查微信环境"):"检查飞书连接",systemImage:"arrow.clockwise")
                 }.buttonStyle(.bordered).controlSize(.large)
                     .disabled(c == .wechat ? m.wx.locked || m.wx.busy || m.weChatPairing || m.isBindingWeChat:m.isLocked || m.busy)
             }
@@ -209,152 +211,226 @@ struct WindowRoot:View {
                 .labelStyle(.titleAndIcon).font(.system(size:14,weight:.medium))
                 .frame(minWidth:48,minHeight:20)
         }.buttonStyle(.bordered).controlSize(.large)
-            .keyboardShortcut("[",modifiers:.command).help(accountPage ? "返回微信设置":"返回首页")
+            .keyboardShortcut("[",modifiers:.command).help(accountPage && m.detail != .connection ? "返回账号设置":"返回首页")
     }
 }
 
-struct Dashboard:View {
-    @ObservedObject var m:Model
-    @State private var adding=false
-    var body:some View {
-        VStack(spacing:0) {
-            HStack(spacing:11){
-                Image(nsImage:NSApp.applicationIconImage).resizable().frame(width:39,height:39)
-                Text("AgentLink").font(.system(size:21,weight:.bold,design:.rounded))
-                Spacer()
-                if !m.shownChannels.isEmpty {
-                    Button{adding=true}label:{Label("添加渠道",systemImage:"plus")}
-                        .disabled(m.hiddenChannels.isEmpty)
-                        .help(m.hiddenChannels.isEmpty ? "支持的渠道均已启用":"添加或恢复渠道")
-                        .popover(isPresented:$adding,arrowEdge:.bottom) {
-                            VStack(alignment:.leading,spacing:8){
-                                Text("添加渠道").font(.headline).padding(.horizontal,10).padding(.vertical,6)
-                                ForEach(m.hiddenChannels){c in
-                                    AddChannelRow(m:m,channel:c,close:{adding=false})
-                                }
-                            }.padding(10).frame(width:330)
-                        }
+struct Dashboard: View {
+    @ObservedObject var m: Model
+    @State private var adding = false
+    @State private var engine: Engine?
+    private var online: Int { (m.workerOnline ? 1 : 0) + m.dashboardWeChat.filter(\.online).count }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 38, height: 38)
+                Text("AgentLink").font(.system(size: 20, weight: .bold, design: .rounded))
+                if m.dashboardCount > 0 {
+                    Text("\(online) / \(m.dashboardCount) 在线")
+                        .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
                 }
-                Button{m.navigate(4)}label:{Image(systemName:"gearshape").font(.system(size:17)).frame(width:29,height:29)}
-                    .buttonStyle(.plain).help("全局设置").accessibilityLabel("全局设置")
-            }.padding(.horizontal,26).padding(.top,6).padding(.bottom,18)
+                Spacer()
+                Button { m.navigate(4) } label: {
+                    Image(systemName: "gearshape").font(.system(size: 17)).frame(width: 29, height: 29)
+                }.buttonStyle(.plain).help("全局设置").accessibilityLabel("全局设置")
+                Button {
+                    engine = nil
+                    adding = true
+                } label: {
+                    Label("添加用户", systemImage: "plus")
+                }.buttonStyle(.borderedProminent).controlSize(.large)
+                    .keyboardShortcut("n", modifiers: .command)
+                    .popover(isPresented: $adding, arrowEdge: .bottom) {
+                        AddUserMenu(m: m, engine: $engine) { adding = false }
+                    }
+            }.padding(.horizontal, 26).padding(.top, 6).padding(.bottom, 16)
             Divider()
-            ScrollView {
-                if m.shownChannels.isEmpty {
-                    VStack(spacing:20){
-                        VStack(spacing:7){
-                            Text("添加渠道").font(.title.bold())
-                            Text("选择渠道和智能体，再把配置指令复制给这台 Mac 上的 AI。").foregroundStyle(.secondary)
-                        }
+            if !m.memberIssue.isEmpty {
+                HStack(spacing: 10) {
+                    Label(m.memberIssue, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                    Spacer()
+                    Button("检查微信设置") { m.navigate(Channel.wechat.id) }
+                }.font(.callout).padding(.horizontal, 26).padding(.top, 14)
+            }
+            if m.dashboardCount == 0 {
+                VStack(spacing: 9) {
+                    Image(systemName: "person.crop.circle.badge.plus").font(.system(size: 34, weight: .light))
+                        .foregroundStyle(.secondary).padding(.bottom, 4)
+                    Text("还没有用户").font(.title3.weight(.semibold))
+                    Text("点右上角「添加用户」，选择智能体并绑定飞书或微信。")
+                        .foregroundStyle(.secondary)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    VStack(spacing: 10) {
+                        UserColumns(identity: Text("用户"), engine: Text("智能体"),
+                                    workspace: Text("当前工作区"), status: Text("状态"))
+                            .font(.callout.weight(.medium)).foregroundStyle(.secondary)
                         Panel {
-                            VStack(spacing:4){
-                                ForEach(m.hiddenChannels){ c in
-                                    AddChannelRow(m:m,channel:c,close:{})
-                                    if c != m.hiddenChannels.last {Divider().padding(.leading,54)}
+                            VStack(spacing: 0) {
+                                if m.config != nil { UserRow(m: m, account: nil) }
+                                ForEach(m.dashboardWeChat, id: \.memberID) { account in
+                                    if m.config != nil || account !== m.dashboardWeChat.first {
+                                        Divider().padding(.horizontal, 18)
+                                    }
+                                    UserRow(m: m, account: account)
                                 }
-                            }.padding(10).frame(width:430)
+                            }.padding(.vertical, 3)
                         }
-                    }.frame(maxWidth:.infinity).padding(.top,62)
-                }else{
-                    VStack(spacing:18){
-                        ForEach(m.shownChannels){c in
-                            ChannelCard(m:m,channel:c)
-                        }
-                    }.padding(.horizontal,28).padding(.vertical,24)
+                    }.padding(.horizontal, 24).padding(.vertical, 22)
                 }
             }
+        }
+        .sheet(item: $m.memberSetup) { setup in
+            AddMemberSheet(m: m, setup: setup)
         }
     }
 }
 
-struct AddChannelRow:View {
-    @ObservedObject var m:Model
-    let channel:Channel
-    let close:()->Void
-    @State private var hover=false
-    var body:some View {
-        Button{
+struct AddUserMenu: View {
+    @ObservedObject var m: Model
+    @Binding var engine: Engine?
+    let close: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("选择智能体").font(.headline)
+            EnginePicker(selection: $engine)
+            Divider()
+            Text("添加用户").font(.headline)
+            option(.feishu, hint: m.config == nil ? "绑定本人的飞书机器人" : "已绑定", channel: .feishu)
+            if m.addWeChatTarget == .member {
+                option(.member, hint: "独立扫码，默认仅使用专属工作区", channel: .wechat)
+            } else {
+                option(.primary, hint: "绑定后可继续添加微信成员", channel: .wechat)
+            }
+        }.padding(18).frame(width: 350)
+    }
+
+    private func option(_ target: AddUserTarget, hint: String, channel: Channel) -> some View {
+        Button {
+            guard engine != nil, m.canAddUser(target) else { return }
             close()
-            m.navigate(channel.id)
-        }label:{
-            HStack(spacing:12){
-                Mark(icon:channel.symbol,tint:channel.tint,size:38)
-                VStack(alignment:.leading,spacing:4){
-                    Text(channel.title).font(.headline)
-                    Text(m.configured(channel) ? "已暂停，进入设置恢复连接":
-                         channel == .wechat ? "AI 协助配置，手机扫码授权":"AI 协助配置，绑定本人机器人")
-                        .font(.callout).foregroundStyle(.secondary)
+            m.addUser(target, engine: engine)
+        } label: {
+            HStack(spacing: 11) {
+                Mark(icon: channel.symbol, tint: channel.tint, size: 34)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(target.title).fontWeight(.medium)
+                    Text(hint).font(.callout).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Image(systemName:"chevron.right").foregroundStyle(.secondary)
-            }.padding(10).background(Color.primary.opacity(hover ? 0.055:0),in:RoundedRectangle(cornerRadius:9))
-                .contentShape(Rectangle())
-        }.buttonStyle(.plain).onHover{hover=$0}
+                Image(systemName: target == .feishu && m.config != nil ? "checkmark" : "chevron.right")
+                    .font(.callout.weight(.semibold)).foregroundStyle(.secondary)
+            }.padding(9).contentShape(Rectangle())
+                .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
+        }.buttonStyle(.plain).disabled(engine == nil || !m.canAddUser(target))
+            .accessibilityLabel(target.title).accessibilityHint(hint)
     }
 }
 
-struct ChannelCard:View {
-    @ObservedObject var m:Model
-    let channel:Channel
-    @State private var hover=false
-    var body:some View {
-        let tone=m.channelTone(channel)
-        let tint=channel.tint
-        let status=m.channelLabel(channel)
-        let failure=m.channelProblem(channel)
-        let showMembers=channel == .wechat && !m.members.isEmpty
-        Button{m.navigate(channel.id)}label:{
-            VStack(alignment:.leading,spacing:0){
-                HStack(spacing:13){
-                    Mark(icon:channel.symbol,tint:tint,size:44)
-                    Text(channel.title).font(.system(size:19,weight:.semibold))
-                    HStack(spacing:6){
-                        Circle().fill(tone).frame(width:7,height:7)
-                        Text(showMembers ? "主账号 "+status : status).font(.system(size:12,weight:.medium))
-                    }.foregroundColor(tone).padding(.vertical,5).padding(.horizontal,10)
-                        .background(tone.opacity(0.10),in:Capsule())
-                    if showMembers {
-                        Label(m.memberPresence,systemImage:"person.2.fill").font(.callout.monospacedDigit())
-                            .foregroundStyle(.secondary).fixedSize()
-                    }
-                    Spacer()
-                    if !failure.isEmpty {
-                        Label(failure,systemImage:"exclamationmark.triangle").foregroundStyle(.orange)
-                            .font(.callout).lineLimit(1).help(failure)
-                    }
-                    Image(systemName:"chevron.right").font(.system(size:14,weight:.medium))
-                        .foregroundColor(hover ? tint:.secondary)
-                }
-                Divider().padding(.vertical,19)
-                HStack(spacing:24){
-                    cell("terminal","智能体",m.channelEngine(channel).title).frame(width:151)
-                    Divider().frame(height:32)
-                    cell("folder","当前工作区",m.projectTitle(channel)).frame(maxWidth:.infinity)
-                    Divider().frame(height:32)
-                    cell("bolt","当前任务",m.taskLabel(channel),
-                         warning:m.heartbeat(channel).activity=="approval").frame(width:140)
-                }
-            }.padding(.horizontal,25).padding(.vertical,23)
-            .frame(maxWidth:.infinity,alignment:.leading)
-            .background(Color(nsColor:.controlBackgroundColor))
-            .background(.regularMaterial)
-            .background(tint.opacity(0.045))
-            .overlay(LinearGradient(colors:[tint.opacity(hover ? 0.09:0.035),.clear],startPoint:.topLeading,endPoint:.bottomTrailing)
-                .allowsHitTesting(false))
-            .clipShape(RoundedRectangle(cornerRadius:17,style:.continuous))
-            .overlay(RoundedRectangle(cornerRadius:17,style:.continuous)
-                .strokeBorder(hover ? tint.opacity(0.45):Color.primary.opacity(0.095)))
-            .shadow(color:.black.opacity(hover ? 0.065:0.028),radius:6,x:0,y:3)
-            .contentShape(Rectangle())
-        }.buttonStyle(.plain).onHover{hover=$0}.animation(.easeInOut(duration:0.14),value:hover)
-            .help("查看"+channel.title+"的连接设置、工作区和最近活动")
+// One shared set of column widths keeps long names from shifting neighboring rows.
+private struct UserColumns<Identity: View, Agent: View, Workspace: View, Status: View>: View {
+    let identity: Identity
+    let engine: Agent
+    let workspace: Workspace
+    let status: Status
+    var body: some View {
+        HStack(spacing: 16) {
+            identity.frame(maxWidth: .infinity, alignment: .leading)
+            engine.frame(width: 106, alignment: .leading)
+            workspace.frame(maxWidth: .infinity, alignment: .leading)
+            status.frame(width: 104, alignment: .leading)
+            Color.clear.frame(width: 12, height: 1)
+        }.lineLimit(1).padding(.horizontal, 18)
     }
-    func cell(_ symbol:String,_ caption:String,_ value:String,warning:Bool=false)->some View {
-        VStack(alignment:.leading,spacing:8) {
-            Label(caption,systemImage:symbol).font(.system(size:12)).foregroundStyle(.secondary)
-            Text(value).font(.system(size:15,weight:.medium)).lineLimit(1).truncationMode(.middle)
-                .foregroundColor(warning ? .orange:.primary).help(value)
-        }.frame(maxWidth:.infinity,alignment:.leading)
+}
+
+private struct UserRow: View {
+    @ObservedObject var m: Model
+    let account: WeChatModel?
+    @State private var hover = false
+    private var channel: Channel { account == nil ? .feishu : .wechat }
+    private var member: WeChatModel? { account?.memberID == nil ? nil : account }
+    private var name: String {
+        if let account { return account.memberID == nil ? "微信主账号" : account.memberName }
+        return m.report.owner == m.config?.owner && !m.report.name.isEmpty ? m.report.name : "飞书账号"
+    }
+    private var caption: String {
+        if let account {
+            return "微信 · 尾号 " + (account.profile?.ownerLabel ?? "—")
+        }
+        return "飞书 · 本人"
+    }
+    private var workspace: String {
+        if let project = m.currentProject(channel, member: member) { return project.title }
+        if let list = m.projectList(channel, member: member), list.count == 1 { return list[0].title }
+        return (account?.online ?? m.workerOnline) ? "正在读取" : "—"
+    }
+    private var problem: String { account?.problem ?? m.problem }
+    private var status: String {
+        if let account {
+            if account.checking { return "检查中" }
+            return account.label
+        }
+        if m.busy { return m.activity }
+        if !m.enabled && m.config?.enabled == false && m.issue.isEmpty { return "已暂停" }
+        return m.channelLabel(.feishu)
+    }
+    private var tone: Color {
+        if !problem.isEmpty || (account?.health ?? m.health).activity == "approval" { return .orange }
+        if account?.busy ?? m.busy { return .blue }
+        return (account?.online ?? m.workerOnline) ? .weChatStatus : .secondary
+    }
+    private var identity: some View {
+        HStack(spacing: 11) {
+            if let member {
+                Text(String(member.memberName.prefix(1))).font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(Color.weChatStatus).frame(width: 38, height: 38)
+                    .background(teal.opacity(0.11), in: Circle())
+            } else {
+                Mark(icon: channel.symbol, tint: channel.tint, size: 38)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(name).font(.system(size: 14, weight: .semibold)).truncationMode(.middle)
+                Text(caption).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+            }
+        }.help(name + " · " + caption)
+    }
+    private var folder: some View {
+        HStack(spacing: 7) {
+            if let member {
+                Image(systemName: member.ownerAccess ? "exclamationmark.shield" : member.sharing ? "folder" : "lock.shield")
+                    .foregroundColor(member.ownerAccess ? .orange : .secondary)
+                    .help(member.ownerAccess ? "主账号权限" : member.sharing ? "全部工作区" : "仅专属工作区")
+            }
+            Text(workspace).truncationMode(.middle).help(workspace)
+        }
+    }
+    private var state: some View {
+        HStack(spacing: 7) {
+            if problem.isEmpty {
+                Circle().fill(tone).frame(width: 7, height: 7)
+            } else {
+                Image(systemName: "exclamationmark.triangle")
+            }
+            Text(status).font(.callout.weight(.medium))
+        }.foregroundColor(tone).help(problem.isEmpty ? status : problem)
+    }
+    var body: some View {
+        Button { m.navigate(channel.id, account: member) } label: {
+            UserColumns(identity: identity, engine: Text((account?.actual ?? m.activeEngine).title),
+                        workspace: folder, status: state)
+                .frame(minHeight: 74)
+                .overlay(alignment: .trailing) {
+                    Image(systemName: "chevron.right").font(.callout.bold()).foregroundColor(hover ? .accentColor : .secondary)
+                        .padding(.trailing, 18)
+                }
+                .background(Color.accentColor.opacity(hover ? 0.07 : 0), in: RoundedRectangle(cornerRadius: 10))
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).onHover { hover = $0 }
+            .accessibilityLabel(name + "的设置").accessibilityValue(caption + "，" + status)
     }
 }
 
@@ -527,7 +603,7 @@ struct ProjectsPane:View{
                 Panel {
                     VStack(alignment:.leading,spacing:9) {
                         Label("仅使用专属工作区", systemImage:"lock").font(.headline)
-                        Text("这位成员只能在上面的目录里处理文件。若要共享项目，请返回微信设置，在这位成员下开启「开放其他工作区」。")
+                        Text("这位成员只能在上面的目录里处理文件。若要共享项目，请返回微信设置，点这位成员的「仅专属工作区」，再开启「开放其他工作区」。")
                             .font(.callout).foregroundStyle(.secondary).lineSpacing(2)
                             .fixedSize(horizontal:false,vertical:true)
                     }.frame(maxWidth:.infinity,alignment:.leading).padding(17)
@@ -646,7 +722,7 @@ struct QuickPanel:View {
             SleepPreference(control:m.sleepControl,compact:true)
             Divider()
             HStack(spacing:12) {
-                Button(m.shownChannels.isEmpty && paused.isEmpty ? "添加渠道":"打开主窗口"){open(0,.connection)}
+                Button(m.shownChannels.isEmpty && paused.isEmpty ? "添加用户":"打开主窗口"){open(0,.connection)}
                     .buttonStyle(.borderedProminent)
                 Spacer(minLength:0)
                 Button("检查更新…"){m.checkUpdates()}.buttonStyle(.plain).font(.callout).disabled(m.channelBusy || m.isLocked)
@@ -715,7 +791,7 @@ struct QuickChannel:View {
             }
             if let review {Divider();Text(review.text)}
         }label:{Text(m.channelEngine(channel).title)}
-        .fixedSize().disabled(locked).help("切换"+channel.title+"的智能体")
+        .fixedSize().disabled(locked).help("切换"+(wechat ? "微信主账号":channel.title)+"的智能体")
     }
     var body:some View {
         VStack(spacing:8){

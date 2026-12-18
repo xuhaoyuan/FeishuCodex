@@ -10,6 +10,18 @@ enum ChannelSection: String, CaseIterable, Identifiable {
 struct WeChatAccountRoute:Equatable {
     let memberID:UUID?
     let key:UUID
+    let fromUserList:Bool
+}
+
+enum AddUserTarget: Equatable {
+    case feishu, primary, member
+    var title: String {
+        switch self {
+        case .feishu: return "飞书"
+        case .primary: return "微信主账号"
+        case .member: return "微信成员"
+        }
+    }
 }
 
 enum Channel:Int, Identifiable, CaseIterable {
@@ -43,6 +55,8 @@ struct ProjectSelection:Encodable {
         var memberID:UUID?
         var access:MemberAccess?
         var accessAt:Int64?
+        var engine:Engine?
+        var engineAt:Int64?
         var appID:String?
     }
     let channel:Channel
@@ -54,6 +68,7 @@ struct ProjectSelection:Encodable {
     enum Result {case waiting,confirmed,rejected,unknown}
     func result(_ h:Health,now:Int64)->Result {
         guard pid==h.pid else{return .unknown}
+        if let engine=target?.engine,let reported=h.engine,reported != engine {return .unknown}
         if h.projectRequestAt==at {
             return h.projectRequestOK==true && h.projectIndex==index ? .confirmed:.rejected
         }
@@ -85,6 +100,39 @@ extension Model {
         selectionMessage=""
         if var c=config {c.projects=list;reconfigure(c)} else {projects=list;syncWeChatProjects()}
     }
+    // Dashboard includes paused and expired users, unlike the compact menu.
+    var dashboardWeChat:[WeChatModel] { weChatAccounts.filter(\.bound) }
+    var dashboardCount:Int { (config == nil ? 0:1) + dashboardWeChat.count }
+    var addWeChatTarget:AddUserTarget { wx.bound ? .member:.primary }
+    func canAddUser(_ target:AddUserTarget)->Bool {
+        guard tab==0,!terminating,!weChatPairing,!isBindingWeChat else {return false}
+        switch target {
+        case .feishu: return config==nil && !isLocked && !busy
+        case .primary: return !wx.bound && !wx.locked && !wx.busy
+        case .member: return wx.bound && !wx.locked
+        }
+    }
+    @discardableResult func addUser(_ target:AddUserTarget,engine selected:Engine?)->Bool {
+        guard let selected,canAddUser(target) else {return false}
+        switch target {
+        case .feishu:
+            engine=selected
+            copiedSetup=false
+            navigate(Channel.feishu.id)
+            check()
+        case .primary:
+            wx.engine=selected
+            wx.copied=false
+            wx.report=nil
+            navigate(Channel.wechat.id)
+            wx.check(projects:projects)
+        case .member:
+            let setup=MemberSetup()
+            setup.engine=selected
+            memberSetup=setup
+        }
+        return true
+    }
     var shownChannels:[Channel] {
         Channel.visible(feishu:config?.enabled==true || enabled, wechat:weChatEnabled, expired:weChatAccounts.contains{$0.expired} || !memberIssue.isEmpty)
     }
@@ -96,11 +144,13 @@ extension Model {
     func navigate(_ page:Int,section:ChannelSection = .connection,account:WeChatModel?=nil) {
         guard !weChatPairing,!isBindingWeChat else {return}
         var route:WeChatAccountRoute?
-        if page==Channel.wechat.id && section != .connection {
+        if page==Channel.wechat.id && (section != .connection || account?.memberID != nil) {
             let target=account ?? wx
             guard weChatAccounts.contains(where:{$0===target}) else {return}
             if let p=target.profile {
-                route=WeChatAccountRoute(memberID:target.memberID,key:p.key)
+                let direct = target.memberID != nil && (section == .connection ||
+                    (weChatRoute?.fromUserList == true && routedWeChatAccount === target))
+                route=WeChatAccountRoute(memberID:target.memberID,key:p.key,fromUserList:direct)
             } else if account != nil {return}
         }
         returnToMember=nil
@@ -111,6 +161,11 @@ extension Model {
     }
     func backFromPage() {
         if tab==Channel.wechat.id && detail != .connection {
+            if weChatRoute?.fromUserList == true {
+                if let account=routedWeChatAccount {navigate(Channel.wechat.id,account:account)}
+                else {navigate(0)}
+                return
+            }
             let previous=routedWeChatAccount?.memberID
             navigate(Channel.wechat.id)
             returnToMember=previous
@@ -149,7 +204,7 @@ extension Model {
                   !weChatAccounts.contains(where:{$0 !== member && $0.profile?.key==p.key}) else {return nil}
         }
         return .init(directory:p.directory,projects:p.projects,memberID:p.memberID,
-                     access:p.memberAccess,accessAt:p.memberAccessAt)
+                     access:p.memberAccess,accessAt:p.memberAccessAt,engine:p.engine,engineAt:p.memberEngineAt)
     }
     func projectList(_ c:Channel,member:WeChatModel?=nil)->[Project]? {
         projectTarget(c,member:member)?.projects
@@ -158,8 +213,10 @@ extension Model {
         member == nil ? projects:projectList(c,member:member) ?? []
     }
     func currentProject(_ c:Channel,member:WeChatModel?=nil)->Project? {
-        guard let list=projectList(c,member:member) else {return nil}
+        guard let target=projectTarget(c,member:member) else {return nil}
+        let list=target.projects
         let h=member?.health ?? heartbeat(c)
+        if let engine=target.engine,let reported=h.engine,reported != engine {return nil}
         if let idx=h.projectIndex,list.indices.contains(idx) {return list[idx]}
         return list.first{$0.matches(h.project)}
     }
@@ -193,6 +250,7 @@ extension Model {
     func projectRequest(_ p:Project,in c:Channel,member:WeChatModel?=nil,at:Int64)->ProjectSelection? {
         guard let target=projectTarget(c,member:member),let i=target.projects.firstIndex(of:p) else {return nil}
         let h=member?.health ?? heartbeat(c)
+        if let engine=target.engine,let reported=h.engine,reported != engine {return nil}
         guard h.pid>1 else {return nil}
         return ProjectSelection(channel:c,pid:h.pid,at:at,index:i,target:target)
     }
