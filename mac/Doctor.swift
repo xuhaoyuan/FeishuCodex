@@ -62,9 +62,9 @@ struct Doctor {
             apps.map { $0 + "/Codex.app/Contents/Resources/codex" } +
             dirs.map { $0 + "/codex" })
         result.agy = find(agy, candidates: dirs.map { $0 + "/agy" } +
-            [home.path + "/Library/Application Support/FeishuCodex/tools/agy"])
+            [store.path + "/tools/agy"])
         result.lark = find(AppLocation.larkPath(lark,bundlePath:Bundle.main.bundleURL.path), candidates:
-            [helpers + "/lark-cli", home.path + "/Library/Application Support/FeishuCodex/tools/node_modules/.bin/lark-cli"]
+            [helpers + "/lark-cli", store.path + "/tools/node_modules/.bin/lark-cli"]
             + dirs.map { $0 + "/lark-cli" })
 
         if result.node.isEmpty { result.issues.append("找不到 Node.js，请选择 20.3 或更高版本的 node 可执行文件。") }

@@ -68,7 +68,11 @@ import SwiftUI
         let legacy=try JSONEncoder().encode(owner)
         precondition(!String(decoding:legacy,as:UTF8.self).contains("member"))
         let original=try JSONDecoder().decode(WeChatProfile.self,from:legacy)
+        var fresh=original;fresh.welcome=true
+        let greeting=try JSONSerialization.jsonObject(with:fresh.bootData(personal)) as! [String:Any]
+        precondition(greeting["welcome"] as? Bool == true)
         let originalBody=try JSONSerialization.jsonObject(with:original.bootData(personal)) as! [String:Any]
+        precondition(originalBody["welcome"]==nil)
         precondition(originalBody["memberID"]==nil && originalBody["memberAccess"]==nil && originalBody["memberEngineAt"]==nil)
         var both=owner
         both.alternateBin="/test/agy"
@@ -236,7 +240,7 @@ import SwiftUI
     private static func memberDialog(_ model:Model,member:WeChatModel) {
         model.navigate(3)
         let before=model.members.map(\.memberID)
-        let setup=MemberSetup()
+        let setup=MemberSetup(inspect:{ selected,_ in available(selected) })
         model.memberSetup=setup
         precondition(model.weChatPairing && model.channelBusy && model.weChatLocked)
         model.navigate(4)
@@ -249,7 +253,8 @@ import SwiftUI
         checkSize()
         setup.name="小雨"
         precondition(setup.engine == nil && setup.prepare(in:model)==nil && !setup.issue.isEmpty)
-        setup.engine = .codex
+        setup.select(.codex,in:model)
+        wait { setup.ready }
         for (name,title) in [("  ",""),(member.memberName,"测试"),("小雨","１２３"),
                              ("小雨",model.projects[0].name),("小雨",member.memberWorkspace!.name)] {
             setup.name=name;setup.workspaceName=title
@@ -258,7 +263,10 @@ import SwiftUI
         checkSize()
         setup.name="  小雨  ";setup.workspaceName=" "
         precondition(setup.engine == .codex)
-        setup.engine = .antigravity
+        setup.select(.antigravity,in:model)
+        precondition(!setup.ready && setup.prepare(in:model)==nil)
+        checkSize()
+        wait { setup.ready }
         checkSize()
         let first=setup.prepare(in:model)!
         precondition(first.engine == .antigravity && first.actual == .antigravity)
@@ -266,10 +274,17 @@ import SwiftUI
         precondition(!first.bound && !first.sharing && !first.ownerAccess && !model.weChatAccounts.contains{$0===first})
         first.checking=true
         checkSize()
+        var revoked=available(.antigravity)
+        revoked.agyReady=false
+        revoked.issues=["当前版本不支持隔离成员设置"]
+        first.report=revoked
         setup.back()
+        checkSize()
+        precondition(!setup.ready && setup.prepare(in:model)==nil)
         precondition(setup.draft==nil && setup.cleanName=="小雨" && model.memberSetup===setup)
         precondition(setup.engine == .antigravity)
-        setup.engine = .codex
+        setup.select(.codex,in:model)
+        wait { setup.ready }
         setup.workspaceName=" 家庭相册 "
         let second=setup.prepare(in:model)!
         precondition(second.engine == .codex)
@@ -283,7 +298,81 @@ import SwiftUI
         setup.cancel(in:model)
         precondition(model.memberSetup==nil && !model.weChatPairing && setup.draft==nil)
         precondition(model.members.map(\.memberID)==before && setup.prepare(in:model)==nil)
+        preflight(model)
         print("PASS · WeChat member form, validation, back, retry layout, binding lock and cancellation")
+    }
+
+    private nonisolated static func available(_ selected:Engine)->Report {
+        var report=Report()
+        report.engine=selected
+        report.node="/fake/node"
+        report.nodeReady=true
+        if selected == .codex {report.codex="/fake/codex";report.codexReady=true}
+        else {report.agy="/fake/agy";report.agyReady=true}
+        return report
+    }
+
+    private static func wait(_ condition:()->Bool) {
+        let deadline=Date().addingTimeInterval(4)
+        while !condition() {
+            precondition(Date()<deadline,"Timed out waiting for member preflight")
+            RunLoop.current.run(until:Date().addingTimeInterval(0.015))
+        }
+    }
+
+    private static func preflight(_ model:Model) {
+        typealias Status=MemberSetup.Availability
+        for selected in Engine.allCases {
+            let good=available(selected)
+            precondition(Status.result(good,for:selected) == .ready)
+            var missing=good
+            missing.nodeReady=false
+            precondition(Status.result(missing,for:selected) != .ready)
+            missing=good;missing.codex="";missing.agy=""
+            precondition(Status.result(missing,for:selected) != .ready)
+            var loggedOut=good
+            loggedOut.agyReady=false;loggedOut.codexReady=false
+            precondition(Status.result(loggedOut,for:selected) != .ready)
+            var unsupported=good
+            unsupported.issues=["无法开启成员工作区保护"]
+            precondition(Status.result(unsupported,for:selected) != .ready)
+        }
+        // Only the first Codex check waits. Its success must never replace a
+        // newer failure, even after switching away and back to the same engine.
+        let once=DispatchSemaphore(value:1),started=DispatchSemaphore(value:0)
+        let finish=DispatchSemaphore(value:0),done=DispatchSemaphore(value:0)
+        let setup=MemberSetup(inspect:{ engine,_ in
+            precondition(!Thread.isMainThread)
+            if engine == .codex {
+                guard once.wait(timeout:.now()) == .success else {return Report()}
+                defer { once.signal() }
+                started.signal()
+                precondition(finish.wait(timeout:.now()+10) == .success)
+                done.signal()
+            }
+            return available(engine)
+        })
+        model.memberSetup=setup
+        setup.name="小雨";setup.workspaceName="相册"
+        setup.select(.codex,in:model)
+        wait { started.wait(timeout:.now()) == .success }
+        precondition(setup.availability == .checking && setup.prepare(in:model)==nil)
+        setup.select(.antigravity,in:model)
+        wait { setup.ready }
+        precondition(setup.draft==nil && setup.engine == .antigravity)
+        setup.select(.codex,in:model)
+        wait { setup.availability != .checking }
+        guard case .unavailable=setup.availability else {preconditionFailure("Missing CLI should block pairing")}
+        finish.signal()
+        wait { done.wait(timeout:.now()) == .success }
+        RunLoop.current.run(until:Date().addingTimeInterval(0.06))
+        setup.check(in:model)
+        precondition(!setup.ready && setup.draft==nil && setup.cleanName=="小雨" && setup.workspaceName=="相册")
+        setup.select(.antigravity,in:model)
+        setup.cancel(in:model)
+        RunLoop.current.run(until:Date().addingTimeInterval(0.2))
+        precondition(model.memberSetup==nil && setup.availability == .unselected && setup.draft==nil)
+        print("PASS · Member engine preflight, unavailable CLI, late replies, retry and cancellation")
     }
 
     private static func dashboard(_ model:Model) {
@@ -291,21 +380,24 @@ import SwiftUI
         let count=model.members.count+(model.wx.bound ? 1:0)+(model.config == nil ? 0:1)
         precondition(model.dashboardCount==count)
         precondition(model.dashboardWeChat.compactMap(\.memberID)==model.members.compactMap(\.memberID))
-        precondition(!model.addUser(.feishu,engine:nil) && !model.addUser(model.addWeChatTarget,engine:nil))
         precondition(model.tab==0 && model.memberSetup==nil)
-        if model.config != nil {precondition(!model.canAddUser(.feishu))}
+        if model.config != nil {precondition(!model.addUser(.feishu))}
         if model.wx.bound {
-            precondition(!model.canAddUser(.primary))
+            precondition(!model.addUser(.primary))
             let before=model.wx.actual
-            for selected in Engine.allCases {
-                precondition(model.addUser(.member,engine:selected))
-                let setup=model.memberSetup!
-                precondition(setup.engine==selected && setup.draft==nil && model.wx.actual==before)
-                precondition(!model.addUser(.member,engine:selected))
-                setup.cancel(in:model)
-            }
-        } else {precondition(!model.canAddUser(.member))}
-        let menu=NSHostingController(rootView:AddUserMenu(m:model,engine:.constant(nil),close:{}))
+            precondition(model.addUser(.member))
+            let setup=model.memberSetup!
+            precondition(setup.engine==nil && setup.draft==nil && model.wx.actual==before)
+            precondition(!model.addUser(.member))
+            setup.cancel(in:model)
+        } else {
+            precondition(!model.canAddUser(.member))
+            precondition(model.addUser(.primary) && model.awaitingEngine == .wechat)
+            precondition(!model.wx.checking && !model.wx.showingQR)
+            model.backFromPage()
+            precondition(model.awaitingEngine == nil)
+        }
+        let menu=NSHostingController(rootView:AddUserMenu(m:model))
         let menuSize=menu.sizeThatFits(in:CGSize(width:350,height:500))
         precondition(menuSize.width<=351 && menuSize.height<=490)
         for account in model.members {
@@ -324,7 +416,7 @@ import SwiftUI
             model.backFromPage()
             precondition(model.tab==0 && model.weChatRoute==nil)
         }
-        print("PASS · Per-user dashboard, engine-first setup, member detail and back navigation")
+        print("PASS · Per-user dashboard, channel-first setup, member detail and back navigation")
     }
 
     private static func accountPages(_ model:Model) {

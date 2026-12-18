@@ -128,6 +128,20 @@ struct WindowRoot:View {
                 Divider()
                 page(c).id(m.weChatRoute?.key)
                     .frame(maxWidth:.infinity,maxHeight:.infinity)
+            }else if m.tab==Model.environmentPage {
+                HStack(spacing:14) {
+                    if m.environmentOrigin != .welcome {back}
+                    Mark(icon:"checkmark.circle",tint:teal,size:34)
+                    Text("检查使用环境").font(.system(size:17,weight:.semibold))
+                    Spacer()
+                    if m.environmentOrigin == .welcome {
+                        Button("稍后设置") {m.finishEnvironment(addUser:false)}
+                            .buttonStyle(.bordered).controlSize(.large)
+                    }
+                }.frame(minHeight:38).padding(.horizontal,24).padding(.top,6).padding(.bottom,16)
+                Divider()
+                EnvironmentSetupView(m:m,onFinish:{m.finishEnvironment(addUser:true)})
+                    .frame(maxWidth:.infinity,maxHeight:.infinity)
             }else if m.tab==4 {
                 header(nil)
                 Divider()
@@ -135,6 +149,13 @@ struct WindowRoot:View {
             }else{Dashboard(m:m)}
         }.background(Color(nsColor:.windowBackgroundColor))
         .frame(minWidth:760,idealWidth:798,minHeight:555,idealHeight:577)
+        .sheet(item:$m.helpPanel) { panel in
+            switch panel {
+            case .diagnosis: DiagnosisSheet()
+            case .feedback: FeedbackSheet(m:m)
+            case .unresolved(let summary): FeedbackSheet(diagnosis:summary)
+            }
+        }
     }
     private var accountPage:Bool {channel == .wechat && (m.detail != .connection || m.weChatRoute != nil)}
 
@@ -185,7 +206,7 @@ struct WindowRoot:View {
             if accountPage, let account=m.routedWeChatAccount, let p=account.profile {
                 Text("尾号 "+p.ownerLabel+"  ·  "+account.actual.title)
                     .font(.callout).foregroundStyle(.secondary).fixedSize()
-            } else if let c,!accountPage {
+            } else if let c,!accountPage, m.awaitingEngine != c {
                 Button {
                     if c == .wechat {m.wx.check(projects:m.projects)}else{m.check()}
                 } label:{
@@ -196,7 +217,7 @@ struct WindowRoot:View {
         }
         .frame(minHeight:38)
         .overlay {
-            if c == .feishu {
+            if c == .feishu, m.config != nil {
                 Picker("渠道页面",selection:$m.detail) {
                     ForEach(ChannelSection.allCases){section in Text(section.rawValue).tag(section)}
                 }.labelsHidden().pickerStyle(.segmented).controlSize(.large).frame(width:294)
@@ -211,14 +232,12 @@ struct WindowRoot:View {
                 .labelStyle(.titleAndIcon).font(.system(size:14,weight:.medium))
                 .frame(minWidth:48,minHeight:20)
         }.buttonStyle(.bordered).controlSize(.large)
-            .keyboardShortcut("[",modifiers:.command).help(accountPage && m.detail != .connection ? "返回账号设置":"返回首页")
+            .keyboardShortcut("[",modifiers:.command).help(m.tab == Model.environmentPage && m.environmentOrigin == .settings ? "返回设置" : accountPage && m.detail != .connection ? "返回账号设置":"返回首页")
     }
 }
 
 struct Dashboard: View {
     @ObservedObject var m: Model
-    @State private var adding = false
-    @State private var engine: Engine?
     private var online: Int { (m.workerOnline ? 1 : 0) + m.dashboardWeChat.filter(\.online).count }
 
     var body: some View {
@@ -231,19 +250,18 @@ struct Dashboard: View {
                         .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button { m.navigate(4) } label: {
-                    Image(systemName: "gearshape").font(.system(size: 17)).frame(width: 29, height: 29)
-                }.buttonStyle(.plain).help("全局设置").accessibilityLabel("全局设置")
-                Button {
-                    engine = nil
-                    adding = true
-                } label: {
-                    Label("添加用户", systemImage: "plus")
-                }.buttonStyle(.borderedProminent).controlSize(.large)
+                Button { m.showingAddMenu.toggle() } label: {
+                    Image(systemName: "plus").font(.system(size: 18, weight: .medium))
+                        .frame(width: 32, height: 32).contentShape(Rectangle())
+                }.buttonStyle(.plain).help("添加用户").accessibilityLabel("添加用户")
                     .keyboardShortcut("n", modifiers: .command)
-                    .popover(isPresented: $adding, arrowEdge: .bottom) {
-                        AddUserMenu(m: m, engine: $engine) { adding = false }
+                    .popover(isPresented: $m.showingAddMenu, arrowEdge: .bottom) {
+                        AddUserMenu(m: m)
                     }
+                Button { m.navigate(4) } label: {
+                    Image(systemName: "gearshape").font(.system(size: 18))
+                        .frame(width: 32, height: 32).contentShape(Rectangle())
+                }.buttonStyle(.plain).help("全局设置").accessibilityLabel("全局设置")
             }.padding(.horizontal, 26).padding(.top, 6).padding(.bottom, 16)
             Divider()
             if !m.memberIssue.isEmpty {
@@ -258,8 +276,10 @@ struct Dashboard: View {
                     Image(systemName: "person.crop.circle.badge.plus").font(.system(size: 34, weight: .light))
                         .foregroundStyle(.secondary).padding(.bottom, 4)
                     Text("还没有用户").font(.title3.weight(.semibold))
-                    Text("点右上角「添加用户」，选择智能体并绑定飞书或微信。")
+                    Text("点右上角的 ＋，添加飞书或微信用户。")
                         .foregroundStyle(.secondary)
+                    Button("检查使用环境") { m.openEnvironment(.home) }
+                        .buttonStyle(.link).padding(.top, 5)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
@@ -290,29 +310,19 @@ struct Dashboard: View {
 
 struct AddUserMenu: View {
     @ObservedObject var m: Model
-    @Binding var engine: Engine?
-    let close: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("选择智能体").font(.headline)
-            EnginePicker(selection: $engine)
-            Divider()
-            Text("添加用户").font(.headline)
-            option(.feishu, hint: m.config == nil ? "绑定本人的飞书机器人" : "已绑定", channel: .feishu)
-            if m.addWeChatTarget == .member {
-                option(.member, hint: "独立扫码，默认仅使用专属工作区", channel: .wechat)
-            } else {
-                option(.primary, hint: "绑定后可继续添加微信成员", channel: .wechat)
-            }
-        }.padding(18).frame(width: 350)
+        VStack(alignment: .leading, spacing: 8) {
+            Text("添加用户").font(.headline).padding(.leading, 6).padding(.vertical, 4)
+            option(.feishu, hint: m.config == nil ? "连接自己的飞书机器人" : "已绑定，请在首页管理")
+            option(m.addWeChatTarget, hint: m.wx.bound ? "添加成员，使用独立工作区" : "扫码绑定主账号")
+        }.padding(12).frame(width: 290)
     }
 
-    private func option(_ target: AddUserTarget, hint: String, channel: Channel) -> some View {
-        Button {
-            guard engine != nil, m.canAddUser(target) else { return }
-            close()
-            m.addUser(target, engine: engine)
+    private func option(_ target: AddUserTarget, hint: String) -> some View {
+        let channel = target.channel
+        return Button {
+            m.addUser(target)
         } label: {
             HStack(spacing: 11) {
                 Mark(icon: channel.symbol, tint: channel.tint, size: 34)
@@ -325,7 +335,7 @@ struct AddUserMenu: View {
                     .font(.callout.weight(.semibold)).foregroundStyle(.secondary)
             }.padding(9).contentShape(Rectangle())
                 .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
-        }.buttonStyle(.plain).disabled(engine == nil || !m.canAddUser(target))
+        }.buttonStyle(.plain).disabled(!m.canAddUser(target))
             .accessibilityLabel(target.title).accessibilityHint(hint)
     }
 }

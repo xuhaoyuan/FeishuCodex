@@ -27,8 +27,31 @@ extension Model {
         .interactiveDismissDisabled()
     }
 
+    @ViewBuilder private var availability: some View {
+        switch setup.availability {
+        case .unselected:
+            Text("选好后自动检查这台 Mac，缺少的程序可以让 AI 安装。")
+                .foregroundStyle(.secondary)
+        case .checking:
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("正在检查安装、登录和工作区保护…").foregroundStyle(.secondary)
+            }
+        case .ready:
+            Label("已登录，运行环境已就绪", systemImage: "checkmark.circle.fill")
+                .foregroundStyle(Color.weChatStatus)
+        case .unavailable(let reason):
+            Label(reason, systemImage: "exclamationmark.triangle")
+                .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            if let engine = setup.engine {
+                MemberDependencyHelp(engine: engine, retry: { setup.select(engine, in: m) })
+                    .id(engine)
+            }
+        }
+    }
+
     private var form: some View {
-        VStack(alignment: .leading, spacing: 15) {
+        VStack(alignment: .leading, spacing: 13) {
             HStack(spacing: 13) {
                 Mark(icon: "person.badge.plus", tint: teal, size: 42)
                 VStack(alignment: .leading, spacing: 4) {
@@ -39,7 +62,10 @@ extension Model {
             }
             VStack(alignment: .leading, spacing: 7) {
                 Text("智能体").font(.headline)
-                EnginePicker(selection: $setup.engine)
+                EnginePicker(selection: Binding(get: { setup.engine }, set: { selected in
+                    if let selected { setup.select(selected, in: m) }
+                }), showAccountHints: true)
+                availability.font(.callout)
             }
             VStack(alignment: .leading, spacing: 7) {
                 Text("成员称呼").font(.headline)
@@ -55,7 +81,7 @@ extension Model {
                 Text("留空时按称呼生成，也可填写「家庭相册」。")
                     .font(.callout).foregroundStyle(.secondary)
             }
-            Label("每位成员有独立会话，默认只开放专属工作区。" + (setup.engine?.memberHint ?? "请选择这台 Mac 已登录的智能体。"),
+            Label("每位成员有独立会话，默认只开放专属工作区。" + (setup.engine?.memberHint ?? "共用这台 Mac 上所选智能体的登录和额度。"),
                   systemImage: "lock.shield")
                 .font(.callout).fixedSize(horizontal: false, vertical: true)
                 .padding(12).frame(maxWidth: .infinity, alignment: .leading)
@@ -71,11 +97,11 @@ extension Model {
                 Button { setup.check(in: m) } label: {
                     Label("生成二维码", systemImage: "qrcode")
                 }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
-                    .disabled(setup.engine == nil || setup.cleanName.isEmpty || !m.wx.bound || m.isBindingWeChat)
+                    .disabled(!setup.ready || setup.cleanName.isEmpty || !m.wx.bound || m.isBindingWeChat)
             }
         }
         .textFieldStyle(.roundedBorder).controlSize(.large)
-        .padding(24).onAppear { editing = .member }
+        .padding(.horizontal, 24).padding(.vertical, 20).onAppear { editing = .member }
     }
 }
 
@@ -137,23 +163,32 @@ private extension WeChatModel {
 
 private struct MemberDependencyHelp: View {
     let engine: Engine
+    var retry: (() -> Void)? = nil
     @State private var copied: Bool?
 
     var body: some View {
         VStack(spacing: 9) {
             HStack(spacing: 14) {
-                Button {
+                let copy = Button {
                     let board = NSPasteboard.general
                     board.clearContents()
                     copied = board.setString(Setup.memberPrompt(for: engine), forType: .string)
                 } label: {
                     Label(copied == true ? "已复制，粘贴给 AI" : "复制指令给 AI", systemImage: "sparkles")
                 }.controlSize(.regular).help("只协助准备成员需要的依赖，不更改主账号")
-                Link("安装 " + engine.title + " CLI", destination: engine == .codex ? codexLink : agyLink)
+                if let retry {
+                    copy.buttonStyle(.borderedProminent)
+                    Button("重新检查", action: retry).controlSize(.regular)
+                } else {
+                    copy
+                    Link("安装 " + engine.title + " CLI", destination: engine == .codex ? codexLink : agyLink)
+                }
             }
             if copied == false {
-                Text(Setup.memberPrompt(for: engine)).font(.callout).textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
+                ScrollView {
+                    Text(Setup.memberPrompt(for: engine)).font(.callout).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }.frame(height: 33)
             }
         }
     }

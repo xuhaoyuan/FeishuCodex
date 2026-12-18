@@ -4,6 +4,7 @@ import SwiftUI
 // Use the same choices during pairing and when changing one account.
 struct EnginePicker: View {
     @Binding var selection: Engine?
+    var showAccountHints = false
     var body: some View {
         HStack(spacing: 8) {
             ForEach(Engine.allCases) { engine in
@@ -14,8 +15,14 @@ struct EnginePicker: View {
                     HStack(spacing: 8) {
                         Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                             .foregroundColor(selected ? .accentColor : .secondary)
-                        Text(engine.title).fontWeight(.medium)
-                    }.frame(maxWidth: .infinity, minHeight: 36)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(engine.title).fontWeight(.medium)
+                            if showAccountHints {
+                                Text(engine == .codex ? "使用 ChatGPT 账号" : "使用 Google 账号")
+                                    .font(.callout).foregroundStyle(.secondary)
+                            }
+                        }
+                    }.frame(maxWidth: .infinity, minHeight: showAccountHints ? 58 : 36)
                         .background(selected ? Color.accentColor.opacity(0.08) : Color.clear,
                                     in: RoundedRectangle(cornerRadius: 9))
                         .overlay(RoundedRectangle(cornerRadius: 9)
@@ -284,14 +291,14 @@ struct WeChatPane: View {
                     } else {
                         let scan = Button { wx.check(.pair, projects: m.projects) } label: {
                             Label(wx.expired ? "重新扫码" : "扫码绑定微信", systemImage: "qrcode")
-                        }.disabled(pairingLocked)
+                        }.disabled(pairingLocked || (!wx.bound && !ready))
                         if ready || wx.expired { scan.buttonStyle(.borderedProminent) }
                         else { scan.buttonStyle(.bordered) }
                     }
                     if wx.bound { management }
                 }
                 if wx.bound { WeChatAccountLinks(m: m, account: wx) }
-                if wx.locked || !wx.problem.isEmpty || !wx.note.isEmpty {
+                if (wx.bound && (wx.locked || !wx.problem.isEmpty || !wx.note.isEmpty)) || (!wx.bound && (ready || wx.report == nil) && !wx.issue.isEmpty) {
                     HStack(spacing: 10) {
                         if wx.locked { ProgressView().controlSize(.small) }
                         Text(wx.locked ? "正在检查微信连接和本机环境…" : wx.problem.isEmpty ? wx.note : wx.problem)
@@ -330,20 +337,14 @@ struct WeChatPane: View {
                         Label("连接自己的微信", systemImage: "bubble.left").font(.headline)
                     }
                     Spacer(minLength: 0)
-                    ForEach(Engine.allCases) { engine in
-                        Link(destination: engine == .codex ? codexLink : agyLink) {
-                            HStack(spacing: 5) {
-                                Text("安装 " + engine.title + " CLI")
-                                Image(systemName: "arrow.up.right").font(.caption.weight(.semibold))
-                            }
-                        }.foregroundStyle(Color.accentColor)
+                    if wx.bound && showGuide {
+                        Link("安装 " + wx.actual.title, destination: wx.actual == .codex ? codexLink : agyLink)
                     }
                 }
                 if showGuide || !wx.bound {
                     Divider()
                     tip("开始使用", wx.bound ? "发送 /状态 检查连接，发送 /会话 选择当前工作区的历史对话。" :
                         "手机微信需支持 ClawBot 插件。扫码授权后，回到这台 Mac 核对账号。")
-                    tip("终端登录", "Codex 运行 codex login，Antigravity 运行 agy login。")
                     tip("主账号", wx.actual.connectionHint + (wx.actual == .antigravity ?
                         "微信默认优先使用 Auto。空闲时发送 /自动审批 关闭 可切回默认审批。" : ""))
                     if wx.bound {
@@ -369,9 +370,11 @@ struct WeChatPane: View {
                         SetupCard(m: m, channel: .wechat)
                             .disabled(m.weChatPairing || m.isBindingWeChat || m.isSelecting(.wechat))
                     }
-                    connection
-                    if wx.bound || !m.members.isEmpty || !m.memberIssue.isEmpty { WeChatMembersPanel(m: m) }
-                    usage
+                    if m.awaitingEngine != .wechat {
+                        connection
+                        if wx.bound || !m.members.isEmpty || !m.memberIssue.isEmpty { WeChatMembersPanel(m: m) }
+                        if wx.bound || ready { usage }
+                    }
                 }.padding(.horizontal, 24).padding(.vertical, 18)
             }.onAppear {
                 if let id = m.returnToMember {

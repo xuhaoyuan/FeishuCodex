@@ -1,0 +1,212 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {setTimeout as sleep} from 'node:timers/promises';
+import {spawnSync} from 'node:child_process';
+import {randomUUID} from 'node:crypto';
+import {mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {WeChat} from './wechat.mjs';
+import {readSetup} from './wechat-main.mjs';
+
+const fixture={
+  owner:'fixture@im.wechat',botId:'fixture@im.bot',token:'fake-secret-token',
+  baseURL:'https://ilinkai.weixin.qq.com',boundAt:Date.now()-20000,
+};
+const text='测试连接成功，发送 /帮助 查看功能。';
+const page=(...msgs)=>({ret:0,msgs,get_updates_buf:'cursor'});
+const message=(id,overrides={})=>({
+  from_user_id:fixture.owner,to_user_id:fixture.botId,message_type:1,message_state:2,
+  create_time_ms:Date.now(),context_token:'private-context-'+id,message_id:id,
+  item_list:[{type:1,text_item:{text:'private-input'}}],...overrides,
+});
+function memory(){
+  let data;
+  return {read:()=>structuredClone(data),write:x=>{data=structuredClone(x)}};
+}
+async function until(f){
+  for(let i=0;i<400;i++){if(f())return;await sleep(5)}
+  assert.fail('timed out waiting for simulated iLink');
+}
+const hang=signal=>new Promise((resolve,reject)=>{
+  signal.throwIfAborted();
+  signal.addEventListener('abort',()=>reject(signal.reason),{once:true});
+});
+async function connect(t,pages,{store=memory(),cfg={},replies=[],since=fixture.boundAt,
+                                 provide=()=>text,handler}={}){
+  const sent=[],received=[],logs=[],fatal=[],polls=[];
+  const config=await readSetup([JSON.stringify({...fixture,...cfg,projects:[{name:'Fixture',cwd:'/tmp/fixture'}]})]);
+  const client=new WeChat({...config,store,log:code=>logs.push(code),fetchImpl:async(url,opts)=>{
+    const body=JSON.parse(opts.body);
+    if(url.endsWith('/getupdates')){
+      polls.push(body.get_updates_buf);
+      if(!pages.length)return hang(opts.signal);
+      return new Response(JSON.stringify(pages.shift()));
+    }
+    assert.ok(url.endsWith('/sendmessage'));
+    sent.push({msg:body.msg,pending:store.read()?.welcomePending});
+    const reply=replies.shift() ?? {ret:0};
+    if(reply==='stall')return hang(opts.signal);
+    if(reply instanceof Error)throw reply;
+    return reply instanceof Response ? reply : new Response(JSON.stringify(reply));
+  }});
+  t.after(()=>client.close());
+  await client.start(m=>{received.push(m);return handler?.(client,m)},reason=>fatal.push(reason),{since,text:provide});
+  return {client,store,sent,received,logs,fatal,polls};
+}
+
+test('only a new binding welcomes the owner on the first valid poll, without enabling ordinary unsolicited sends',async t=>{
+  const a=await connect(t,[],{cfg:{welcome:true}});
+  await until(()=>a.polls.length);
+  assert.equal(a.store.read().welcomePending,'initial');
+  assert.deepEqual(a.sent,[]);
+  await a.client.close();
+  // Restart while the first long poll has not returned. No new boot flag.
+  const b=await connect(t,[page(message(1,{from_user_id:'not-owner@im.wechat'}))],{store:a.store});
+  await until(()=>b.logs.includes('welcome_submitted'));
+  assert.deepEqual(b.logs,['wechat_connected','welcome_submitted']);
+  assert.equal(b.sent.length,1);
+  const [{msg,pending}]=b.sent;
+  assert.equal(pending,undefined);
+  assert.equal(msg.to_user_id,fixture.owner);
+  assert.equal(msg.context_token,undefined);
+  assert.deepEqual(msg.item_list,[{type:1,text_item:{text}}]);
+  await assert.rejects(b.client.send('no token'),/wechat_error/);
+  await assert.rejects(b.client.feedback('no token'),/wechat_error/);
+  assert.equal(b.sent.length,1);
+  await b.client.close();
+  const c=await connect(t,[page(message(2))],{store:a.store,cfg:{welcome:true}});
+  await until(()=>c.received.length);
+  assert.equal(c.sent.length,0);
+  assert.deepEqual(c.polls.slice(0,1),['cursor']);
+});
+
+test('a first-page welcome uses the first eligible owner DM context and never blocks normal replies',async t=>{
+  const now=Date.now();
+  const a=await connect(t,[page(
+    message(1,{from_user_id:'other@im.wechat'}),message(2,{group_id:'x'}),
+    message(3,{to_user_id:'other@im.bot'}),message(4,{create_time_ms:now-5000}),
+    message(5),message(5),message(6))],{
+      cfg:{welcome:true},since:now,replies:['stall'],
+      handler:(client,m)=>m.createTime>=now ? client.send('reply') : undefined,
+    });
+  await until(()=>a.sent.length===3);
+  assert.deepEqual(a.sent.map(({msg})=>[msg.context_token,msg.item_list[0].text_item.text]),[
+    ['private-context-5',text],['private-context-5','reply'],['private-context-6','reply']]);
+  assert.ok(a.sent.every(({pending,msg})=>!pending && msg.to_user_id===fixture.owner));
+  assert.doesNotMatch(JSON.stringify(a.store.read()),/private-|@im\.|fake-secret|测试连接/);
+  await a.client.close();
+  assert.deepEqual(a.fatal,[]);
+});
+
+test('an explicit business refusal defers once until an eligible private message, even across restarts',async t=>{
+  const store=memory();
+  const a=await connect(t,[{ret:0,msgs:[]}],{cfg:{welcome:true},store,replies:[{ret:-2}]});
+  await until(()=>store.read()?.welcomePending==='reply');
+  assert.equal(a.sent.length,1);
+  await a.client.close();
+  const since=Date.now();
+  const b=await connect(t,[page(message(1,{create_time_ms:since-5000}),message(2,{context_token:''})),
+    page(message(3),message(4)),page(message(5))],{store,since,replies:[{ret:-2}]});
+  await until(()=>b.logs.includes('welcome_unavailable') && b.received.length===4);
+  assert.equal(b.sent.length,1);
+  assert.equal(b.sent[0].msg.context_token,'private-context-3');
+  assert.equal(b.sent[0].pending,undefined);
+  assert.deepEqual(b.fatal,[]);
+  await b.client.close();
+  const c=await connect(t,[page(message(6))],{store});
+  await until(()=>c.received.length);
+  assert.equal(c.sent.length,0);
+});
+
+test('an ambiguous result, expired response or rejected context send never generates a second welcome',async t=>{
+  for(const result of [new Error('private-timeout'),new Response('unparseable'),
+      new Response('{"ret":-2}',{status:500}),{ret:-2,message_id:'501'},{ret:-14},{errcode:9}]){
+    const a=await connect(t,[page(),page(message(7))],{cfg:{welcome:true},replies:[result]});
+    await until(()=>a.received.length);
+    assert.equal(a.sent.length,1);
+    assert.deepEqual(a.logs,['wechat_connected','welcome_unavailable']);
+    assert.deepEqual(a.fatal,[]);
+    assert.equal(a.store.read().welcomePending,undefined);
+    await a.client.close();
+  }
+});
+
+test('old profiles, non-boolean flags, rescans and different owners cannot inherit pending welcomes',async t=>{
+  for(const welcome of [undefined,false,'true',1]){
+    const a=await connect(t,[page(message(8))],{cfg:{welcome}});
+    await until(()=>a.received.length);
+    assert.equal(a.sent.length,0);
+  }
+  for(const change of [{boundAt:fixture.boundAt+1},{botId:'other@im.bot'},{owner:'other@im.wechat'}]){
+    const a=await connect(t,[],{cfg:{welcome:true}});
+    await until(()=>a.polls.length);
+    await a.client.close();
+    const b=await connect(t,[page(message(10,{from_user_id:change.owner ?? fixture.owner,to_user_id:change.botId ?? fixture.botId}))],
+      {cfg:change,store:a.store});
+    await until(()=>b.received.length);
+    assert.equal(b.sent.length,0);
+  }
+});
+
+test('an optional marker write or welcome rendering failure cannot discard the first real message',async t=>{
+  for(const failure of ['write','text']){
+    const store=memory(),commit=store.write;
+    if(failure==='write')store.write=data=>{
+      if(data.welcomePending)throw Error('private failure');
+      commit(data);
+    };
+    const a=await connect(t,[page(message(11))],{store,cfg:{welcome:true},
+      provide:()=>{throw Error('never log this')},handler:client=>client.send('answer')});
+    await until(()=>a.sent.length);
+    assert.deepEqual(a.sent.map(x=>x.msg.item_list[0].text_item.text),['answer']);
+    assert.deepEqual(a.fatal,[]);
+    assert.ok(a.logs.includes('welcome_unavailable'));
+    assert.doesNotMatch(JSON.stringify(a.logs),/private|never log/);
+  }
+});
+
+// Run the production worker with a fake home, no model and no network.
+async function simulatedWorker(){
+  let polls=0;
+  globalThis.fetch=async(url,opts)=>{
+    const {msg}=JSON.parse(opts.body);
+    if(url.endsWith('/getupdates'))return new Response(JSON.stringify(++polls===1?{ret:0,msgs:[]}:{ret:-14}));
+    if(!url.endsWith('/sendmessage'))throw Error('unexpected request');
+    process.stdout.write(JSON.stringify(msg)+'\n');
+    return new Response('{"ret":0}');
+  };
+  const {pathToFileURL}=await import('node:url');
+  await import(pathToFileURL(process.argv[1]));
+}
+
+test('worker wires the authenticated startup flag to the private member welcome, exactly once',t=>{
+  const base=realpathSync(mkdtempSync(join(tmpdir(),'agentlink-welcome-')));
+  t.after(()=>rmSync(base,{recursive:true,force:true}));
+  const id=randomUUID().toUpperCase(),home=join(base,'wechat',randomUUID().toUpperCase());
+  const cwd=join(base,'wechat','members',id,'workspace');
+  mkdirSync(cwd,{mode:0o700,recursive:true});
+  const config={...fixture,engine:'antigravity',bin:join(base,'unused'),memberID:id,
+    memberAccess:'private',memberAccessAt:fixture.boundAt,projects:[{name:'private-project',cwd}]};
+  const run=welcome=>{
+    const result=spawnSync(process.execPath,['--input-type=module','-e',
+      'await ('+simulatedWorker.toString()+')()',fileURLToPath(new URL('./wechat-main.mjs',import.meta.url))],{
+      cwd:base,input:JSON.stringify({...config,welcome})+'\n',timeout:5000,encoding:'utf8',
+      env:{HOME:base,FEISHU_CODEX_PARENT:String(process.pid),AGENTLINK_MEMBER_ID:id,
+        AGENTLINK_WECHAT_HOME:home,AGENTLINK_LOCK_DIR:join(base,'locks')},
+    });
+    assert.equal(result.status,23,result.stderr||String(result.error));
+    return result.stdout.trim();
+  };
+  const msg=JSON.parse(run(true));
+  assert.equal(msg.to_user_id,fixture.owner);
+  assert.equal(msg.context_token,undefined);
+  const intro=msg.item_list[0].text_item.text;
+  for(const fragment of ['Antigravity','已连接','专属工作区','/帮助'])assert.ok(intro.includes(fragment));
+  assert.doesNotMatch(intro,/private-project|@im\.|fake-secret/);
+  assert.equal(run(false),'');
+  const log=readFileSync(join(home,'service.log'),'utf8');
+  assert.equal(log.match(/welcome_submitted/g)?.length,1);
+  assert.doesNotMatch(log,/private-project|@im\.|fake-secret|专属工作区/);
+});

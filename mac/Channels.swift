@@ -15,13 +15,8 @@ struct WeChatAccountRoute:Equatable {
 
 enum AddUserTarget: Equatable {
     case feishu, primary, member
-    var title: String {
-        switch self {
-        case .feishu: return "飞书"
-        case .primary: return "微信主账号"
-        case .member: return "微信成员"
-        }
-    }
+    var channel: Channel { self == .feishu ? .feishu : .wechat }
+    var title: String { channel.title }
 }
 
 enum Channel:Int, Identifiable, CaseIterable {
@@ -112,27 +107,43 @@ extension Model {
         case .member: return wx.bound && !wx.locked
         }
     }
-    @discardableResult func addUser(_ target:AddUserTarget,engine selected:Engine?)->Bool {
-        guard let selected,canAddUser(target) else {return false}
+    @discardableResult func addUser(_ target:AddUserTarget)->Bool {
+        guard canAddUser(target), !showingFeedback else {return false}
+        showingAddMenu=false
         switch target {
-        case .feishu:
-            engine=selected
-            copiedSetup=false
-            navigate(Channel.feishu.id)
-            check()
-        case .primary:
-            wx.engine=selected
-            wx.copied=false
-            wx.report=nil
-            navigate(Channel.wechat.id)
-            wx.check(projects:projects)
+        case .feishu, .primary:
+            navigate(target.channel.id)
+            awaitingEngine=target.channel
+            if target == .feishu {copiedSetup=false;issue="";info=""}
+            else {wx.copied=false;wx.report=nil;wx.issue="";wx.note=""}
         case .member:
-            let setup=MemberSetup()
-            setup.engine=selected
-            memberSetup=setup
+            memberSetup=MemberSetup()
         }
         return true
     }
+
+    // A first explicit click must check the CLI even when the in-memory
+    // placeholder happens to be the same engine.
+    func selectAccountEngine(_ selected: Engine, for channel: Channel) {
+        guard tab==channel.id, !terminating, !weChatPairing, !isBindingWeChat else {return}
+        let first=awaitingEngine==channel
+        if channel == .wechat {
+            guard !wx.locked, !wx.busy, first || wx.engine != selected else {return}
+            awaitingEngine=nil
+            wx.engine=selected
+            wx.copied=false
+            wx.report=nil
+            wx.check(projects:projects)
+        } else {
+            guard !isLocked, !busy, first || engine != selected else {return}
+            awaitingEngine=nil
+            engine=selected
+            copiedSetup=false
+            issue="";info=""
+            check()
+        }
+    }
+
     var shownChannels:[Channel] {
         Channel.visible(feishu:config?.enabled==true || enabled, wechat:weChatEnabled, expired:weChatAccounts.contains{$0.expired} || !memberIssue.isEmpty)
     }
@@ -142,7 +153,7 @@ extension Model {
         return weChatAccounts.first { $0.memberID==route.memberID && $0.profile?.key==route.key }
     }
     func navigate(_ page:Int,section:ChannelSection = .connection,account:WeChatModel?=nil) {
-        guard !weChatPairing,!isBindingWeChat else {return}
+        guard !weChatPairing,!isBindingWeChat,!showingFeedback else {return}
         var route:WeChatAccountRoute?
         if page==Channel.wechat.id && (section != .connection || account?.memberID != nil) {
             let target=account ?? wx
@@ -153,6 +164,8 @@ extension Model {
                 route=WeChatAccountRoute(memberID:target.memberID,key:p.key,fromUserList:direct)
             } else if account != nil {return}
         }
+        showingAddMenu=false
+        if page != awaitingEngine?.id {awaitingEngine=nil}
         returnToMember=nil
         weChatRoute=route
         tab=page
@@ -160,6 +173,7 @@ extension Model {
         if selection==nil {selectionMessage=""}
     }
     func backFromPage() {
+        if tab==Self.environmentPage {finishEnvironment(addUser:false);return}
         if tab==Channel.wechat.id && detail != .connection {
             if weChatRoute?.fromUserList == true {
                 if let account=routedWeChatAccount {navigate(Channel.wechat.id,account:account)}

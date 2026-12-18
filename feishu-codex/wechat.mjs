@@ -3,7 +3,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 // iLink wire version and the identity of this host application are independent.
-const baseInfo = {channel_version:'2.4.10', bot_agent:'AgentLink/1.12.0'};
+const baseInfo = {channel_version:'2.4.10', bot_agent:'AgentLink/1.13.0'};
 const typingInterval = 5000;
 const ageLimit = 180000;
 const contextLifetime = 4 * 3600000;
@@ -12,6 +12,8 @@ const opaque = value => typeof value==='string' && /^[\x21-\x7e]{1,16384}$/.test
 const cursor = value => typeof value==='string' && value.length<=262144 && !/\s/.test(value);
 class Failure extends Error {}
 class Refused extends Error {}
+// A failed HTTP request or unparseable response has unknown delivery status.
+class RejectedSend extends Refused {}
 const error = () => new Failure('wechat_error');
 const expired = () => new Failure('wechat_expired');
 
@@ -97,12 +99,13 @@ export class WeChat {
   #loop;
   #onFatal;
   #status;
+  #welcome;
   #buf='';
   #seen=new Map();
   #typing;
   #typingQueue=Promise.resolve();
 
-  constructor({botId,owner,token,baseURL,boundAt,store,log=()=>{},fetchImpl=globalThis.fetch}={}) {
+  constructor({botId,owner,token,baseURL,boundAt,welcome,store,log=()=>{},fetchImpl=globalThis.fetch}={}) {
     if (typeof baseURL!=='string' || !/^https:\/\/ilinkai\d{0,56}\.weixin\.qq\.com\/?$/.test(baseURL) ||
         typeof owner!=='string' || !/^[\w.-]{1,128}@im\.wechat$/.test(owner) ||
         typeof botId!=='string' || !/^[\w.-]{1,128}@im\.bot$/.test(botId) ||
@@ -111,6 +114,7 @@ export class WeChat {
         typeof store?.read!=='function' || typeof store.write!=='function' ||
         typeof fetchImpl!=='function' || typeof log!=='function') throw error();
     this.#identity={owner,botId,boundAt};
+    if (welcome===true) this.#welcome='initial';
     this.#binding=digest(JSON.stringify([owner,botId,boundAt]));
     this.#token=token;
     this.#endpoint=baseURL.replace(/\/$/,'')+'/ilink/bot/';
@@ -171,6 +175,9 @@ export class WeChat {
     }
     if (!result || typeof result!=='object' || Array.isArray(result)) throw error();
     const {ret,errcode}=result;
+    if (endpoint==='sendmessage' && !idString(result.message_id) &&
+        ((Number.isSafeInteger(ret) && ret!==0) || (typeof ret==='string' && /^-?[1-9]\d*$/.test(ret))))
+      throw new RejectedSend();
     if ((ret!==undefined && ret!==0) || (errcode!==undefined && errcode!==0)) throw new Refused();
     if (endpoint==='getuploadurl' && (opaque(result.upload_param)||opaque(result.upload_full_url))) return result;
     if (ret!==0 && errcode!==0 && !(endpoint==='getupdates'
@@ -178,15 +185,28 @@ export class WeChat {
       : idString(result.message_id) || Object.keys(result).length===0)) throw error();
     return result;
   }
-  async start(onMessage,onFatal) {
+  async start(onMessage,onFatal,greeting) {
     if (this.#loop || this.#stop.signal.aborted || typeof onMessage!=='function' ||
         typeof onFatal!=='function') throw error();
     this.#onFatal=onFatal;
     // Startup is asynchronous. Only a successful getupdates response means online.
-    this.#loop=this.#poll(onMessage).catch(e=>this.#fatal(
+    this.#loop=this.#poll(onMessage,greeting).catch(e=>this.#fatal(
       e instanceof Failure && e.message==='wechat_expired' ? 'wechat_expired' : 'wechat_error'));
   }
-  async #poll(onMessage) {
+  #snapshot(next) {
+    return {binding:this.#binding,get_updates_buf:next,seen:[...this.#seen],
+      ...(this.#welcome ? {welcomePending:this.#welcome} : {})};
+  }
+  // Changes to the optional welcome alone must never break ordinary polling.
+  async #saveWelcome() {
+    try { await this.#store.write(this.#snapshot(this.#buf)); return true; }
+    catch {
+      this.#welcome=undefined;
+      this.#record('welcome_unavailable');
+      return false;
+    }
+  }
+  async #poll(onMessage,greeting) {
     const signal=this.#stop.signal;
     const state=await this.#store.read();
     if (state?.binding===this.#binding) {
@@ -195,6 +215,12 @@ export class WeChat {
             Number.isSafeInteger(row[1]))) throw error();
       this.#buf=state.get_updates_buf;
       this.#seen=new Map(state.seen);
+      // A cursor for this exact binding is authoritative, including old cursors
+      // and completed sends. Replaying the boot flag cannot rearm a greeting.
+      this.#welcome=['initial','reply'].includes(state.welcomePending) ? state.welcomePending : undefined;
+    } else if (this.#welcome) {
+      // Save the one-shot boot request before the first long poll can be interrupted.
+      await this.#saveWelcome();
     }
     let timeout=35000, failures=0, refusals=0;
     while (!signal.aborted && !this.#closing) {
@@ -220,12 +246,12 @@ export class WeChat {
         timeout=Math.max(5000,Math.min(page.longpolling_timeout_ms,120000));
       failures=refusals=0;
       this.#emit('wechat_connected');
-      const delivered=await this.#accept(page,onMessage);
+      const delivered=await this.#accept(page,onMessage,greeting);
       // Guard against an idle server returning immediately in a tight loop.
       if (!delivered && Date.now()-before<250) await sleep(250,undefined,{signal});
     }
   }
-  async #accept(page,onMessage) {
+  async #accept(page,onMessage,greeting) {
     const now=Date.now(), batch=[];
     if (this.#reply && now-this.#reply.at>contextLifetime) this.#reply=undefined;
     const next=page.get_updates_buf || this.#buf;
@@ -242,10 +268,21 @@ export class WeChat {
       this.#seen.set(key,message.createTime);
       batch.push({message,token:raw.context_token});
     }
-    // Commit before dispatch so a restart cannot execute an accepted command again.
+    const pending=this.#welcome && typeof greeting?.text==='function' && Number.isSafeInteger(greeting.since);
+    const first=pending && batch.find(({message})=>message.createTime>=greeting.since);
+    const welcome=pending && (first || this.#welcome==='initial');
+    // Consume before any network send. The greeting and the first accepted
+    // message share one atomic cursor write, with no text or token persisted.
+    if (welcome) this.#welcome=undefined;
     if (changed || batch.length) {
-      await this.#store.write({binding:this.#binding,get_updates_buf:next,seen:[...this.#seen]});
+      await this.#store.write(this.#snapshot(next));
       this.#buf=next;
+    } else if (welcome && !await this.#saveWelcome()) return 0;
+    if (welcome && !this.#closing && !this.#stop.signal.aborted) {
+      const attempt=this.#greet(greeting.text,first?.token);
+      // Never wait on a greeting ahead of an eligible user message. With no
+      // such message, finish the bounded attempt before polling for a reply.
+      if (!first) await attempt;
     }
     for (const {message,token} of batch) {
       if (this.#stop.signal.aborted || this.#closing) return;
@@ -335,16 +372,35 @@ export class WeChat {
     if (typeof text!=='string' || !text.trim() || Array.from(text).length>4000) throw error();
     return this.#deliver({type:1,text_item:{text}},runId);
   }
-  async #deliver(item,runId,optional=false,signal) {
-    const context=this.#context();
+  async #greet(makeText,token) {
+    try {
+      const text=makeText();
+      if (typeof text!=='string' || !text.trim() || Array.from(text).length>4000) throw error();
+      // Only this local, one-shot greeting may be submitted without a token.
+      // Its target is always the authenticated owner, never a page sender.
+      await this.#submit({type:1,text_item:{text}},token,undefined,3000);
+      this.#record('welcome_submitted');
+    } catch (e) {
+      if (this.#stop.signal.aborted || this.#closing) return;
+      if (!token && e instanceof RejectedSend) {
+        this.#welcome='reply';
+        await this.#saveWelcome();
+      } else this.#record('welcome_unavailable');
+    }
+  }
+  #submit(item,token,runId,timeout,signal) {
     const msg={
       from_user_id:'', to_user_id:this.#identity.owner, client_id:'agentlink-'+randomUUID(),
-      message_type:2,message_state:2,context_token:context.token,run_id:runId,
+      message_type:2,message_state:2,context_token:token,run_id:runId,
       item_list:[item],
     };
+    return this.#request('sendmessage',{msg},timeout,signal);
+  }
+  async #deliver(item,runId,optional=false,signal) {
+    const context=this.#context();
     try {
-      // Never retry sends. A lost acknowledgement does not prove a failed delivery.
-      const result=await this.#request('sendmessage',{msg},optional?3000:15000,signal);
+      // Never retry ordinary sends. A lost acknowledgement does not prove a failed delivery.
+      const result=await this.#submit(item,context.token,runId,optional?3000:15000,signal);
       return {messageId:idString(result.message_id)};
     } catch (e) {
       if (optional) throw error();

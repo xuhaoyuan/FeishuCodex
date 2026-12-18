@@ -26,6 +26,8 @@ struct WeChatProfile: Codable {
     // The primary WeChat preferences can supply both executables to members.
     // Only the selected executable is ever sent to a worker.
     var alternateBin: String?
+    // Only new bindings opt in. A saved cursor always takes precedence.
+    var welcome: Bool?
     mutating func renewAccess() {
         guard memberID != nil else {return}
         memberAccessAt=Self.nextTimestamp(after:memberAccessAt)
@@ -122,13 +124,14 @@ struct WeChatProfile: Codable {
             let engine:Engine, bin:String, projects:[Project]
             let memberID:String?, memberAccess:MemberAccess?
             let memberAccessAt:Int64?,memberEngineAt:Int64?
+            let welcome:Bool?
         }
         let dirs=memberID == nil ? WeChatMembers.weChatProjects(projects):projects
         var bytes=try JSONEncoder().encode(Input(owner:login.owner,botId:login.botId,token:login.token,
             baseURL:login.baseURL,boundAt:login.boundAt,engine:engine,bin:bin,projects:dirs,
             memberID:memberID?.uuidString,memberAccess:memberAccess,
             memberAccessAt:memberID == nil ? nil:max(login.boundAt,memberAccessAt ?? 0),
-            memberEngineAt:memberEngineAt.map{max(login.boundAt,$0)}))
+            memberEngineAt:memberEngineAt.map{max(login.boundAt,$0)},welcome:welcome))
         bytes.append(10)
         guard bytes.count <= 1024*1024 else {throw CocoaError(.fileWriteOutOfSpace)}
         return bytes
@@ -430,7 +433,8 @@ enum WeChatKeychain {
                   memberWorkspaceName:memberWorkspace?.name,
                   memberAccess:memberID == nil ? nil:profile?.memberAccess ?? .private,
                   memberAccessAt:memberID == nil ? nil:credential.boundAt,
-                  alternateBin:memberID == nil ? (engine == .codex ? r.agy:r.codex):nil)
+                  alternateBin:memberID == nil ? (engine == .codex ? r.agy:r.codex):nil,
+                  welcome:profile == nil ? true:nil)
         replace(next,newKey:true,onSaved:onSaved)
     }
 
@@ -635,6 +639,13 @@ enum WeChatKeychain {
     }
     func tick(){
         readHealth()
+        // The worker durably records the intent in its cursor before polling.
+        // Retire the bootstrap flag after handoff, even if the cursor is later lost.
+        if online,!locked,!closing,var current=profile,current.welcome==true,
+           fm.fileExists(atPath:current.directory.appendingPathComponent("cursor.json").path) {
+            current.welcome=nil
+            if (try? write(current,location)) != nil {profile=current}
+        }
         if let list=pendingProjects,!busy,!locked {
             syncProjects(list)
             return

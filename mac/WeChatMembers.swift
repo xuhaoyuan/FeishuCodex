@@ -85,9 +85,9 @@ enum WeChatMembers {
     static func shareable(_ p:Project)->Bool {
         guard WeChatProfile.valid([p]),canonical(p.cwd) else {return false}
         let candidate=p.cwd.lowercased()+"/"
-        let dataRoot=store.path.lowercased()+"/"
+        let reserved=["AgentLink","FeishuCodex"].map {AppStorage.parent.appendingPathComponent($0).path.lowercased()+"/"}
         var isDirectory:ObjCBool=false
-        return !candidate.hasPrefix(dataRoot) && !dataRoot.hasPrefix(candidate) &&
+        return !reserved.contains(where:{candidate.hasPrefix($0) || $0.hasPrefix(candidate)}) &&
             fm.fileExists(atPath:p.cwd,isDirectory:&isDirectory) && isDirectory.boolValue
     }
     static func projects(id:UUID,access:MemberAccess,available:[Project],name:String="专属工作区")->[Project] {
@@ -131,12 +131,64 @@ enum WeChatMembers {
 // The sheet owns an unbound account. It never participates in polling,
 // navigation, project synchronization or account counts before a saved bind.
 @MainActor final class MemberSetup: ObservableObject, Identifiable {
+    enum Availability: Equatable {
+        case unselected, checking, ready, unavailable(String)
+
+        static func result(_ report: Report, for engine: Engine) -> Self {
+            guard report.engine == engine else { return .unavailable("检查结果已过期，请重新检查。") }
+            guard report.nodeReady else { return .unavailable("需要安装或更新这台 Mac 的运行环境。") }
+            guard !(engine == .codex ? report.codex : report.agy).isEmpty else {
+                return .unavailable("这台 Mac 上没有找到 " + engine.title + "，可以请 AI 安装。")
+            }
+            if report.issues.contains(where: { $0.contains("sandbox-exec") }) {
+                return .unavailable("这台 Mac 无法开启成员工作区保护。")
+            }
+            if engine == .antigravity && report.issues.contains(where: { $0.contains("ACP") || $0.contains("隔离成员设置") }) {
+                return .unavailable("请先更新 Antigravity，以支持成员工作区保护。")
+            }
+            guard report.ready, report.issues.isEmpty else {
+                return .unavailable("尚未确认 " + engine.title + " 可用，请让 AI 检查安装和登录。")
+            }
+            return .ready
+        }
+    }
+
     let id = UUID()
-    @Published var name = ""
-    @Published var workspaceName = ""
-    @Published var engine: Engine?
+    @Published var name = "" { didSet { if !issue.isEmpty { issue = "" } } }
+    @Published var workspaceName = "" { didSet { if !issue.isEmpty { issue = "" } } }
+    @Published private(set) var engine: Engine?
+    @Published private(set) var availability: Availability = .unselected
     @Published private(set) var issue = ""
     @Published private(set) var draft: WeChatModel?
+    private let inspect: @Sendable (Engine, Paths) -> Report
+    private var probe: Task<Void, Never>?
+    var ready: Bool { availability == .ready }
+
+    init(inspect: @escaping @Sendable (Engine, Paths) -> Report = { selected, paths in
+        Doctor.inspect(node: paths.node, codex: paths.codex, lark: "", verify: true,
+                       agy: paths.agy, engine: selected, requireFeishu: false, protectedMember: true)
+    }) {
+        self.inspect = inspect
+    }
+
+    // A preflight cannot open a QR window or change the primary account. The
+    // pairing step still performs its own verification immediately before scan.
+    func select(_ selected: Engine, in m: Model) {
+        guard m.memberSetup === self, draft == nil, !m.terminating else { return }
+        probe?.cancel()
+        engine = selected
+        availability = .checking
+        issue = ""
+        let paths = m.wx.savedPaths
+        probe = Task { [weak self, weak m, inspect] in
+            do { try await Task.sleep(nanoseconds: 120_000_000) } catch { return }
+            let report = await Task.detached(priority: .userInitiated) { inspect(selected, paths) }.value
+            guard !Task.isCancelled, let self, let m, !m.terminating, m.memberSetup === self,
+                  self.draft == nil, self.engine == selected else { return }
+            if m.wx.savedPaths != paths { self.select(selected, in: m); return }
+            self.availability = .result(report, for: selected)
+        }
+    }
 
     var cleanName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
     var suggestedName: String {
@@ -146,6 +198,7 @@ enum WeChatMembers {
     @discardableResult func prepare(in m: Model) -> WeChatModel? {
         guard m.memberSetup === self, draft == nil, !m.terminating else { return nil }
         guard let engine else { issue = "请先选择 Codex 或 Antigravity。"; return nil }
+        guard ready else { return nil }
         let clean = workspaceName.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = clean.isEmpty ? suggestedName : clean
         if let problem = m.memberNameIssue(cleanName, workspace: title) {
@@ -162,6 +215,7 @@ enum WeChatMembers {
 
     func check(in m: Model) {
         guard m.memberSetup === self, !m.terminating, !m.isBindingWeChat else { return }
+        guard ready else { return }
         guard m.wx.bound else { issue = "请先绑定微信主账号。"; return }
         guard let account = draft ?? prepare(in: m), account.engine == engine else { return }
         account.check(.pair, projects: m.projects)
@@ -169,6 +223,9 @@ enum WeChatMembers {
 
     func back() {
         guard draft?.binding != true, draft?.bound != true else { return }
+        if let report = draft?.report, let engine {
+            availability = .result(report, for: engine)
+        }
         draft?.showingQR = false
         draft?.shutdown()
         draft = nil
@@ -177,7 +234,10 @@ enum WeChatMembers {
 
     func cancel(in m: Model) {
         guard m.memberSetup === self, draft?.binding != true else { return }
+        probe?.cancel()
         back()
+        engine = nil
+        availability = .unselected
         m.memberSetup = nil
     }
 }

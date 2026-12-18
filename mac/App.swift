@@ -13,17 +13,6 @@ import Sparkle
     var lockFD:Int32 = -1
 
     func applicationDidFinishLaunching(_ n:Notification){
-        do{
-            try secureDir(store)
-            lockFD=Darwin.open(file("app.lock").path,O_CREAT|O_RDWR|O_CLOEXEC|O_NOFOLLOW,0o600)
-            guard lockFD>=0,flock(lockFD,LOCK_EX|LOCK_NB)==0 else {
-                NSRunningApplication.runningApplications(withBundleIdentifier:bundle.bundleIdentifier ?? "")
-                    .first(where:{$0.processIdentifier != getpid()})?.activate(options:[.activateAllWindows])
-                NSApp.terminate(nil);return
-            }
-        }catch{
-            let alert=NSAlert();alert.messageText="无法打开本机数据目录";alert.runModal();NSApp.terminate(nil);return
-        }
         updates=SPUStandardUpdaterController(startingUpdater:true,updaterDelegate:nil,userDriverDelegate:nil)
         model.autoUpdates=updates.updater.automaticallyChecksForUpdates
         model.setAutomaticChecks={ [weak self] enabled in
@@ -31,6 +20,7 @@ import Sparkle
             self?.model.autoUpdates=self?.updates.updater.automaticallyChecksForUpdates ?? enabled
         }
         model.checkUpdates={ [weak self] in self?.checkUpdates() }
+        model.prepareFirstLaunch()
         makeMenus()
         window=NSWindow(contentRect:NSRect(x:0,y:0,width:798,height:577),styleMask:[.titled,.closable,.resizable,.miniaturizable],backing:.buffered,defer:false)
         window.title="AgentLink";window.titleVisibility = .hidden;window.titlebarAppearsTransparent=true
@@ -49,6 +39,7 @@ import Sparkle
             self?.show(index,section:section)
         },quit:{[weak self] in self?.popup.performClose(nil);NSApp.terminate(nil)}))
         model.refresh={ [weak self] in self?.updateStatus() }
+        model.showFeedbackWindow={ [weak self] in self?.show(4) }
         model.showWechat={ [weak self] in self?.show(3) }
         model.showSetup={ [weak self] in self?.show(2) }
         updateStatus()
@@ -137,7 +128,22 @@ import Sparkle
         umask(0o077)
         if let code = Setup.handleCLI(Array(CommandLine.arguments.dropFirst())) { exit(code) }
         let app=NSApplication.shared
-        let delegate=Delegate();app.delegate=delegate
+        let lock:Int32
+        do { lock=try AppStorage.prepare(in:AppStorage.parent) }
+        catch AppStorage.Problem.busy {
+            NSRunningApplication.runningApplications(withBundleIdentifier:bundle.bundleIdentifier ?? "")
+                .first(where:{$0.processIdentifier != getpid()})?.activate(options:[.activateAllWindows])
+            return
+        } catch {
+            let alert=NSAlert()
+            alert.messageText="无法打开 AgentLink 数据目录"
+            alert.informativeText=error as? AppStorage.Problem == .conflict
+                ? "请检查「资源库 → Application Support」中的 FeishuCodex 和 AgentLink 文件夹。为避免覆盖，已暂停迁移，两个目录都已保留。"
+                : "请检查「资源库 → Application Support」中的配置、文件权限与剩余空间，修复后重新打开。迁移未完成时将自动继续。"
+            alert.runModal()
+            return
+        }
+        let delegate=Delegate();delegate.lockFD=lock;app.delegate=delegate
         app.setActivationPolicy(.accessory)
         withExtendedLifetime(delegate){app.run()}
     }

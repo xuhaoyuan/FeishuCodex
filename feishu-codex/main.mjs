@@ -88,8 +88,25 @@ const ERRORS = new Set([
   'writer_busy', 'turn_error', 'route_error', 'send_error', 'file_error',
   'card_failed','card_update_failed','wechat_expired','wechat_error',
 ]);
+// A new binding opts in once. Claim before submission so reconnects and
+// uncertain responses cannot generate duplicate DMs. Existing users opt out.
+export async function welcomeFeishu({base,cfg,transport,bridge,log}) {
+  const id=cfg.welcomeID;
+  if(typeof id!=='string'||!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id))return;
+  try {
+    writeFileSync(resolve(base,'.welcome-'+id.toLowerCase()),'',{flag:'wx',mode:0o600});
+  } catch(error) {
+    if(error.code!=='EEXIST')log('welcome_unavailable');
+    return;
+  }
+  try {
+    await transport.send(bridge.welcomeText());
+    log('welcome_submitted');
+  } catch { log('welcome_unavailable'); }
+}
+
 const EVENTS = new Set([
-  ...ERRORS, 'starting', 'ready', 'stopping', 'restart_requested', 'lark_ws_connected',
+  ...ERRORS, 'welcome_submitted', 'welcome_unavailable', 'starting', 'ready', 'stopping', 'restart_requested', 'lark_ws_connected',
   'approval_requested', 'approval_granted', 'approval_denied', 'stop_requested',
   'owner_message', 'reply_sent', 'project_changed', 'project_reset', 'thread_selected',
   'thread_new', 'thread_forked', 'manual_fork', 'section_failed', 'turn_start', 'turn_completed', 'turn_cancelled', 'result_delivered',
@@ -256,8 +273,11 @@ export async function serve({channel,base,readConfig,createTransport}) {
     await transport.start(m => bridge.receive(m), reason => {
       if (channel==='wechat') fail(reason);
       else void end(1);
-    });
-    if (!exiting && channel==='feishu') log('ready');
+    },channel==='wechat' ? {since:bridge.boundAt,text:()=>bridge.welcomeText()} : undefined);
+    if (!exiting && channel==='feishu') {
+      log('ready');
+      await welcomeFeishu({base,cfg,transport,bridge,log:whileActive});
+    }
   } catch (error) {
     if (!exiting) fail(ERRORS.has(error.message) ? error.message : 'startup_error');
   }

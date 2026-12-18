@@ -4,14 +4,25 @@ import Darwin
 
 /// This text deliberately includes no machine-specific path, login, diagnostics or event data.
 enum Setup {
+    static let environmentPrompt =
+        "请全程代我准备这台 Mac 上的 AgentLink 运行环境。找到 AgentLink.app 并校验签名完整性，按包内 Contents/Resources/AI-SETUP.md 的「仅准备使用环境」操作。" +
+        "运行 --environment-status，优先复用已有工具。需要选择时，只用日常语言问我习惯用 ChatGPT 还是 Google。" +
+        "请直接从官方来源安装或修复需要的 Node.js 和目标智能体，自己处理命令、路径和排错，复检直到可用，登录或授权时再让我操作。" +
+        "不输出凭据，不绑定账号，不更改已有配置、权限和项目。最后告诉我检查结果和下一步。"
+
+    @MainActor static func copyEnvironmentPrompt(_ board: NSPasteboard = .general) -> Bool {
+        board.clearContents()
+        return board.setString(environmentPrompt, forType: .string)
+    }
+
     static func instruction(channel: Channel, engine: Engine) -> String {
         let access = channel == .wechat
             ? "仅连接本人微信，二维码和验证码由我在本机处理。"
             : "优先复用本人的飞书机器人，未确认前不要新建。"
         return "请在这台 Mac 上配置 AgentLink，让" + channel.title + "连接 " + engine.title +
             "。在应用程序目录找到 AgentLink.app，先校验签名完整性，再按包内 Contents/Resources/AI-SETUP.md 的" +
-            channel.title + "步骤操作。检查 Node.js 和 " + engine.title +
-            " CLI，缺失时从官方来源协助安装。保留原有配置和项目，不输出凭据。" + access +
+            channel.title + "步骤操作。请直接检查 Node.js 和 " + engine.title +
+            " CLI，缺失时从官方来源安装，自动排错并复检，不要让我手动运行命令。保留原有配置和项目，不输出凭据。" + access +
             "登录、授权和绑定由我确认，完成后请核验连接。"
     }
     static func prompt(for engine: Engine) -> String {
@@ -22,19 +33,22 @@ enum Setup {
     }
     static func memberPrompt(for engine: Engine) -> String {
         "请在这台 Mac 上为 AgentLink 的微信成员准备 " + engine.title + " CLI。先校验 AgentLink.app 的签名完整性，再按包内 Contents/Resources/AI-SETUP.md 的微信成员说明检查 Node.js 和 " +
-        engine.title + " CLI，缺失时从官方来源协助安装。登录由我确认，不输出凭据。保留主账号和成员的绑定、智能体、工作区及权限。只核验依赖，扫码和切换由我在 App 内完成。"
+        engine.title + " CLI，缺失时从官方来源安装，自动排错并复检，不要让我手动运行命令。登录由我确认，不输出凭据。保留主账号和成员的绑定、智能体、工作区及权限。只核验依赖，扫码和切换由我在 App 内完成。"
     }
     static let ticket = file("setup-request.json")
     struct Request: Codable { let requestedAt: Int64; let engine:Engine?; var wechat:Bool? }
-    static func claim() -> Request? {
-        guard fm.fileExists(atPath:ticket.path) else { return nil }
-        let local = file("setup-" + UUID().uuidString)
-        do { try fm.moveItem(at:ticket,to:local) } catch { return nil }
+    static func take<T:Decodable>(_ type:T.Type, from url:URL, limit:Int) -> T? {
+        guard fm.fileExists(atPath:url.path) else {return nil}
+        let local = url.deletingLastPathComponent().appendingPathComponent("request-" + UUID().uuidString)
+        do { try fm.moveItem(at:url,to:local) } catch { return nil }
         defer { try? fm.removeItem(at:local) }
         var st=stat()
         guard lstat(local.path,&st)==0, st.st_mode & S_IFMT == S_IFREG, st.st_uid==getuid(),
-              st.st_nlink==1, st.st_size>0, st.st_size<256,
-              let r=decode(local,Request.self) else {return nil}
+              st.st_nlink==1, st.st_size>0, st.st_size<limit else {return nil}
+        return decode(local,type)
+    }
+    static func claim() -> Request? {
+        guard let r=take(Request.self,from:ticket,limit:256) else {return nil}
         let now=time()
         return r.requestedAt <= now && r.requestedAt >= now-90000 ? r : nil
     }
@@ -76,9 +90,16 @@ enum Setup {
                       legacy:fm.fileExists(atPath:oldAgent.path),pending:fm.fileExists(atPath:ticket.path))
     }
     static func handleCLI(_ args:[String]) -> Int32? {
-        guard let action=args.first, ["--setup-status","--setup-prompt","--setup","--wechat-status","--wechat-prompt","--wechat-setup"].contains(action) else {return nil}
+        if let code=Diagnosis.handleCLI(args) {return code}
+        guard let action=args.first, ["--environment-status","--setup-status","--setup-prompt","--setup","--wechat-status","--wechat-prompt","--wechat-setup"].contains(action) else {return nil}
         let selected=args.count==3 && args[1]=="--engine" ? Engine(rawValue:args[2]):nil
         guard args.count==1 || selected != nil else {print("可使用 --engine codex 或 --engine antigravity");return 2}
+        if action=="--environment-status" {
+            guard let bytes=try? JSONSerialization.data(withJSONObject:LocalEnvironment.status(selected),
+                                                        options:[.sortedKeys]) else{return 1}
+            print(String(decoding:bytes,as:UTF8.self))
+            return 0
+        }
         if action=="--wechat-prompt" {
             print(wechatPrompt(for:selected ?? decode(WeChatProfile.location,WeChatProfile.self)?.engine ?? .codex));return 0
         }
@@ -143,7 +164,8 @@ enum Setup {
         return copied
     }
     func handleSetupRequest(){
-        guard !isLocked,!wx.locked,!weChatPairing,!isBindingWeChat,!terminating,let request=Setup.claim() else{return}
+        guard !isLocked,!wx.locked,!weChatPairing,!isBindingWeChat,!showingFeedback,!terminating,let request=Setup.claim() else{return}
+        awaitingEngine=nil
         if request.wechat==true {
             showWechat()
             guard !wx.bound else {return}

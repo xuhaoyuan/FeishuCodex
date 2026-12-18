@@ -35,8 +35,8 @@ async function main(){
   await serve({
     channel:'wechat',base,
     readConfig:()=>readSetup(process.stdin),
-    createTransport:({owner,botId,baseURL,token,boundAt},log)=>new WeChat({
-      owner,botId,baseURL,token,boundAt,log,store:storeState(resolve(base,'cursor.json')),
+    createTransport:({owner,botId,baseURL,token,boundAt,welcome},log)=>new WeChat({
+      owner,botId,baseURL,token,boundAt,welcome,log,store:storeState(resolve(base,'cursor.json')),
     }),
   });
 }

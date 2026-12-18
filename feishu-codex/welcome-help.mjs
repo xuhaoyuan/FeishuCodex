@@ -1,0 +1,89 @@
+import {shortcuts} from './lark-chat.mjs';
+
+// Never interpolate a workspace, account, thread, file or message into the
+// introduction. The transport decides when a new binding can receive it.
+function inputs({channel,engine,inbox}){
+  if(channel==='wechat')return engine==='codex'
+    ?'可以发文字、语音、截图或文件。'
+    :'可以发文字或微信已转写的语音，暂不接收图片和文件。';
+  return engine==='codex'&&inbox?'可以发文字、截图或文件。':'请发文字提问。';
+}
+
+function scope({member}){
+  switch(member?.access){
+    case 'private':return '仅限你的专属工作区。';
+    case 'shared':return '可切换共享工作区，操作仅限当前目录。';
+    case 'owner':return '已授予主账号权限，操作可能影响工作区外的文件。';
+    default:return '';
+  }
+}
+
+export function welcomeText(route){
+  return [
+    route.routeName+' 已连接',
+    inputs(route)+'我能回答问题、整理资料，也能处理工作区里的文件。',
+    '试试发「帮我列一份周末出行清单，按用途分类」。',
+    scope(route),
+    '/状态 看进度  ·  /会话 续聊  ·  /帮助 看全部用法',
+  ].filter(Boolean).join('\n');
+}
+
+// Keep the issued controls and callback names of the original Feishu menu.
+// The full guide is one tap away, with the same text used on card failure.
+export function helpMenu(route){
+  const menu=shortcuts(route.engineName);
+  menu.subtitle=inputs(route)+'任务中也可以补充要求。';
+  const sessions=menu.rows.find(row=>row.action==='sessions');
+  sessions.detail+='   ·   /继续 编号'+(route.engine==='antigravity'?'   ·   /分支':'');
+  menu.rows.push({title:'回复显示',detail:'/流式 开启或关闭   ·   /进度 自动或关闭'});
+  menu.note='点「完整说明」或发 /指令 查看用法。仅限本人私聊，请勿发送密码、密钥或验证码。';
+  return menu;
+}
+
+export function helpText(route){
+  const {channel,engine,member,protectedMember,panels,inbox,reviewStore}=route;
+  const wechat=channel==='wechat',agy=engine==='antigravity';
+  const section=(...lines)=>lines.filter(Boolean).join('\n');
+  return [
+    section(route.routeName+' · 仅限本人私聊',inputs(route)+
+      (inbox?(member?'可引用本账号当前对话中能核对的消息追问。':'可引用当前对话中能核对的消息追问。'):''),
+      panels&&'/菜单 打开快捷操作卡片，或发 /指令 查看这份说明。'),
+    section('【任务】',
+      agy||protectedMember?'直接发消息交代任务，补充要求会在本轮正常结束后处理。':
+        '直接发消息交代任务。中途可以补充要求，赶不上本轮的会在本轮正常结束后处理。',
+      '/状态　查看当前工作区、会话和进度',
+      '/停止　中断任务并清空待处理消息，已开始的上传无法撤回',
+      '/结果　取回当前对话上一条文字答复，最多保留 30 分钟'),
+    section('【工作区与会话】',scope(route),
+      '/项目　查看可用工作区，可加关键词筛选',
+      member?.access!=='private'&&'/切换 编号　选择工作区，也可用完整名称',
+      member?'/会话 或 /分区　只列出本账号在当前工作区与该智能体的对话，可加关键词':
+        '/会话　查看当前工作区的最近对话，可加关键词',
+      !member&&'/分区　只看当前渠道分组中的会话，可加关键词',
+      panels&&'/搜索 关键词　搜索会话标题和预览，多个词用空格隔开',
+      '/继续 编号　接着聊，列表 10 分钟内有效',
+      '/新建　下一条消息开始新对话',
+      agy&&!protectedMember&&'/分支　从当前对话另开分支，需本机版本支持',
+      agy&&!protectedMember&&'这里的会话不包含 Antigravity 桌面版和编辑器中的聊天。'),
+    section('【文件与审批】',
+      '/文件 报告.pdf　按相对路径取回当前工作区的文件，单个最多 30 MB，逐个确认',
+      wechat?'支持日志、图片、文档和构建包等。':'支持图片、PDF、Office 文档、MP4 和构建包。',
+      inbox&&'/清理附件　清除本机临时附件和引用缓存，保留项目文件',
+      protectedMember?'成员可在当前目录读写、删除文件。任务命令不能联网或越过目录，只有 Mac 管理者能更改权限。':
+        agy?'普通编辑可能直接执行，请先核对工作区。':'按需审批。允许范围内可直接执行命令、修改或删除工作区文件。',
+      wechat&&reviewStore&&!protectedMember&&('/自动审批　查看设置，加「开启」或「关闭」可切换。'+
+        (agy?'开启后优先使用 Auto，仍可能需要确认。':'仅对本账号的当前智能体生效。')),
+      '/测试审批　试用'+(wechat?'文字审批':'审批卡片')+'，不执行命令或传文件',
+      wechat?'核对后引用审批消息回复「批准」或「拒绝」，也可复制带口令的一整行发送。':
+        '核对后在审批卡片点「批准一次」或「拒绝」。',
+      '5 分钟未确认会自动拒绝。普通对话不会批准操作。'),
+    wechat?section('【回复偏好】',
+      '/反馈　文字进展，可加「自动」或「关闭」',
+      '/进度　输入状态和长任务进度，可加「自动」或「关闭」'):
+      panels&&section('【回复偏好】',
+        '/进度　表情和长任务进度卡，可加「自动」或「关闭」',
+        '/流式　实时显示回答，可加「开启」或「关闭」',
+        '/测试流式　用模拟文字测试实时显示，不调用智能体'),
+    '指令请单独发文字。不要发送密码、验证码或密钥。',
+  ].filter(Boolean).join('\n\n');
+}

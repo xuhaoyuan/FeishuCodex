@@ -7,8 +7,9 @@ import {taskProgress} from './progress.mjs';
 import {taskFeedback,wechatAssistant} from './feedback.mjs';
 import {assistantFeedback,cleanFeedback} from './lark-assistant.mjs';
 import {answerStream,testStream} from './lark-stream.mjs';
+import {welcomeText,helpMenu,helpText} from './welcome-help.mjs';
 import {searchSessions} from './session-search.mjs';
-import {LarkPanels,browse,dashboard,shortcuts,deliver,trackTurn,shortcutsByLabel,searchView} from './lark-chat.mjs';
+import {LarkPanels,browse,dashboard,deliver,trackTurn,shortcutsByLabel,searchView} from './lark-chat.mjs';
 import {basename,extname,isAbsolute,resolve,sep} from 'node:path';
 import {idString as wechatMessageId} from './wechat.mjs';
 
@@ -16,47 +17,6 @@ const engineNames={codex:'Codex',antigravity:'Antigravity'};
 const channelNames={feishu:'飞书',wechat:'微信'};
 const reviewEvents={active:'review_active',manual:'review_manual',approved:'review_approved',
   denied:'review_denied',timedOut:'review_timed_out',aborted:'review_aborted'};
-const help=({engine,channel,routeName,member,protectedMember})=>[
-  routeName+' · 仅限本人私聊',
-  '直接发文字即可提问或交代任务。默认在独立工作区运行。',
-  '执行中可以直接补充要求或提出新问题。'+(engine==='codex'&&!protectedMember?'我会按顺序接收，赶不上本轮的消息会接着处理。':'本轮结束后会接着处理。'),
-  '普通消息不会批准操作。发 /停止 可中断任务并清空待处理消息。',
-  '/项目 [关键词]　查看项目',
-  '/切换 名称或编号　选择目录',
-  member?'/会话 [关键词]　只看本账号在当前项目的 '+engineNames[engine]+' 对话':
-    engine==='antigravity'?'/会话 [关键词]　查看 Antigravity CLI 会话，不含桌面版和 IDE 的聊天':'/会话 [关键词]　查看当前项目最近的对话',
-  '/分区 [关键词]　只看当前渠道和项目的分组对话',
-  '/继续 编号　接续选中的对话',
-  ...(engine==='antigravity'&&!protectedMember?['/分支　复制当前 CLI 对话，下一条消息在新分支继续']:[]),
-  '/新建　下一条消息开启新对话',
-  '/状态　查看工作区、会话和进度',
-  '/结果　取回最近一次答复，30 分钟内有效',
-  ...(channel==='wechat'?[
-    protectedMember?'工作区权限只能由 Mac 管理。成员任务不能申请扩大权限。':'/自动审批　查看设置，可加「开启」或「关闭」。按微信绑定和智能体分别保存，切换项目或重启后保留。',
-    ...(engine==='antigravity'&&!protectedMember?['默认优先使用 Antigravity Auto，允许直接修改文件及运行安全命令。需要你确认的操作仍会发来审批。']:[]),
-    (engine==='antigravity'?'可发送文字或微信已转写的语音。':'发截图、语音、日志或文件即可提问。多图可连续发送，再补一句问题。')+
-      (member?'引用追问只支持当前对话中可核对的消息。':'引用旧消息可以接着问。'),
-    '/文件 相对路径　取回项目内的日志、图片、报告或构建包，单个最多 30 MB',
-    '/清理附件　清除当前微信绑定的本地附件和引用缓存',
-    '/反馈 自动 或 /反馈 关闭　让助手按需发送文字进展',
-    '/进度 自动 或 /进度 关闭　让助手按需使用微信输入状态和长任务进度',
-    '/测试审批　试用文字审批，不会执行命令或发送文件',
-    '核对操作后，直接复制审批消息末尾的「批准 口令」或「拒绝 口令」整行发送。也可引用原消息回复「批准」或「拒绝」。5 分钟内有效。',
-  ]:[
-    '/菜单　打开快捷操作卡片，选择会话、工作区或查看状态',
-    '/搜索 关键词　搜索当前项目的会话标题和列表预览，支持多个关键词',
-    '/流式 开启 或 /流式 关闭　设置回答正文的实时显示',
-    '/测试流式　使用模拟文字验证流式卡片，不调用智能体',
-    '/进度 自动 或 /进度 关闭　由助手按需选择表情和长任务进度卡',
-    ...(engine==='codex'?['可发送截图或普通文件，再补充问题。用 /清理附件 清除本机缓存。']:[]),
-    '可引用本次连接内同一对话的消息追问。审批和指令请单独操作。',
-    '/文件 相对路径　取回项目内的构建包、图片或报告',
-    '/测试审批　试用审批卡片，不会执行命令或发送文件',
-    '收到审批卡片时，请核对内容再点「批准一次」或「拒绝」。5 分钟后自动拒绝。',
-  ]),
-  protectedMember?'仅在当前目录运行受保护的本地文件和文本命令。':engine==='codex'?'按需审批。沙箱内可直接运行命令和改删工作区文件，越界需申请。':'项目内普通编辑可能直接执行。',
-  '不要发送密码、验证码或密钥。'
-].join('\n');
 const suspect=/(?:-----BEGIN [\w ]*PRIVATE KEY-----|\b(?:sk-[\w-]{20,}|gh[pousr]_[\w]{20,}|AKIA[A-Z0-9]{16}|AIza[\w-]{32,}|ya29\.[\w.-]{16,}|eyJ[\w-]{18,}\.[\w-]{8,}\.)|(?:secret|password|passphrase|passwd|(?:auth|session)?[_-]?token|session[_-]?id|set-cookie|api[-_]?key|(?:access|refresh|id|bot|context)[-_]?token|authorization|cookie|appsecret|client_secret|private_key)\s*["']?\s*[:=]\s*\S|bearer\s+\S{8,}|https?:\/\/[^\s/]+:[^\s/]+@|\.lark-cli|\.codex\/auth\.json|\.gemini\/(?:[^\s/]+\/)?(?:oauth|credentials|auth\.json|tokens?\.json)|\bsecurity\s+(?:find|dump)-|\bvault\s+read\b)/i;
 const hidden=/[\x00-\x08\x0b-\x1f\x7f-\x9f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/;
 export const safeText=s=>suspect.test(s)?'内容可能包含凭据，已暂停转发。请在 Mac 上查看。':s;
@@ -113,6 +73,27 @@ function threadsFor(state,channel,engine){
   const channels=state.channelThreads??={};
   const bindings=channels[channel]??={};
   return bindings[engine]??={};
+}
+
+// Version 1.11.1 only supported Codex for protected members. Keep that key.
+function memberGroup(access,engine){
+  if(access==='owner')return 'Wechat'+engineNames[engine];
+  return engine==='codex'?'微信成员会话':'微信成员会话 · '+engineNames[engine];
+}
+
+// Run before resolving the selected thread. The other engine may not start
+// again until much later, so move both of its indexes on the same save.
+function relocateMemberState(state,{access,relocation:{from,to}}){
+  if(state.current===from)state.current=to;
+  function move(map){
+    if(!map||!Object.hasOwn(map,from))return;
+    if(!Object.hasOwn(map,to))map[to]=map[from];
+    delete map[from];
+  }
+  for(const engine of Object.keys(engineNames)){
+    move(state.channelThreads?.wechat?.[engine]);
+    move(state.agentLinkGroups?.[memberGroup(access,engine)]);
+  }
 }
 
 export class Bridge {
@@ -174,6 +155,7 @@ export class Bridge {
     // filter across permission changes, never the old context or project.
     const seen=member&&Array.isArray(previousState?.seen)?previousState.seen.slice(-1000):[];
     this.s=previousState && previousState.scope===scope ? previousState : {idx:0,threads:{},seen,scope};
+    if(member?.relocation&&this.s===previousState)relocateMemberState(this.s,member);
     this.threads=threadsFor(this.s,channel,engine);
     // A selected member thread is valid only if it was also linked to this
     // engine's group in this exact workspace. Don't import orphaned IDs.
@@ -224,9 +206,7 @@ export class Bridge {
     return prefix+(this.manualFallback?'本轮转人工审批':'自动审批已开启，必要时请你确认');
   }
   get sectionName(){return this.protectedMember?'微信成员会话 · '+this.engineName:(this.channel==='wechat'?'Wechat':'Feishu')+this.engineName}
-  // Version 1.11.1 only supported Codex for members. Preserve those IDs, but
-  // never import them into a different agent when switching providers.
-  get #groupKey(){return this.protectedMember&&this.engine==='codex'?'微信成员会话':this.sectionName}
+  get #groupKey(){return this.member?memberGroup(this.member.access,this.engine):this.sectionName}
   #linked(cwd){
     const ids=this.s.agentLinkGroups?.[this.#groupKey]?.[cwd];
     return Array.isArray(ids)?ids.filter(id=>typeof id==='string'&&id):[];
@@ -251,6 +231,7 @@ export class Bridge {
       throw error;
     }
   }
+  welcomeText(){return welcomeText(this)}
   get routeName(){return 'AgentLink · '+channelNames[this.channel]+' → '+this.engineName}
   get activity(){
     if(this.uploading)return 'uploading';
@@ -493,8 +474,8 @@ export class Bridge {
       ?'请核对原审批消息，复制末尾带口令的一整行直接发送。'
       :'请附上本次审批口令。');
     if(this.panels&&['菜单','menu','帮助','start'].includes(cmd))
-      return this.#panel(chatId,shortcuts(this.engineName),help(this),input.panelId);
-    if(cmd==='帮助'||cmd==='start'||(cmd==='指令'&&this.panels))return this.say(help(this));
+      return this.#panel(chatId,helpMenu(this),helpText(this),input.panelId);
+    if(cmd==='帮助'||cmd==='start'||(cmd==='指令'&&this.panels))return this.say(helpText(this));
     if(cmd==='自动审批'&&this.protectedMember)return this.say(this.reviewLabel+'。权限只能由 Mac 上的管理者更改。');
     if(cmd==='自动审批'&&this.reviewStore){
       if(!arg)return this.say('微信 '+this.engineName+' · '+this.reviewLabel+'。\n'+

@@ -6,7 +6,7 @@ import Darwin
 
 let fm = FileManager.default
 let home = fm.homeDirectoryForCurrentUser
-let store = home.appendingPathComponent("Library/Application Support/FeishuCodex")
+let store = AppStorage.current(in:AppStorage.parent)
 let userAgent = home.appendingPathComponent("Library/LaunchAgents/local.feishu.codex.menu.plist")
 let oldAgent = userAgent.deletingLastPathComponent().appendingPathComponent("local.feishu.codex.plist")
 let bundle = Bundle.main
@@ -61,6 +61,7 @@ struct Config:Codable {
     var enabled:Bool?
     var agy:String?
     var bindings=Bindings(feishu:.codex)
+    var welcomeID:UUID?
     var paths: Paths {Paths(node:node ?? "",codex:codex,lark:lark,agy:agy ?? "")}
 }
 struct Health:Codable,Equatable {
@@ -86,6 +87,7 @@ struct Health:Codable,Equatable {
     var canInterrupt:Bool {hasTask && activity != "stopping" && activity != "uploading"}
 }
 let eventText=[
+    "welcome_submitted":"已提交连接欢迎消息","welcome_unavailable":"欢迎消息未确认，可发送 /帮助",
     "review_enabled":"已设置为优先自动审核","review_disabled":"已关闭自动审核",
     "review_unreadable":"未能读取自动审核设置，使用人工审批",
     "review_active":"本轮使用自动审核","review_manual":"本轮使用人工审批",
@@ -200,6 +202,36 @@ func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
         return label
     }
     @Published var tab=0
+    @Published var awaitingEngine: Channel?
+    @Published var showingAddMenu = false
+    @Published var helpPanel: HelpPanel?
+    var showingFeedback: Bool {helpPanel != nil}
+    var showFeedbackWindow: () -> Void = {}
+    var environmentOrigin: EnvironmentOrigin = .home
+    enum EnvironmentOrigin { case welcome, home, settings }
+    static let environmentPage = 5
+    private static let introductionKey = "AgentLinkEnvironmentIntroduced"
+
+    func prepareFirstLaunch(defaults: UserDefaults = .standard) {
+        guard !defaults.bool(forKey: Self.introductionKey) else { return }
+        let saved = config != nil || wx.bound || !members.isEmpty || damagedConfig ||
+            !memberIssue.isEmpty || fm.fileExists(atPath: WeChatProfile.location.path)
+        defaults.set(true, forKey: Self.introductionKey)
+        guard !saved, !fm.fileExists(atPath: Setup.ticket.path), !fm.fileExists(atPath:Diagnosis.ticket.path), tab == 0 else { return }
+        openEnvironment(.welcome)
+    }
+
+    func openEnvironment(_ origin: EnvironmentOrigin) {
+        guard !weChatPairing, !isBindingWeChat, !showingFeedback else { return }
+        environmentOrigin = origin
+        navigate(Self.environmentPage)
+    }
+
+    func finishEnvironment(addUser: Bool) {
+        guard tab == Self.environmentPage else { return }
+        navigate(!addUser && environmentOrigin == .settings ? 4 : 0)
+        if addUser && tab == 0 { showingAddMenu = true }
+    }
     @Published var detail:ChannelSection = .connection
     @Published var weChatRoute:WeChatAccountRoute?
     var returnToMember:UUID?
@@ -323,6 +355,7 @@ func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
         }
         reconcileProject()
         handleSetupRequest()
+        handleDiagnosisRequest()
         refresh()
     }
     func check(activate:Bool=false,apply:Bool=false,assist:Bool=false,preservePause:Bool=false){
@@ -371,10 +404,10 @@ func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
                 if assist && self.config != nil {return}
                 guard !self.busy else {self.issue="请等待当前任务完成再应用设置。";return}
                 if changed {
-                    guard confirm("改绑当前飞书账号？","将解除原账号的访问权限，并清空项目列表和对话关联。项目文件和智能体历史不会删除。","更换账号") else{return}
+                    guard confirm("改绑当前飞书账号？","将解除原账号的访问权限，并清空项目列表和对话关联。项目文件和智能体历史不会删除。新账号连接后会收到一条使用说明。","更换账号") else{return}
                 }else if self.config==nil {
                     let who=result.name.isEmpty ? "用户尾号 "+String(result.owner.suffix(6)) : result.name
-                    guard confirm("允许本人从飞书发起任务？","\(who) · 应用尾号 \(result.appId.suffix(6))\n仅接受本人的私聊。\(selected.title) 可在选定的工作区修改文件和执行命令。请核对账号后确认。","绑定并启动") else{return}
+                    guard confirm("允许本人从飞书发起任务？","\(who) · 应用尾号 \(result.appId.suffix(6))\n仅接受本人的私聊。\(selected.title) 可在选定的工作区修改文件和执行命令。连接后会向你发送一条使用说明。请核对账号后确认。","绑定并启动") else{return}
                     guard !self.damagedConfig,FeishuSetup.inspect(FeishuSetup.target) == .bound else{
                         self.issue="本机配置已变更，请重新检查连接。";return
                     }
@@ -389,7 +422,8 @@ func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
         let cfg=Config(owner:result.owner,appId:result.appId,
                        codex:result.codex.isEmpty ? config?.codex ?? "" : result.codex,
                        lark:result.lark,projects:list,node:result.node,enabled:enabled,
-                       agy:result.agy.isEmpty ? config?.agy : result.agy,bindings:Bindings(feishu:result.engine))
+                       agy:result.agy.isEmpty ? config?.agy : result.agy,bindings:Bindings(feishu:result.engine),
+                       welcomeID:config == nil || reset ? UUID() : config?.welcomeID)
         reconfigure(cfg,reset:reset,verified:result.engine,keepDraft:keepDraft)
     }
     func reconfigure(_ cfg:Config,reset:Bool=false,verified:Engine?=nil,keepDraft:Bool=false){

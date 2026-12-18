@@ -8,7 +8,13 @@ import Foundation
 struct SetupTests {
     static func main() throws {
         SleepTests.run()
+        try StorageTests.run()
         try MemberTests.run()
+        try EnvironmentTests.run()
+        try FeedbackTests.run()
+        try DiagnosisTests.run()
+        try DiagnosisViewTests.run()
+        try userJourney()
         let project = Project(name:"PRIVATE_PROJECT_5179", cwd:"/Users/fixture-771/PRIVATE_PROJECT_5179")
         var report = Report()
         report.appId = "cli_fixture_529164"
@@ -244,7 +250,7 @@ struct SetupTests {
                 for width:CGFloat in [710,750,870] { // Window widths minus the 25 pt side insets.
                     let host = NSHostingController(rootView:SetupCard(m:m))
                     let size = host.sizeThatFits(in:CGSize(width:width,height:1000))
-                    precondition(size.width > 0 && size.width <= width+1 && size.height > 0 && size.height <= 210,
+                    precondition(size.width > 0 && size.width <= width+1 && size.height > 0 && size.height <= (installed ? 210 : 244),
                                  "SetupCard too large at \(width) pt: \(size)")
                     layouts += 1
                 }
@@ -275,7 +281,7 @@ struct SetupTests {
                 for width: CGFloat in [710, 750, 870] {
                     let host = NSHostingController(rootView: card)
                     let size = host.sizeThatFits(in: CGSize(width: width, height: 1000))
-                    precondition(size.width > 0 && size.width <= width + 1 && size.height > 0 && size.height <= 210,
+                    precondition(size.width > 0 && size.width <= width + 1 && size.height > 0 && size.height <= (m.wx.bound ? 210 : 244),
                                  "WeChat setup too large at \(width) pt: \(size)")
                     layouts += 1
                 }
@@ -419,6 +425,44 @@ struct SetupTests {
         print("PASS · \(count) setup reports, 6 private pasteboard checks, \(layouts) SetupCard layouts")
     }
     // Only render and measure synthetic bindings. Never submit a switch or contact a CLI.
+    private static func userJourney() throws {
+        let m = Model()
+        let suite = "AgentLink-SetupTests-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName:suite)!
+        defer { defaults.removePersistentDomain(forName:suite) }
+        let hasUser = m.dashboardCount > 0
+        m.prepareFirstLaunch(defaults:defaults)
+        if hasUser { precondition(m.tab == 0) }
+        if m.tab == Model.environmentPage {
+            precondition(m.environmentOrigin == .welcome)
+            m.backFromPage()
+        }
+        m.prepareFirstLaunch(defaults:defaults)
+        precondition(m.tab == 0 && !m.showingAddMenu)
+        m.navigate(4)
+        m.openEnvironment(.settings)
+        precondition(m.tab == Model.environmentPage)
+        m.backFromPage()
+        precondition(m.tab == 4)
+        m.openEnvironment(.settings)
+        m.finishEnvironment(addUser:true)
+        precondition(m.tab == 0 && m.showingAddMenu)
+        m.config=nil
+        precondition(m.addUser(.feishu))
+        precondition(m.tab == Channel.feishu.id && m.awaitingEngine == .feishu)
+        precondition(!m.showingAddMenu && !m.checking && !m.copiedSetup)
+        m.backFromPage()
+        precondition(m.tab == 0 && m.awaitingEngine == nil)
+        m.navigate(4)
+        m.helpPanel = .feedback
+        m.navigate(2)
+        precondition(m.tab == 4 && !m.addUser(.feishu))
+        m.helpPanel=nil
+        m.backFromPage()
+        precondition(m.tab == 0)
+        print("PASS · First-run eligibility, returning from setup, choosing a channel and retaining feedback drafts")
+    }
+
     private static func memberEngineControls() {
         let m = Model()
         var layouts = 0

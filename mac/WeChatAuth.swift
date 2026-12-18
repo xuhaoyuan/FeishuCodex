@@ -390,7 +390,7 @@ private struct WeChatLoginAPI {
                 Text(accessNotice)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(12).background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
-                Text("取消后，AgentLink 不会保存本次授权凭据。")
+                Text("首次连接会发送使用说明。取消则不保存本次授权凭据。")
                     .font(.callout).foregroundStyle(.secondary)
             }
         case .failed(let message):

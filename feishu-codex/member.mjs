@@ -30,18 +30,25 @@ export function memberPolicy(cfg,base,expected){
   checkRoot(base);
   const data=dirname(dirname(base)),personal=join(dirname(base),'members',id,'workspace');
   if(!projects.length||projects[0].cwd!==personal||(access==='private'&&projects.length!==1))fail();
+  // The Mac app renames its data directory in place. Reproduce the original
+  // scope for this one directory, never treating its old name as a grant.
+  const legacy=basename(data)==='AgentLink'?join(dirname(data),'FeishuCodex'):undefined;
+  const relocation=legacy?{from:join(legacy,'wechat','members',id,'workspace'),to:personal}:undefined;
+  const reserved=[data,legacy].filter(Boolean).map(dir=>dir.toLowerCase()+sep);
   const roots=new Map();
   for(const {cwd} of projects){
-    const path=cwd.toLowerCase()+sep,root=data.toLowerCase()+sep;
-    if(cwd!==personal && (path.startsWith(root)||root.startsWith(path)))fail();
+    const path=cwd.toLowerCase()+sep;
+    if(cwd!==personal && reserved.some(root=>path.startsWith(root)||root.startsWith(path)))fail();
     const fileID=checkRoot(cwd);
     if([...roots.values()].includes(fileID))fail();
     roots.set(cwd,fileID);
   }
-  const scope=hash(JSON.stringify([id,access,since,[...roots],cfg.owner,cfg.botId,cfg.boundAt]));
+  const scopeRoots=[...roots];
+  if(relocation)scopeRoots[0][0]=relocation.from;
+  const scope=hash(JSON.stringify([id,access,since,scopeRoots,cfg.owner,cfg.botId,cfg.boundAt]));
   // Switching engines fences late messages without invalidating the other
   // engine's history. Changing the grant invalidates both histories.
-  return {access,engine:cfg.engine,scope,since:Math.max(since,cfg.memberEngineAt??0),check(cwd){
+  return {access,engine:cfg.engine,scope,relocation,since:Math.max(since,cfg.memberEngineAt??0),check(cwd){
     if(!roots.has(cwd)||checkRoot(cwd)!==roots.get(cwd))fail();
   }};
 }
@@ -128,6 +135,12 @@ export class MemberAgent {
     const saved=history.read();
     this.rows=saved?.scope===this.historyScope&&Array.isArray(saved.rows)?saved.rows:[];
     if(saved&&saved.scope!==this.historyScope)history.write({scope:this.historyScope,rows:[]});
+    const move=policy.relocation;
+    if(move&&this.rows.some(row=>row?.cwd===move.from)){
+      // Titles and messages may themselves contain paths. Leave them intact.
+      this.rows=this.rows.map(row=>row?.cwd===move.from?{...row,cwd:move.to}:row);
+      history.write({...saved,rows:this.rows});
+    }
   }
   async list(cwd){
     this.policy.check(cwd);
