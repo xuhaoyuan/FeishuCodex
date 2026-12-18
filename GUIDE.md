@@ -2,9 +2,9 @@
 
 在个人微信或飞书里私聊自己的机器人，由 Mac 上的 Codex 或 Antigravity 处理任务。可以只开一个渠道，也可以两个一起用。
 
-**1.14.0（构建号 35）**　可以直接说出要取回的文件，按提示核对[访问范围](#跨目录审批)和[发送清单](#从-mac-取回文件)。飞书账号卡片与微信一致。遇到 [Codex 登录、权限或限额问题](#智能体报错)，可从首页打开对应账号查看处理建议。
+**1.15.0（构建号 36）**　全面升级 Antigravity 原生 ACP 体验：复用常驻连接并支持中途插话，飞书与微信主账号均支持默认 Auto 模式、`/自动审批`、`/额度`、`/模型`、`/思考`、图片/PDF/音频/文本多模态附件分析与 AI 进展反馈；在 Codex 与 Antigravity 之间切换时会向对应渠道发送一次切换就绪确认。
 
-[下载 AgentLink 1.14.0（Apple 芯片）](https://github.com/xuhaoyuan/FeishuCodex/releases/download/v1.14.0/AgentLink-1.14.0-arm64.dmg) · [查看发布说明和校验文件](https://github.com/xuhaoyuan/FeishuCodex/releases/tag/v1.14.0)
+[下载 AgentLink 1.15.0（Apple 芯片）](https://github.com/xuhaoyuan/FeishuCodex/releases/download/v1.15.0/AgentLink-1.15.0-arm64.dmg) · [查看发布说明和校验文件](https://github.com/xuhaoyuan/FeishuCodex/releases/tag/v1.15.0)
 
 ## 安装与升级
 
