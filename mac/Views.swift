@@ -157,7 +157,7 @@ struct WindowRoot:View {
             }
         }
     }
-    private var accountPage:Bool {channel == .wechat && (m.detail != .connection || m.weChatRoute != nil)}
+    private var accountPage:Bool {(channel == .feishu && m.detail != .connection) || (channel == .wechat && (m.detail != .connection || m.weChatRoute != nil))}
 
     @ViewBuilder private func page(_ c:Channel)->some View {
         if c == .wechat {
@@ -179,14 +179,21 @@ struct WindowRoot:View {
             }
         } else {
             switch m.detail {
-            case .connection:ConfigPane(m:m)
+            case .connection:
+                if let config = m.config { FeishuAccountPane(m: m, config: config) }
+                else { ConfigPane(m:m) }
             case .workspace:ProjectsPane(m:m,channel:c)
             case .history:ChannelActivity(m:m,channel:c)
             }
         }
     }
     @ViewBuilder private var accountHeading:some View {
-        if let account=m.routedWeChatAccount {
+        if channel == .feishu {
+            Image(systemName:"chevron.right").font(.caption.bold()).foregroundStyle(.tertiary)
+            Text("飞书机器人").font(.headline)
+            Image(systemName:"chevron.right").font(.caption.bold()).foregroundStyle(.tertiary)
+            Text(m.detail.rawValue).font(.headline).fixedSize()
+        } else if let account=m.routedWeChatAccount {
             Image(systemName:"chevron.right").font(.caption.bold()).foregroundStyle(.tertiary)
             Text(account.memberID == nil ? "主账号":account.memberName)
                 .font(.headline).lineLimit(1).truncationMode(.middle)
@@ -203,7 +210,10 @@ struct WindowRoot:View {
                 if accountPage {accountHeading}
             }
             Spacer()
-            if accountPage, let account=m.routedWeChatAccount, let p=account.profile {
+            if accountPage, c == .feishu, let config = m.config {
+                Text("应用尾号 " + config.appId.suffix(6) + "  ·  " + m.activeEngine.title)
+                    .font(.callout).foregroundStyle(.secondary).fixedSize()
+            } else if accountPage, let account=m.routedWeChatAccount, let p=account.profile {
                 Text("尾号 "+p.ownerLabel+"  ·  "+account.actual.title)
                     .font(.callout).foregroundStyle(.secondary).fixedSize()
             } else if let c,!accountPage, m.awaitingEngine != c {
@@ -216,14 +226,6 @@ struct WindowRoot:View {
             }
         }
         .frame(minHeight:38)
-        .overlay {
-            if c == .feishu, m.config != nil {
-                Picker("渠道页面",selection:$m.detail) {
-                    ForEach(ChannelSection.allCases){section in Text(section.rawValue).tag(section)}
-                }.labelsHidden().pickerStyle(.segmented).controlSize(.large).frame(width:294)
-                    .disabled(m.weChatPairing)
-            }
-        }
         .padding(.horizontal,24).padding(.top,6).padding(.bottom,16)
     }
     private var back:some View {
@@ -382,9 +384,12 @@ private struct UserRow: View {
     private var status: String {
         if let account {
             if account.checking { return "检查中" }
+            if account.enabled && account.issue.isEmpty && !account.expired,
+               let status = account.health.taskFailureStatus(for: account.actual) { return status }
             return account.label
         }
         if m.busy { return m.activity }
+        if m.enabled && m.issue.isEmpty, let status = m.health.taskFailureStatus(for: m.activeEngine) { return status }
         if !m.enabled && m.config?.enabled == false && m.issue.isEmpty { return "已暂停" }
         return m.channelLabel(.feishu)
     }
@@ -487,12 +492,13 @@ struct ChannelActivity:View {
                         LazyVStack(spacing:0){
                             ForEach(items){item in
                                 HStack(spacing:12){
-                                    let error=item.code.contains("error") || ["writer_busy","wechat_expired","workspace_busy"].contains(item.code)
+                                    let error=AgentFailure(rawValue:item.code) != nil || item.code.contains("error") ||
+                                        ["writer_busy","wechat_expired","workspace_busy"].contains(item.code)
                                     Image(systemName:error ? "exclamationmark.circle":icon(item.code))
                                         .foregroundStyle(error ? .orange:channel.tint).frame(width:20)
-                                    Text(item.text).lineLimit(2)
+                                    Text(item.text).fixedSize(horizontal:false,vertical:true)
                                     Spacer()
-                                    Text(item.hour).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                                    Text(item.hour).font(.callout.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
                                 }.frame(minHeight:43)
                                 if item.id != items.last?.id{Divider().padding(.leading,32)}
                             }

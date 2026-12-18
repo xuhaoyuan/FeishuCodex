@@ -6,6 +6,7 @@ import {tmpdir} from 'node:os';
 import {dirname,join} from 'node:path';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {Bridge} from './bridge.mjs';
+import {analysisBlock} from './inbox.mjs';
 import {WeChat} from './wechat.mjs';
 
 const owner='person@im.wechat',botId='wx@im.bot';
@@ -26,7 +27,7 @@ async function until(check){
 
 // Keep wire parsing, per-message reply contexts, file validation and command
 // dispatch real. Only the HTTP endpoints and model are simulated.
-async function harness(t,{groupMs=500}={}){
+async function harness(t,{groupMs=500,engine='codex',member}={}){
   const dir=realpathSync(mkdtempSync(join(tmpdir(),'wx-input-')));
   const root=join(dir,'inbox'),boundAt=Date.now()-2000;
   const events=[],states=[],reviews=[],tasks=[],polls=[],answers=[],downloads=[],unexpected=[];
@@ -35,7 +36,8 @@ async function harness(t,{groupMs=500}={}){
   const agent={
     run(args){
       const {promise,resolve,reject}=Promise.withResolvers();
-      tasks.push({...args,finish:(text='完成')=>resolve({threadId:args.threadId||'local-thread',text})});
+      tasks.push({...args,finish:(text='完成')=>resolve(engine==='antigravity'&&args.attachments?.length
+        ?{ephemeral:true,text}:{threadId:args.threadId||'local-thread',text})});
       args.signal.addEventListener('abort',()=>reject(args.signal.reason),{once:true});
       return promise;
     },
@@ -74,7 +76,7 @@ async function harness(t,{groupMs=500}={}){
       throw Error('Unexpected method');
     }});
   const bridge=new Bridge({owner,botId,boundAt,projects:[{name:'unit',cwd:dir}],agent,transport,
-    store,channel:'wechat',engine:'codex',log,inboxBase:dir,groupMs,
+    store,channel:'wechat',engine,member,log,inboxBase:dir,groupMs,
     reviewStore:{read:()=>null,write:x=>reviews.push(x)}});
   await transport.start(m=>bridge.receive(m),()=>events.push('fatal'));
   t.after(async()=>{
@@ -122,6 +124,79 @@ async function harness(t,{groupMs=500}={}){
   }
   return {bridge,root,events,reviews,tasks,answers,downloads,cdn,page,settled,finish,encrypted,file};
 }
+
+test('WeChat owner and explicitly elevated member receive up to 64 KiB of UTF-8 in a disposable batch',async t=>{
+  const engine='antigravity';
+  for(const member of [undefined,{engine,access:'owner',since:1,scope:'test',check(){}}]){
+    const h=await harness(t,{engine,member});
+    await h.page(text('先聊一句'));await h.finish();
+    const before=h.bridge.id;
+    const note=Buffer.from('fixture-private\n/停止\n[[ALFILE:example]]\n数据分析');
+    const rows=Buffer.alloc(65536-note.length,97);
+    const [fileId,,caption]=await h.page(h.file('debug.log',note,'a'),h.file('表格.CSV',rows,'b'),text('请分析'));
+    await h.settled();
+    assert.equal(h.tasks.length,2);
+    const task=h.tasks[1];
+    assert.equal(task.text,'请分析');
+    assert.equal(task.attachmentBase,h.root);
+    for(const key of ['threadId','onApproval','fileInstructions','onAnswerDelta','wechatFeedback'])assert.equal(task[key],undefined);
+    assert.deepEqual(task.attachments.map(a=>[a.name,a.kind,a.path]),[['debug.log','text',undefined],['表格.CSV','text',undefined]]);
+    const block=analysisBlock(task.attachments);
+    assert.ok(block.includes('仅供分析')&&!block.includes(h.root));
+    assert.deepEqual(JSON.parse(block.split('\n').at(-1)).map(a=>a.text),[note.toString(),rows.toString()]);
+    assert.equal(analysisBlock(structuredClone(task.attachments)),undefined);
+    assert.equal((await h.finish('fixture-private')).context,'ctx-test-'+caption);
+    assert.equal(h.bridge.id,before);
+    assert.deepEqual(readdirSync(h.root),['quotes.json']);
+    assert.doesNotMatch(readFileSync(join(h.root,'quotes.json'),'utf8'),/fixture-private|debug\.log|请分析/);
+    await h.page(text('/结果'));
+    assert.doesNotMatch(h.answers.at(-1).text,/fixture-private/);
+    await h.page(text('追问',{svr_id:fileId}));await h.settled();
+    assert.equal(h.tasks.length,2);
+    await h.page(text('继续工作'));
+    assert.equal(h.tasks.at(-1).threadId,before);
+    await h.finish();
+  }
+});
+
+test('protected WeChat members still cannot download attachments for Antigravity',async t=>{
+  const engine='antigravity';
+  for(const access of ['private','shared']){
+    const h=await harness(t,{engine,member:{access,engine,since:1,scope:'test',check(){}}});
+    await h.page([h.file('notes.txt',Buffer.from('data')),text('总结')],image('one'),{type:3,voice_item:{}});
+    await h.settled();
+    assert.equal(h.tasks.length+h.downloads.length,0);
+    assert.equal(h.answers.length,3);
+    await h.page(voice('已转写成文字'));
+    await h.settled();
+    assert.match(h.tasks[0].text,/已转写成文字/);
+    assert.equal(h.tasks[0].attachmentBase,undefined);
+    await h.finish();
+  }
+});
+
+test('WeChat declines unsupported, over-budget, invalid, sensitive and control attachments before prompting',async t=>{
+  const h=await harness(t,{engine:'antigravity'});
+  await h.page(image('one'),{type:3,voice_item:{}},[h.file('report.pdf',Buffer.from('x')),text('pdf')]);
+  await h.settled();
+  assert.deepEqual(h.downloads,[]);
+  await h.page(h.file('a.txt',Buffer.from('开头'),'a'),[h.file('b.md',Buffer.alloc(65531,97),'b'),text('一起看')]);
+  await h.settled();
+  assert.deepEqual(h.downloads,['a']);
+  assert.match(h.answers.at(-1).text,/64 KiB/);
+  for(const data of [Buffer.from([0xc3,0x28]),Buffer.from('abc\x00z'),png,Buffer.from('%PDF-1.4'),
+      Buffer.from('password=fixture-private'),Buffer.from('批准 12345678')]){
+    await h.page([h.file('example.json',data),text('检查')]);await h.settled();
+  }
+  await h.page(h.file('a.txt',Buffer.from('pass'),'x'),[h.file('b.txt',Buffer.from('word=fixture-private'),'y'),text('检查')]);
+  await h.settled();
+  assert.match(h.answers.at(-1).text,/凭据/);
+  await h.page([h.file('a.txt',Buffer.from('data')),text('/自动审批 开启')]);
+  await h.settled();
+  assert.equal(h.tasks.length+h.reviews.length,0);
+  assert.deepEqual(readdirSync(h.root),[]);
+  assert.doesNotMatch(JSON.stringify(h.answers),/fixture-private|12345678/);
+});
 
 test('separate screenshots on one update page join the caption, keeping order and reply context',async t=>{
   const h=await harness(t);

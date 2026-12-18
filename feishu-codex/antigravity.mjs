@@ -1,9 +1,11 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
-import { isAbsolute, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { searchRow } from './session-search.mjs';
+import { isOwnerPath, ordinaryComponent } from './local-path.mjs';
+import { analysisBlock } from './inbox.mjs';
 
 class AgentError extends Error {
   constructor(message) { super('Antigravity ' + message); }
@@ -18,26 +20,71 @@ const environment = () => Object.fromEntries(
     .filter(k => process.env[k]).map(k => [k,process.env[k]]));
 const inWorkspace = (cwd, path) => path === cwd || path.startsWith(cwd + sep);
 const validId = id => present(id) && id.length <= 512 && !/[\x00-\x1f\x7f]/.test(id);
-function localTarget(cwd, path) {
-  // For creations, check every existing component, including dangling symlinks.
-  if (!present(path) || path.split(sep).includes('..') || /^[a-z][\w+.-]*:/i.test(path)) return false;
-  const target=resolve(cwd,path);
-  if (target===cwd || !inWorkspace(cwd,target)) return false;
-  let current=cwd;
-  for (const part of target.slice(cwd.length+1).split(sep)) {
-    current=resolve(current,part);
-    const stat=lstatSync(current,{throwIfNoEntry:false});
-    if (!stat) break;
-    if (current===target ? !stat.isFile() || stat.nlink!==1 : !stat.isDirectory()) return false;
+// Only fixed diagnostics may leave the adapter. Neither denied inputs nor
+// private tool results belong in errors, service logs or fallback replies.
+const issues={
+  agy_permission_scope:'有一项访问申请未转交审批。路径超出可申请范围、含链接或无法核实，请指定普通文件或文件夹。',
+  agy_permission_unsupported:'有一项权限请求无法安全转交审批。请指定要查找的目录和文件名，或在 Mac 上核对操作。',
+  agy_permission_denied:'有一项操作未获得本次批准。请核对审批消息和已完成的步骤。',
+  agy_permission_changed:'审批期间操作或目标已变化，原批准未生效。请重新核对目标。',
+  agy_auth_required:'需要登录。请在 Mac 上重新登录 Antigravity CLI。',
+  agy_attachment_unavailable:'无法启动隔离的文本分析。请在 Mac 上检查 CLI 登录和沙箱环境。',
+  agy_empty_reply:'本轮结束时没有返回可展示的文字说明。请先核对任务结果，避免重复执行。'
+};
+const issueError=code=>Object.assign(error(issues[code]),{code});
+function noteIssue(turn,code) {
+  if (!turn) return;
+  turn.issue=code;
+  try { Promise.resolve(turn.onPermissionIssue?.(code)).catch(()=>{}); } catch {}
+}
+const invalidPath=()=>{ throw issueError('agy_permission_scope'); };
+const controls=/[\x00-\x1f\x7f-\x9f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/;
+
+// Inspect only declared targets. Existing projects keep their configured
+// root, while every external target must also satisfy the owner path policy.
+// Repeating these checks after the single-use decision catches replacement
+// of files and parent directories, including formerly missing edit targets.
+function inspection(cwd) {
+  const stamps=[];
+  let external=false;
+  function check(path,type) {
+    if (!present(path) || controls.test(path) || path.split(sep).includes('..') ||
+        /^(?:[a-z][\w+.-]*:|~|\/\/)|[\\$*?]/i.test(path)) invalidPath();
+    const target=resolve(cwd,path);
+    if (target===sep || target===process.env.HOME || target==='/Volumes') invalidPath();
+    const outside=!inWorkspace(cwd,target);
+    if (outside ? !isOwnerPath(target) : target!==cwd &&
+        !target.slice(cwd.length+1).split(sep).every(ordinaryComponent)) invalidPath();
+    if (outside) external=true;
+    let current=sep;
+    for (const component of target.slice(1).split(sep)) {
+      current=resolve(current,component);
+      const stat=lstatSync(current,{bigint:true,throwIfNoEntry:false});
+      if (!stat) {
+        if (type!=='edit' || (outside && current!==target)) invalidPath();
+        stamps.push([target,'missing',current]);
+        return target;
+      }
+      if (current!==target || type==='directory') {
+        if (!stat.isDirectory()) invalidPath();
+      } else if (!(type==='either' && stat.isDirectory()) && (!stat.isFile() || stat.nlink!==1n)) invalidPath();
+      stamps.push([String(stat.dev),String(stat.ino),String(stat.mode),
+        ...(stat.isFile()?[String(stat.ctimeNs),String(stat.size)]:[])]);
+    }
+    if (realpathSync(target)!==target) invalidPath();
+    return target;
   }
-  return true;
+  check(cwd,'directory');
+  return {check,offer:(kind,dir,command,possibleExternal=false)=>({
+    detail:{kind,cwd:dir,command,external:external||possibleExternal},stamp:JSON.stringify(stamps)
+  })};
 }
 function sameProject(info, cwd) {
   return info.cwd === cwd && (info.additionalDirectories == null ||
     (Array.isArray(info.additionalDirectories) && info.additionalDirectories.every(d => d === cwd)));
 }
 function failedRpc(code) {
-  if (code === -32000) return error('需要登录。请先在 Mac 终端登录 agy。');
+  if (code === -32000) return issueError('agy_auth_required');
   if (code === -32002) return error('找不到该 CLI 会话，请重新选择或发送 /新建。');
   return error('请求失败，请检查本机 CLI 登录和连接。');
 }
@@ -60,46 +107,115 @@ function autoMethod(info) {
   } else if (modes) return 'session/set_mode';
 }
 
+const keyOf=name=>name.replaceAll('_','').toLowerCase();
+const object=x=>!!x && typeof x==='object' && !Array.isArray(x);
+const hasOnly=(obj,keys)=>object(obj) && Object.keys(obj).every(k=>keys.has(keyOf(k)));
+const pathKeys=new Set(['path','absolutepath','file','filepath','targetfile','targetpath']);
+const dirKeys=new Set(['dir','directory','dirpath','directorypath','targetdirectory','searchdirectory','searchpath','root']);
+const commandDirs=new Set(['cwd','workingdirectory','dirpath','workdir']);
+const commandKeys=new Set([...commandDirs,'command','commandline','blocking','waitmsbeforeasync','waitms','timeout',
+  'timeoutms','safetoautorun','description','explanation','requiresapproval','justification','requestexplanation']);
+const changeKeys=new Set(['startline','endline','targetcontent','replacementcontent','allowmultiple']);
+const editKeys=new Set([...pathKeys,...changeKeys,'content','newtext','oldtext','newstring','oldstring','replaceall',
+  'codecontent','replacementchunks','overwrite','isartifact','description','instruction','commitmessage','complexity']);
+const diffKeys=new Set(['type','path','newtext','oldtext']);
+const describeInput=value=>JSON.stringify(value,null,2);
+
+// Require a single explicit location and a closed set of scalar parameters.
+// A title, an ACL request or a list of capabilities is never a file operation.
+function inspectionRequest(tool,raw,view) {
+  const search=tool.kind==='search', list=tool.kind==='list';
+  let target,query,dir=list;
+  const names=new Set();
+  for (const [name,value] of Object.entries(raw)) {
+    const key=keyOf(name);
+    if (names.has(key)) return;
+    names.add(key);
+    if (pathKeys.has(key) || dirKeys.has(key) || ((list||search) && key==='cwd')) {
+      if (target!=null || !present(value)) return;
+      target=value;
+      dir ||= dirKeys.has(key);
+    } else if (search && ['query','pattern','glob'].includes(key)) {
+      if (query!=null || !present(value) || controls.test(value)) return;
+      query=value;
+    } else if (['startline','endline','offset','limit','maxdepth','maxresults','maxlines','contextlines'].includes(key)) {
+      if (!Number.isSafeInteger(value) || value<0) return;
+    } else if (['isregex','casesensitive','caseinsensitive','matchperline','recursive','fixedstrings','fullpath'].includes(key)) {
+      if (typeof value!=='boolean') return;
+    } else if (search && key==='type') {
+      if (!['file','directory','any'].includes(value)) return;
+    } else if (search && ['includes','excludes','extensions'].includes(key)) {
+      if (!Array.isArray(value) || value.some(x=>!present(x) || controls.test(x) || isAbsolute(x) ||
+          x.includes('\\') || x.split(sep).some(p=>p.startsWith('.')))) return;
+    } else if (key==='respectgitignore') {
+      if (value!==true) return;
+    } else if (!(['followlinks','followsymlinks','includehidden','includeignoredfiles'].includes(key) && value===false)) return;
+  }
+  if (!target || (search && !query)) return;
+  const path=view.check(target,search?'either':dir?'directory':'file');
+  if (tool.locations?.some(l=>!present(l?.path)||view.check(l.path,'either')!==path)) return;
+  const action=search?'搜索':dir?'列出目录':'读取文件';
+  const command=action+' '+path+'\n参数 '+describeInput(raw);
+  return view.offer(search?'search':'read',lstatSync(path).isDirectory()?path:dirname(path),command);
+}
+
 // Describe structured inputs in full. A tool title alone is never a permission request.
 function describe(tool, cwd) {
-  if (tool.status != null && !['pending','in_progress'].includes(tool.status)) return;
-  if (realpathSync(cwd)!==cwd) return;
-  const raw = tool.rawInput || {};
-  if (typeof raw !== 'object' || Array.isArray(raw)) return;
+  if (restricted(tool) || (tool.status != null && !['pending','in_progress'].includes(tool.status))) return;
+  const raw = tool.rawInput ?? {};
+  const locations=tool.locations??[],content=tool.content??[];
+  if (!object(raw) || !Array.isArray(locations) || locations.length>32 || !Array.isArray(content) ||
+      content.length>32 || (tool.kind!=='edit' && content.some(x=>x?.type==='diff'))) return;
+  const view=inspection(cwd);
+  if (['read','search','list'].includes(tool.kind)) return inspectionRequest(tool,raw,view);
   if (tool.kind === 'execute') {
-    const {command, commandLine, command_line, CommandLine, ...extra} = raw;
-    const values = [command,commandLine,command_line,CommandLine].filter(x => x != null);
-    if (values.length !== 1 || !present(values[0])) return;
-    const dirs = [raw.cwd,raw.Cwd,raw.workingDirectory,raw.working_directory,raw.dir_path]
-      .filter(x => x != null);
-    const dir = dirs[0] ?? cwd;
-    if (dirs.some(d=>d!==dir) || !present(dir) || dir.split(sep).includes('..')) return;
-    const actual = realpathSync(resolve(cwd, dir));
-    if (!inWorkspace(cwd, actual)) return;
+    if (!hasOnly(raw,commandKeys)) return;
+    const args=Object.entries(raw);
+    const values=args.filter(([name])=>['command','commandline'].includes(keyOf(name)));
+    if (values.length!==1 || !present(values[0][1])) return;
+    const [name,command]=values[0];
+    const dirs=args.filter(([k])=>commandDirs.has(keyOf(k)));
+    if (dirs.length>1 || (dirs.length && !present(dirs[0][1]))) return;
+    const actual=view.check(dirs.length?dirs[0][1]:cwd,'directory');
+    const {[name]:_,...extra}=raw;
+    if (Object.values(extra).some(v=>!['boolean','number','string'].includes(typeof v))) return;
+    for (const location of locations) view.check(location?.path,'either');
+    if (locations.length) extra.locations=locations;
+    // Shell syntax can compute targets. Do not pretend to confine it by
+    // parsing strings: retain the CLI sandbox and show the complete command.
+    if (/(?:^|[\s"'=\/])(?:\.(?:ssh|gnupg|aws|lark-cli|codex|gemini|netrc|npmrc|env)|Keychains?|credentials?|secrets?|passwords?|tokens?)(?=$|[.\s"'\/])|\.(?:keychain(?:-db)?|p12|pfx|pem|key|kdbx)(?:$|[\s"'])/i.test(command)) invalidPath();
+    const possibleExternal=/(?:^|[\s"'=<>;&|])(?:\/|~|\.\.\/)|[$\x60]/.test(command);
     const detail = Object.keys(extra).length ? '\n参数 '+JSON.stringify(extra) : '';
-    return {kind:'command', cwd:actual, command:values[0]+detail};
+    return view.offer('command',actual,command+detail,possibleExternal);
   }
-  if (tool.kind !== 'edit') return;
-  const diffs = (tool.content || []).filter(x => x?.type === 'diff');
-  const targets=[raw.path,raw.file_path,raw.filePath,raw.TargetFile,raw.target_file].filter(x=>x!=null);
-  if (targets.some(p=>p!==targets[0])) return;
+  if (tool.kind !== 'edit' || !hasOnly(raw,editKeys)) return;
+  const diffs = content.filter(x => x?.type === 'diff');
+  const targets=Object.entries(raw).filter(([name])=>pathKeys.has(keyOf(name))).map(([,v])=>v);
+  if (targets.length>1 || targets.some(p=>!present(p))) return;
   const path=targets[0];
   const hasNewText = [raw.content,raw.newText,raw.new_string,raw.CodeContent,raw.ReplacementContent]
     .some(x => typeof x === 'string');
   const chunks = raw.ReplacementChunks;
   const hasReplacements = Array.isArray(chunks) && chunks.length && chunks.every(x =>
-    typeof x?.TargetContent === 'string' && typeof x.ReplacementContent === 'string');
+    hasOnly(x,changeKeys) && typeof x.TargetContent === 'string' && typeof x.ReplacementContent === 'string' &&
+    Object.values(x).every(v=>['boolean','number','string'].includes(typeof v)));
+  if (Object.entries(raw).some(([key,v])=>key==='ReplacementChunks'?!hasReplacements:
+      !['boolean','number','string'].includes(typeof v))) return;
   if (!diffs.length && !(present(path) && (hasNewText || hasReplacements))) return;
   for (const diff of diffs) {
-    if (!present(diff.path) || typeof diff.newText !== 'string' ||
+    if (!hasOnly(diff,diffKeys) || !present(diff.path) || typeof diff.newText !== 'string' ||
         (diff.oldText != null && typeof diff.oldText !== 'string')) return;
   }
-  const paths = [...diffs, ...(tool.locations || [])].map(x => x.path);
-  if (path != null) paths.push(path);
-  if (!paths.every(p=>localTarget(cwd,p))) return;
+  const paths=diffs.map(diff=>view.check(diff.path,'edit'));
+  if (path!=null) {
+    const target=view.check(path,'edit');
+    if (paths.some(p=>p!==target)) return;
+    paths.push(target);
+  }
+  if (locations.some(l=>!paths.includes(view.check(l?.path,'edit')))) return;
   // The bridge also rejects descriptions too large or sensitive to show on one card.
-  return {kind:'edit', cwd, command:JSON.stringify({...(diffs.length ? {diffs} : {}),
-    ...(Object.keys(raw).length ? {input:raw} : {})}, null, 2)};
+  return view.offer('edit',cwd,describeInput({...(diffs.length ? {diffs} : {}),
+    ...(Object.keys(raw).length ? {input:raw} : {}),...(locations.length ? {locations}:{})}));
 }
 
 // ACP separates agent_message_chunk from thought, tool and notice events.
@@ -239,7 +355,7 @@ class Connection {
     if (!entry) return;
     this.pending.delete(id);
     if (entry.method === 'session/prompt') {
-      this.permission?.finish(cancelled);
+      this.permission?.finish(cancelled,'agy_permission_denied');
       this.turn = null;
     }
     if (rpcError) entry.reject(failedRpc(rpcError.code));
@@ -304,35 +420,46 @@ class Connection {
     };
     const allow = once('allow_once'), reject = once('reject_once');
     const no = reject ? selected(reject) : cancelled;
-    const decline = () => this.send({id,result:no});
     const turn = this.turn;
-    if (!turn?.onApproval || p?.sessionId !== turn.sessionId || this.permission || !allow ||
+    const decline = (code='agy_permission_unsupported') => {
+      if (turn && p?.sessionId===turn.sessionId) noteIssue(turn,code);
+      this.send({id,result:no});
+    };
+    if (typeof turn?.onApproval!=='function' || p?.sessionId !== turn.sessionId || this.permission || !allow ||
         !validId(p.toolCall?.toolCallId)) return decline();
     const toolId=p.toolCall.toolCallId;
     const previous=this.calls.get(toolId);
-    if (['completed','failed'].includes(previous?.status)) return decline();
+    if (['completed','failed','cancelled'].includes(previous?.status) ||
+        (previous?.kind && p.toolCall.kind && previous.kind!==p.toolCall.kind)) return decline('agy_permission_changed');
     const tool = {...previous, ...p.toolCall};
-    let detail;
-    try { detail=describe(tool,this.cwd); } catch { return decline(); }
-    if (!detail) return decline();
+    let proposal;
+    try { proposal=describe(tool,this.cwd); }
+    catch (e) { return decline(e.code==='agy_permission_scope'||e.syscall?'agy_permission_scope':undefined); }
+    if (!proposal) return decline();
+    const {detail,stamp}=proposal;
     turn.hints?.discard?.();
     endStage(turn,toolId);
     this.calls.set(toolId,tool);
-    const finish = result => {
+    const finish = (result,issue) => {
       if (this.permission?.finish !== finish) return;
       clearTimeout(this.permission.timer);
       this.permission=null;
+      if (issue) noteIssue(turn,issue);
+      else turn.issue=null;
       this.send({id,result});
     };
-    this.permission = {finish,timer:setTimeout(()=>finish(no),310000)};
+    const denied=()=>finish(no,'agy_permission_denied');
+    this.permission = {finish,timer:setTimeout(denied,310000)};
     Promise.resolve().then(()=>this.turn===turn && turn.onApproval({...detail}))
       .then(yes=>{
-        if (yes!==true || this.turn!==turn || this.permission?.finish!==finish) return finish(no);
+        if (yes!==true || this.turn!==turn || this.permission?.finish!==finish) return denied();
         // Never apply a decision to a changed tool call or redirected path.
-        const current=describe(this.calls.get(toolId),this.cwd);
-        const same=current?.kind===detail.kind && current.cwd===detail.cwd && current.command===detail.command;
-        finish(same ? selected(allow) : no);
-      }).catch(()=>finish(no));
+        let current;
+        try { current=describe(this.calls.get(toolId),this.cwd); } catch {}
+        if (!current || current.stamp!==stamp || JSON.stringify(current.detail)!==JSON.stringify(detail))
+          return finish(no,'agy_permission_changed');
+        finish(selected(allow));
+      }).catch(denied);
   }
   async init() {
     const hello = await this.request('initialize',{protocolVersion:1,clientCapabilities:{},
@@ -437,7 +564,7 @@ class Connection {
       throw error('无法确认默认权限模式。');
     return 'default';
   }
-  async prompt({threadId,text,onApproval,onProgress,onAnswerDelta,hints,onStage,wechat,autoReview,onReview}) {
+  async prompt({threadId,text,onApproval,onPermissionIssue,onProgress,onAnswerDelta,hints,fileInstructions,onStage,wechat,autoReview,onReview,dataBlock}) {
     // Only the broker's bounded follow-ups may reuse this one scratch session.
     const session=this.scratchSession??await this.open(threadId);
     if (this.isolated) this.scratchSession=session;
@@ -447,16 +574,19 @@ class Connection {
     if (this.isolated) session.mode=mode;
     if (preferAuto) onReview?.(mode==='auto'?'active':'manual');
     // Ignore replayed content and permission requests until our own prompt begins.
-    const turn=this.turn={sessionId,mode,onApproval,onProgress,onAnswerDelta,hints,onStage,wechat,
+    const turn=this.turn={sessionId,mode,onApproval,onPermissionIssue,onProgress,onAnswerDelta,hints,onStage,wechat,
       text:'',active:new Map(),finished:new Set()};
     const prompt=[{type:'text',text}];
+    if (this.isolated && dataBlock) prompt.push({type:'text',text:dataBlock});
     if (hints) prompt.push({type:'text',text:hints.instructions});
+    if (fileInstructions) prompt.push({type:'text',text:fileInstructions});
     try {
       const answer=await this.request('session/prompt',{sessionId,prompt},4*3600000);
+      if (answer.stopReason==='cancelled' && turn.issue) throw issueError(turn.issue);
       if (answer.stopReason !== 'end_turn') throw error(answer.stopReason === 'cancelled'
         ? '任务已中断。' : '回复未完成，请在本机确认任务状态。');
       flushFeedback(turn);
-      if (!turn.text.trim()) throw error('本轮没有可展示的回复。');
+      if (!turn.text.trim()) throw issueError(turn.issue || 'agy_empty_reply');
       return {threadId:sessionId,text:turn.text.trim()};
     } catch (e) {
       clearAnswer(turn);
@@ -491,7 +621,7 @@ export async function isolatedConversation(child,cwd,signal,action){
   try{
     signal.throwIfAborted();
     await rpc.init();
-    return await action(async(text,hints)=>(await rpc.prompt({text,hints,wechat:true})).text);
+    return await action(async(text,hints,dataBlock)=>(await rpc.prompt({text,hints,dataBlock,wechat:true})).text);
   }finally{
     signal.removeEventListener('abort',abort);
     await rpc.close();
@@ -544,12 +674,40 @@ export class Antigravity {
       return id;
     });
   }
-  async run({cwd,threadId,text,onApproval,onProgress,onAnswerDelta,feishuFeedback,wechatFeedback,onStage,onTool,onAnswerReady,signal,autoReview,onReview}) {
+  async #analyze(text,attachments,base,signal) {
+    const dataBlock=analysisBlock(attachments);
+    if (!dataBlock || !['wechat','feishu'].includes(this.#channel)) throw error('请重新发送支持的文本附件。');
+    const stop=new AbortController();
+    const abort=AbortSignal.any([stop.signal,AbortSignal.timeout(30*60*1000),...(signal?[signal]:[])]);
+    let finish;
+    const closed=new Promise(resolve=>{finish=resolve});
+    const worker={close:()=>{stop.abort();return closed}};
+    this.#active.add(worker);
+    try {
+      // Never open or resume an ordinary session with attachment contents.
+      // No command broker, approval callback, file proposal or saved history.
+      if (!present(base) || !isAbsolute(base) || realpathSync(base)!==base) throw Error();
+      const dir=lstatSync(base);
+      if (!dir.isDirectory() || dir.uid!==process.getuid() || (dir.mode & 0o077)) throw Error();
+      const {sandboxedTurn}=await import('./member-antigravity.mjs');
+      const answer=await sandboxedTurn({bin:this.bin,base,signal:abort},ask=>ask(text,undefined,dataBlock));
+      abort.throwIfAborted();
+      return {ephemeral:true,text:answer};
+    } catch (e) {
+      abort.throwIfAborted();
+      if (e instanceof AgentError) throw e;
+      throw issueError('agy_attachment_unavailable');
+    } finally {this.#active.delete(worker);finish()}
+  }
+  async run({cwd,threadId,text,attachments=[],attachmentBase,onApproval,onPermissionIssue,onProgress,onAnswerDelta,feishuFeedback,wechatFeedback,fileInstructions,onStage,onTool,onAnswerReady,signal,autoReview,onReview}) {
     if(!present(text)) throw error('请提供任务内容。');
+    if(!Array.isArray(attachments)) throw error('附件格式不受支持。');
+    if(attachments.length)return this.#analyze(text,attachments,attachmentBase,signal);
     const feishu=this.#channel==='feishu',wechat=this.#channel==='wechat';
     const stage=feishu?onStage:wechat&&wechatFeedback?onTool:undefined;
     return this.#withServer(cwd,signal??new AbortController().signal,
-      rpc=>rpc.prompt({threadId,text,onApproval,onProgress,wechat,autoReview,onReview,
+      rpc=>rpc.prompt({threadId,text,onApproval,onPermissionIssue,onProgress,wechat,autoReview,onReview,
+        fileInstructions:feishu||wechat?fileInstructions:undefined,
         hints:feishu?feishuFeedback:wechat?wechatFeedback:undefined,
         onStage:typeof stage==='function'?stage:undefined,
         onAnswerDelta:feishu&&typeof onAnswerDelta==='function'?onAnswerDelta:undefined})

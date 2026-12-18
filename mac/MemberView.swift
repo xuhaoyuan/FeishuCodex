@@ -38,7 +38,7 @@ extension Model {
                 Text("正在检查安装、登录和工作区保护…").foregroundStyle(.secondary)
             }
         case .ready:
-            Label("已登录，运行环境已就绪", systemImage: "checkmark.circle.fill")
+            Label("已登录，尚未验证智能体账号的权限和额度。", systemImage: "checkmark.circle.fill")
                 .foregroundStyle(Color.weChatStatus)
         case .unavailable(let reason):
             Label(reason, systemImage: "exclamationmark.triangle")

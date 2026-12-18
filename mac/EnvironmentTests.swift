@@ -6,6 +6,20 @@ import SwiftUI
 @MainActor enum EnvironmentTests {
     static func run() throws {
         _ = NSApplication.shared
+        precondition(Doctor.supportsCodexBridge("Usage: codex app-server [OPTIONS]\n  --listen <URL>"))
+        precondition(Doctor.supportsCodexBridge("codex app-server --listen=stdio://"))
+        for unsupported in ["", "codex app-server --listen-addr", "codex --listen", "codex app-server --print-startup-config"] {
+            precondition(!Doctor.supportsCodexBridge(unsupported))
+        }
+        var old = Report()
+        old.nodeReady = true
+        old.codex = "/fixture/codex"
+        old.codexBridgeUnavailable = true
+        var diagnosis = DiagnosisResult(.init(engine: .codex, channel: .wechat))
+        diagnosis.environment(old,area:.wechat,protected:false)
+        precondition(diagnosis.checks.map(\.code) == [.runtime_error])
+        guard case .unavailable(let reason) = MemberSetup.Availability.result(old, for: .codex),
+              reason.contains("更新 Codex") else { fatalError("Missing CLI upgrade guidance") }
         func probe(_ engine: Engine, node: Bool, installed: Bool, loggedIn: Bool) -> LocalEnvironment.Probe {
             var r = Report()
             r.engine = engine

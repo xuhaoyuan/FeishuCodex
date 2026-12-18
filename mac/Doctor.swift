@@ -13,6 +13,7 @@ struct Report {
     var owner = ""
     var name = ""
     var codexReady = false
+    var codexBridgeUnavailable = false
     var feishuReady = false
     var nodeReady = false
     var larkReady = false
@@ -44,6 +45,13 @@ struct Doctor {
             return "此版本的 Antigravity CLI 不支持隔离成员设置，请更新 CLI。"
         }
         return nil
+    }
+
+    // Both Codex adapters invoke app-server --listen stdio://. Help and login
+    // status can confirm local prerequisites, never model access or quota.
+    static func supportsCodexBridge(_ help:String)->Bool {
+        let tokens=help.split { $0.isWhitespace || $0 == "=" }
+        return tokens.contains("app-server") && tokens.contains("--listen")
     }
 
     static func inspect(node: String, codex: String, lark: String, verify: Bool, agy:String="", engine:Engine = .codex,
@@ -102,12 +110,17 @@ struct Doctor {
             }
         }
         if engine == .codex && !result.codex.isEmpty {
-            let status = runner.text(result.codex, ["login", "status"])
-            result.codexReady = status.split(whereSeparator: \.isNewline).contains {
-                $0 == "Logged in" || $0.hasPrefix("Logged in using ")
-            }
-            if !result.codexReady {
-                result.issues.append("未确认 Codex 已登录，请在本机完成 codex login 后重试。")
+            if !supportsCodexBridge(runner.text(result.codex, ["app-server", "--help"])) {
+                result.codexBridgeUnavailable=true
+                result.issues.append("无法确认 Codex 支持本机连接，请让 AI 检查或更新 Codex CLI。")
+            } else {
+                let status = runner.text(result.codex, ["login", "status"])
+                result.codexReady = status.split(whereSeparator: \.isNewline).contains {
+                    $0 == "Logged in" || $0.hasPrefix("Logged in using ")
+                }
+                if !result.codexReady {
+                    result.issues.append("请在这台 Mac 上登录 Codex，再重新检查。")
+                }
             }
         }
         guard requireFeishu,!result.lark.isEmpty else { return result }

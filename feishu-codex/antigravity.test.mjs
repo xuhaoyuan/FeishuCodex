@@ -2,7 +2,7 @@
 import { strict as assert } from 'node:assert';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Antigravity } from './antigravity.mjs';
@@ -117,7 +117,10 @@ if (process.argv[2] === 'acp') {
       scenario=p.prompt[0].text;promptId=id;
       if(scenario==='wechat_edit'){
         // The real WeChat worker supplies a separate, per-turn feedback block.
-        assert.equal(p.prompt.length,2);
+        assert.equal(p.prompt.length,3);
+        assert.equal(p.prompt[2].type,'text');
+        assert.match(p.prompt[2].text,/\[\[ALFILE:[a-f0-9]{32}\]\]/);
+        assert.doesNotMatch(p.prompt[2].text,/private_fake_token|private_context/);
         assert.equal(p.prompt[1].type,'text');
         assert.match(p.prompt[1].text,/微信私聊/);
         for(const name of ['Typing','Progress','Note']) assert.ok(p.prompt[1].text.includes(':'+name+']]'));
@@ -126,9 +129,16 @@ if (process.argv[2] === 'acp') {
       }else assert.equal(p.prompt.length,1);
       if(scenario==='disconnect')process.exit(9);
       if(scenario==='invalid'){console.log('sensitive malformed data');continue;}
+      if(scenario==='auth_error'){send({id,error:{code:-32000,message:'private-identity'}});continue;}
       if(scenario==='rpc_error'){send({id,error:{code:-32001,message:'secret'}});continue;}
       if(scenario==='missing'){send({id,error:{code:-32002,message:'secret'}});continue;}
       if(scenario==='silent'){done();continue;}
+      if(scenario.startsWith('fixture:')){
+        scenario=JSON.parse(scenario.slice(8));
+        ask(scenario.tool,scenario.noOnce?{options:options.slice(0,3)}:{});
+        if(scenario.change)update({sessionUpdate:'tool_call_update',toolCallId:'tool',...scenario.change});
+        continue;
+      }
       if(scenario==='failed'){chunk('private fragment');done('refusal');continue;}
       if(scenario==='mode'){update({sessionUpdate:'current_mode_update',currentModeId:'auto'});continue;}
       if(scenario==='changed'){update({sessionUpdate:'current_mode_update',currentModeId:'plan'});continue;}
@@ -181,6 +191,12 @@ if (process.argv[2] === 'acp') {
     }else if(id==='unexpected'){
       assert.equal(error.code,-32601);chunk('denied');done();
     }else if(id?.startsWith('permission-')){
+      if(typeof scenario==='object'){
+        assert.deepEqual(result.outcome,{outcome:'selected',optionId:scenario.approved?'option-3':'option-2'});
+        if(scenario.reply)chunk(scenario.reply);
+        done(scenario.stop);
+        continue;
+      }
       if(load&&id==='permission-1'){assert.equal(result.outcome.optionId,'option-2');continue;}
       if(scenario==='abort_approval'){assert.equal(result.outcome.outcome,'cancelled');continue;}
       if(scenario==='unsafe'&&id==='permission-8'){
@@ -203,6 +219,23 @@ if (process.argv[2] === 'acp') {
   const cwd=dir(), a=new Antigravity({bin});
   after(async()=>{await a.close();for (const d of temp)rmSync(d,{recursive:true,force:true});});
   const run=(text,opts={})=>a.run({cwd,text,...opts});
+  function owner(t){
+    const original=process.env.HOME;
+    const home=dir('owner'),cwd=join(home,'Projects','example'),outside=join(home,'Documents','外部资料');
+    for(const path of [cwd,outside])mkdirSync(path,{recursive:true});
+    const file=join(outside,'test file.txt');
+    writeFileSync(file,'example');
+    process.env.HOME=home;
+    t.after(()=>{if(original==null)delete process.env.HOME;else process.env.HOME=original});
+    const events=[],requests=[];
+    const prompt=(tool,options={},extra={},agent=a)=>agent.run({
+      cwd,text:'fixture:'+JSON.stringify({tool,...options}),
+      onPermissionIssue:code=>events.push(code),
+      onApproval:request=>{requests.push(request);return true},
+      ...extra
+    });
+    return {home,cwd,outside,file,prompt,events,requests};
+  }
   const trace=here=>readFileSync(join(here,'trace'),'utf8').trim().split('\n');
   test('explicit fork validates the source, then reopens only the persisted branch in a fresh peer without a prompt',async()=>{
     for(const [name,method] of [['fork-resume','session/resume'],['fork-load-only','session/load']]){
@@ -259,7 +292,7 @@ if (process.argv[2] === 'acp') {
         autoReview:true,onReview:s=>reviews.push(s),onApproval:detail=>{requests.push(detail);return false}});
       assert.deepEqual(reviews,['active']);
       assert.equal(result.text,'denied');
-      assert.deepEqual(requests,[{kind:'command',cwd:here,command:'echo demo'}]);
+      assert.deepEqual(requests,[{kind:'command',cwd:here,command:'echo demo',external:false}]);
       assert.equal(trace(here).filter(x=>x.startsWith('session/set_')).length,name==='already'?0:1);
       assert.equal(trace(here).filter(x=>x.startsWith('session/prompt')).length,1);
     }
@@ -298,7 +331,7 @@ if (process.argv[2] === 'acp') {
     const onApproval=x=>{offered.push(x);return true};
     assert.equal((await run('yes',{onApproval})).text,'approved');
     assert.equal((await run('edit',{onApproval})).text,'approved');
-    assert.deepEqual(offered[0],{kind:'command',cwd,command:'echo demo'});
+    assert.deepEqual(offered[0],{kind:'command',cwd,command:'echo demo',external:false});
     assert.equal(offered[1].kind,'edit');
     assert.match(offered[1].command,/a\.txt.*before.*after/s);
     assert.equal((await run('no',{onApproval:()=> 'yes'})).text,'denied');
@@ -309,6 +342,110 @@ if (process.argv[2] === 'acp') {
     assert.equal((await run('unsafe',{onApproval:()=>{prompts++;return true}})).text,'denied');
     assert.equal(prompts,0);
     assert.equal((await run('unavailable')).text,'denied');
+  });
+  test('Feishu and WeChat request one-shot, fully described access to owner files and ordinary folders',async t=>{
+    const {outside,file,prompt,requests,events,cwd}=owner(t);
+    for(const channel of ['feishu','wechat']){
+      const agent=new Antigravity({bin,channel});
+      for(const [tool,kind,dir,external,fragments] of [
+        [{kind:'read',rawInput:{AbsolutePath:file,StartLine:1,EndLine:12}},'read',outside,true,[file,'StartLine','12']],
+        [{kind:'read',rawInput:{DirectoryPath:outside}},'read',outside,true,[outside,'列出目录']],
+        [{kind:'list',rawInput:{path:'.'}},'read',cwd,false,[cwd,'列出目录']],
+        [{kind:'search',rawInput:{SearchPath:outside,Query:'合同',Includes:['*.txt'],CaseInsensitive:true}},
+          'search',outside,true,[outside,'合同','*.txt','CaseInsensitive']],
+        [{kind:'execute',rawInput:{CommandLine:'ls -l',Cwd:outside,Blocking:true}},'command',outside,true,
+          [outside,'ls -l','Blocking']],
+        [{kind:'edit',rawInput:{TargetFile:file,ReplacementContent:'replacement'}},'edit',cwd,true,[file,'replacement']],
+        [{kind:'edit',content:[{type:'diff',path:join(outside,'new.txt'),oldText:'',newText:'new'}]},
+          'edit',cwd,true,['new.txt','newText']]
+      ]){
+        const reply=await prompt(tool,{approved:true,reply:'ok'},{},agent);
+        assert.equal(reply.text,'ok');
+        assert.equal(requests.length,1);
+        const request=requests.pop();
+        assert.equal(request.external,external);
+        assert.equal(request.cwd,dir);
+        assert.equal(request.kind,kind);
+        for(const part of fragments)assert.ok(request.command.includes(part),part);
+      }
+      await agent.close();
+    }
+    assert.deepEqual(events,[]);
+  });
+  test('scope failures reject links, broad and protected paths without a card, filesystem or secret details',async t=>{
+    const {home,cwd,outside,file,prompt,requests,events}=owner(t);
+    symlinkSync(file,join(outside,'alias'));
+    symlinkSync(outside,join(home,'alias-dir'));
+    symlinkSync(join(outside,'missing'),join(home,'dangling'));
+    const inaccessible=join(outside,'hardlink');
+    writeFileSync(inaccessible,'sample');linkSync(inaccessible,join(outside,'other'));
+    for(const dir of ['.ssh','Library','Applications','credentials'])mkdirSync(join(home,dir));
+    for(const tool of [
+      ...[home,'/',dir('outside-home'),join(home,'.ssh'),join(home,'Library'),join(home,'Applications'),join(home,'credentials'),
+        join(home,'alias-dir'),join(home,'dangling'),'../example','file:///etc','https://example.invalid',outside+'\nextra']
+        .map(path=>({kind:'list',rawInput:{path}})),
+      ...[join(outside,'alias'),inaccessible,join(outside,'missing'),join(home,'alias-dir','test file.txt'),outside]
+        .map(path=>({kind:'read',rawInput:{path}})),
+      {kind:'search',rawInput:{query:'example',path:join(home,'alias-dir')}},
+      {kind:'edit',rawInput:{TargetFile:join(outside,'.env'),CodeContent:'test'}},
+      {kind:'edit',rawInput:{TargetFile:join(cwd,'.ssh','id_ed25519'),CodeContent:'test'}},
+      {kind:'execute',rawInput:{command:'pwd',cwd:join(home,'alias-dir')}},
+      {kind:'execute',rawInput:{command:'cat ~/.ssh/id_ed25519',cwd}},
+      {kind:'execute',rawInput:{command:'pwd',cwd:'/'}},
+    ]){
+      await assert.rejects(prompt(tool),e=>e.code==='agy_permission_scope' && !e.message.includes(home) && !e.message.includes('.ssh'));
+      assert.deepEqual(events.splice(0),['agy_permission_scope']);
+    }
+    assert.equal(requests.length,0);
+  });
+  test('opaque grants and underspecified file operations never become approvals; a CLI explanation survives',async t=>{
+    const {file,outside,prompt,requests,events}=owner(t);
+    for(const tool of [
+      {kind:'other',title:'read file',rawInput:{path:file}},
+      {kind:'read',title:'read '+file},
+      {kind:'read',rawInput:{path:file,allowAll:true}},
+      {kind:'list',rawInput:{directory:outside,followSymlinks:true}},
+      {kind:'read',rawInput:{path:file,otherPath:'/'}},
+      {kind:'read',rawInput:{path:file},locations:[{path:outside}]},
+      {kind:'search',rawInput:{Query:'hello'}},
+      {kind:'search',rawInput:{path:outside}},
+      {kind:'search',rawInput:{path:outside,Query:'a',Includes:['../outside']}},
+      {kind:'read',rawInput:{path:file},content:[{type:'diff',path:file,newText:'surprise'}]},
+      {kind:'execute',rawInput:{command:'pwd',grantMode:'always'}},
+      {kind:'edit',rawInput:{TargetFile:file,ReplacementContent:'ok',additionalDirectories:['/']}},
+      {kind:'edit',rawInput:{TargetFile:file,ReplacementChunks:[{TargetContent:'a',ReplacementContent:'b',newPath:outside}]}},
+      {kind:'edit',rawInput:{TargetFile:file,ReplacementContent:'b'},locations:[{path:join(outside,'other.txt')}]},
+      {kind:'edit',rawInput:{path:file}}
+    ]){
+      await assert.rejects(prompt(tool),e=>e.code==='agy_permission_unsupported' && !e.message.includes(file));
+      assert.deepEqual(events.splice(0),['agy_permission_unsupported']);
+    }
+    const read={kind:'read',rawInput:{path:file}};
+    await assert.rejects(prompt(read,{noOnce:true,stop:'cancelled'}),e=>e.code==='agy_permission_unsupported');
+    const reply=await prompt(read,{noOnce:true,reply:'来自 CLI 的说明'});
+    assert.equal(reply.text,'来自 CLI 的说明');
+    assert.deepEqual(events,['agy_permission_unsupported','agy_permission_unsupported']);
+    assert.equal(requests.length,0);
+  });
+  test('denial, stale targets and a genuine empty answer have distinct diagnostics',async t=>{
+    const {file,outside,prompt,events,cwd}=owner(t);
+    const read={kind:'read',rawInput:{path:file}};
+    for(const stop of ['cancelled','end_turn']){
+      await assert.rejects(prompt(read,{stop},{onApproval:()=>false}),e=>e.code==='agy_permission_denied');
+      assert.deepEqual(events.splice(0),['agy_permission_denied']);
+    }
+    await assert.rejects(prompt(read,{change:{rawInput:{path:join(outside,'changed')}}},{
+      onApproval:async()=>{await new Promise(r=>setTimeout(r,40));return true}
+    }),e=>e.code==='agy_permission_changed');
+    await assert.rejects(prompt(read,{},{
+      onApproval:()=>{renameSync(file,file+'.previous');writeFileSync(file,'replaced');return true}
+    }),e=>e.code==='agy_permission_changed');
+    await assert.rejects(prompt({kind:'execute',rawInput:{cwd:outside,command:'pwd'}},{},{
+      onApproval:()=>{renameSync(outside,outside+'-old');mkdirSync(outside);return true}
+    }),e=>e.code==='agy_permission_changed');
+    assert.deepEqual(events,Array(3).fill('agy_permission_changed'));
+    await assert.rejects(run('auth_error',{cwd}),e=>e.code==='agy_auth_required' && !e.message.includes('private-identity'));
+    await assert.rejects(run('silent',{cwd}),e=>e.code==='agy_empty_reply' && e.message.includes('避免重复执行'));
   });
   test('refuses edits through existing and dangling symbolic links before asking for approval',async()=>{
     let prompts=0;

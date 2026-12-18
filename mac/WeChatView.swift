@@ -40,7 +40,7 @@ struct EnginePicker: View {
 extension Engine {
     var memberHint: String {
         let login = "共用这台 Mac 的 " + title + " 登录和额度。"
-        return login + (self == .antigravity ? "支持文字和语音转写，暂不接收图片和文件。" : "")
+        return login + (self == .antigravity ? "支持文字和语音转写，受保护成员不接收附件。" : "")
     }
 }
 
@@ -65,6 +65,7 @@ struct WeChatIdentity: View {
     private var status: String {
         if let pending = account.pendingEngine { return "正在检查 " + pending.title + "…" }
         if account.checking { return "正在检查…" }
+        if account.online && !account.busy && account.visibleAgentFailure != nil { return "微信已连接" }
         return account.label
     }
 
@@ -157,8 +158,6 @@ private extension Model {
 struct WeChatAccountLinks: View {
     @ObservedObject var m: Model
     @ObservedObject var account: WeChatModel
-    @State private var choosing = false
-
     private var name: String { account.memberID == nil ? "主账号" : account.memberName }
     private var workspace: String {
         if let current = m.currentProject(.wechat, member: account.memberID == nil ? nil : account) {
@@ -167,11 +166,33 @@ struct WeChatAccountLinks: View {
         if let list = account.profile?.projects, list.count == 1 { return list[0].title }
         return account.online ? "正在读取" : "查看目录"
     }
+    var body: some View {
+        AccountLinks(name: name, tint: teal, engine: account.actual, workspace: workspace,
+                     latest: account.events.first?.hour, canChoose: m.canChooseEngine(account),
+                     open: { m.navigate(Channel.wechat.id, section: $0, account: account) }) {
+            WeChatEngineChooser(m: m, account: account)
+        }
+        .disabled(!account.bound || account.changing || m.weChatPairing || m.isBindingWeChat)
+    }
+}
+
+// Keep navigation, hover state and keyboard accessibility identical for both channels.
+struct AccountLinks<Chooser: View>: View {
+    let name: String
+    let tint: Color
+    let engine: Engine
+    let workspace: String
+    let latest: String?
+    let canChoose: Bool
+    let open: (ChannelSection) -> Void
+    @ViewBuilder let chooser: () -> Chooser
+    @State private var choosing = false
+
     private func entry(_ title: String, icon: String, value: String, picker: Bool = false,
                        action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 10) {
-                Image(systemName: icon).foregroundStyle(teal).frame(width: 18)
+                Image(systemName: icon).foregroundStyle(tint).frame(width: 18)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(title).font(.callout).foregroundStyle(.secondary)
                     Text(value).fontWeight(.medium).monospacedDigit()
@@ -191,22 +212,15 @@ struct WeChatAccountLinks: View {
     }
     var body: some View {
         HStack(spacing: 0) {
-            entry("智能体", icon: "cpu", value: account.actual.title, picker: true) {
-                choosing = true
-            }
-            .disabled(!m.canChooseEngine(account))
-            .popover(isPresented: $choosing) { WeChatEngineChooser(m: m, account: account) }
+            entry("智能体", icon: "cpu", value: engine.title, picker: true) { choosing = true }
+                .disabled(!canChoose)
+                .popover(isPresented: $choosing) { chooser() }
             Divider().frame(height: 26)
-            entry("工作区", icon: "folder", value: workspace) {
-                m.navigate(Channel.wechat.id, section: .workspace, account: account)
-            }
+            entry("工作区", icon: "folder", value: workspace) { open(.workspace) }
             Divider().frame(height: 26)
-            entry("最近活动", icon: "clock.arrow.circlepath", value: account.events.first?.hour ?? "暂无记录") {
-                m.navigate(Channel.wechat.id, section: .history, account: account)
-            }
+            entry("最近活动", icon: "clock.arrow.circlepath", value: latest ?? "暂无记录") { open(.history) }
         }
         .background(Color.primary.opacity(0.038), in: RoundedRectangle(cornerRadius: 9))
-        .disabled(!account.bound || account.changing || m.weChatPairing || m.isBindingWeChat)
     }
 }
 
@@ -305,7 +319,8 @@ struct WeChatPane: View {
                             .foregroundColor(wx.problem.isEmpty ? .secondary : .orange)
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer()
-                        if wx.bound && wx.enabled && !wx.problem.isEmpty && !wx.expired {
+                        if wx.bound && wx.enabled && !wx.problem.isEmpty && !wx.expired &&
+                            (!wx.issue.isEmpty || wx.health.taskFailureStatus(for: wx.actual) == nil) {
                             Button("重新连接") { wx.check(.restore, projects: m.projects) }
                                 .disabled(pairingLocked)
                         }
@@ -343,10 +358,10 @@ struct WeChatPane: View {
                 }
                 if showGuide || !wx.bound {
                     Divider()
-                    tip("开始使用", wx.bound ? "发送 /状态 检查连接，发送 /会话 选择当前工作区的历史对话。" :
+                    tip("开始使用", wx.bound ? "发送 /帮助 查看用法，发送 /会话 继续历史对话。也可以直接说「把报告发给我」，核对后逐个批准发送。" :
                         "手机微信需支持 ClawBot 插件。扫码授权后，回到这台 Mac 核对账号。")
                     tip("主账号", wx.actual.connectionHint + (wx.actual == .antigravity ?
-                        "微信默认优先使用 Auto。空闲时发送 /自动审批 关闭 可切回默认审批。" : ""))
+                        "支持临时分析小型纯文本附件。微信默认优先使用 Auto。空闲时发送 /自动审批 关闭 可切回默认审批。" : ""))
                     if wx.bound {
                         tip("微信成员", "每人单独选择智能体，分别保存会话。授权范围由这台 Mac 管理，切换智能体不会扩大权限。")
                     }

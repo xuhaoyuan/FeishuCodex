@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { mkdtempSync, writeFileSync, rmSync, lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 
@@ -480,7 +480,16 @@ export class Lark {
     if (typeof text !== 'string' || !text.trim() || text.includes('\0')) throw Error('lark_invalid_text');
     return this.#send('--text', text);
   }
-  async file(path) {
+  async file(path,snapshot) {
+    if(snapshot){
+      if(!Buffer.isBuffer(snapshot.data)||basename(path)!==snapshot.name||!snapshot.name||
+         snapshot.name.startsWith('.')||snapshot.name.includes('/'))throw Error('lark_invalid_file');
+      const stage=mkdtempSync(join(tmpdir(),'agentlink-file-'));
+      try{
+        writeFileSync(join(stage,snapshot.name),snapshot.data,{flag:'wx',mode:0o600});
+        return await this.#send('--file','./'+snapshot.name,{cwd:stage});
+      }finally{rmSync(stage,{recursive:true,force:true})}
+    }
     // CLI v1 only accepts paths relative to its cwd. Bridge validates the project boundary.
     const full = resolve(path);
     if (!lstatSync(full).isFile()) throw Error('lark_invalid_file');

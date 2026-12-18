@@ -69,6 +69,7 @@ struct Health:Codable,Equatable {
     var updatedAt:Int64 = 0
     var engine:Engine?
     var connection="offline", activity="idle", project="", lastEvent="", lastError=""
+    var lastAgentError:String?, lastAgentErrorAt:Int64?
     var codexAutoReview:Bool?
     var antigravityReview:String?
     var projectIndex:Int?, projectRequestAt:Int64?, projectRequestOK:Bool?
@@ -85,6 +86,65 @@ struct Health:Codable,Equatable {
     }
     var hasTask:Bool {activity != "idle"}
     var canInterrupt:Bool {hasTask && activity != "stopping" && activity != "uploading"}
+
+    // A transport heartbeat or delivery receipt cannot prove the model recovered.
+    // Use the worker's outstanding issue, never an old failure from the activity log.
+    func agentFailure(for active:Engine)->AgentFailure? {
+        guard engine == nil || engine == active else {return nil}
+        let failure = lastAgentError.flatMap(AgentFailure.init) ?? AgentFailure(rawValue:lastError)
+        guard let failure, failure.engine == nil || failure.engine == active else {return nil}
+        return failure
+    }
+    func agentProblem(for active:Engine)->String? {agentFailure(for:active)?.message.detail}
+    func taskFailureStatus(for active:Engine)->String? {
+        guard connection == "online", !hasTask else {return nil}
+        return agentFailure(for:active)?.message.status ?? (lastError == "turn_error" ? "任务失败" : nil)
+    }
+}
+
+// No service response, account identifier, command or file path is shown here.
+enum AgentFailure:String,CaseIterable {
+    case codex_not_enabled, codex_auth_required, codex_limit, codex_access_denied, codex_permission_unsupported
+    case agy_permission_scope, agy_permission_unsupported, agy_permission_denied, agy_permission_changed, agy_empty_reply
+    case agy_auth_required, agy_attachment_unavailable, file_blocked, file_changed
+
+    var engine:Engine? {
+        if rawValue.hasPrefix("codex_") {return .codex}
+        if rawValue.hasPrefix("agy_") {return .antigravity}
+        return nil
+    }
+    var message:(status:String,detail:String) {
+        switch self {
+        case .codex_not_enabled:
+            return ("Codex 未开通","当前账号或组织未开放 Codex。请联系管理员、换用有权限的账号，或切换到 Antigravity。")
+        case .codex_auth_required:
+            return ("需登录 Codex","Codex 登录验证失败。请在这台 Mac 上重新登录 Codex，再重发任务。")
+        case .codex_limit:
+            return ("Codex 限额","Codex 已达到用量或频率上限。请检查剩余额度，稍后再试。")
+        case .codex_access_denied:
+            return ("访问被拒","Codex 拒绝了上次请求。请检查所选模型和组织的访问权限。")
+        case .codex_permission_unsupported:
+            return ("无法审批","Codex 请求的权限无法单次批准。请缩小操作范围，或在 Mac 上手动处理。")
+        case .agy_permission_scope:
+            return ("路径受限","Antigravity 无法确认路径在允许范围内。请选择普通文件或文件夹。")
+        case .agy_permission_unsupported:
+            return ("无法审批","Antigravity 的权限请求无法安全转交。请指定目标目录和文件名，或在 Mac 上核对操作。")
+        case .agy_permission_denied:
+            return ("未获批准","Antigravity 的操作未获批准。请核对操作内容，需要时重新发起。")
+        case .agy_permission_changed:
+            return ("审批已失效","审批期间 Antigravity 的操作或目标发生变化，原批准未生效。请重新核对目标。")
+        case .agy_auth_required:
+            return ("需登录 Antigravity","Antigravity 需要登录。请在这台 Mac 上重新登录 Antigravity CLI。")
+        case .agy_attachment_unavailable:
+            return ("无法分析附件","Antigravity 未能启动临时分析。请检查 CLI 登录和沙箱环境，或切换到 Codex。")
+        case .agy_empty_reply:
+            return ("未收到正文","Antigravity 没有返回文字。请先核对任务结果，避免重复执行。")
+        case .file_blocked:
+            return ("文件受限","文件未通过发送检查。请核对工作区、文件类型和大小。")
+        case .file_changed:
+            return ("文件已变化","文件已经变化，已取消发送。请核对最新内容后重新发送。")
+        }
+    }
 }
 let eventText=[
     "welcome_submitted":"已提交连接欢迎消息","welcome_unavailable":"欢迎消息未确认，可发送 /帮助",
@@ -116,18 +176,19 @@ let eventText=[
     "reply_sent":"已发送回复","turn_start":"开始处理任务","turn_completed":"任务已完成",
     "turn_cancelled":"已中断任务","result_delivered":"结果已提交飞书","thread_new":"已切换至新对话",
     "project_changed":"工作区已切换","project_reset":"已恢复默认工作区","thread_selected":"已选择对话",
-    "approval_requested":"等待飞书审批","approval_granted":"已批准一次操作","approval_denied":"操作未获批准",
+    "approval_requested":"等待飞书审批","approval_granted":"已按请求范围批准操作","approval_denied":"操作未获批准",
     "test_requested":"等待模拟审批","test_approved":"模拟审批已批准","test_declined":"模拟审批未通过",
     "card_failed":"审批卡片未送达，操作已拒绝","card_update_failed":"卡片状态未能更新，原卡片已失效",
     "file_sent":"已发送文件","uploading":"正在上传","stop_requested":"已请求中断",
     "writer_busy":"会话占用中，未能安全分支。请等待或发 /新建。",
-    "turn_error":"任务失败，请查看飞书回复","route_error":"消息处理失败","send_error":"回复发送失败",
-    "file_error":"文件发送失败","lark_identity_mismatch":"飞书身份已变化，请重新绑定",
+    "turn_error":"未能完成任务，未收到具体原因。请核对执行结果，必要时在设置中运行 AI 环境诊断。","route_error":"消息处理失败","send_error":"回复发送失败",
+    "file_error":"未确认文件送达，请先核对原私聊，避免重复发送。","lark_identity_mismatch":"飞书身份已变化，请重新绑定",
     "lark_ws_locked":"已有进程正在订阅此应用","lark_ws_timeout":"连接飞书超时",
     "lark_ws_disconnected":"飞书已断开","lark_ws_closed":"长连接已关闭",
     "startup_error":"服务未能启动，请检查连接设置"
 ]
 func activityText(_ code:String,wechat:Bool)->String? {
+    if let failure=AgentFailure(rawValue:code) {return failure.message.detail}
     guard let text=eventText[code] else{return nil}
     guard wechat else{return text}
     switch code {
@@ -296,8 +357,13 @@ func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
         return "连接中"
     }
     var recent:String {events.first.map{$0.hour+"  "+$0.text} ?? "暂无活动"}
+    var visibleAgentFailure:AgentFailure? {
+        issue.isEmpty ? health.agentFailure(for:activeEngine) : nil
+    }
     var problem:String {
         if !issue.isEmpty {return issue}
+        if let failure=visibleAgentFailure {return failure.message.detail}
+        if AgentFailure(rawValue:health.lastError) != nil {return ""}
         if !health.lastError.isEmpty {return eventText[health.lastError] ?? "连接异常，请检查飞书与智能体"}
         return ""
     }

@@ -69,6 +69,9 @@ struct DiagnosisResult: Codable, Equatable {
         case runtime_error, protection_unavailable, bot_not_ready, identity_mismatch, permissions_missing
         case unreadable, expired, offline, busy, workspace_missing, legacy_service, bundle_incomplete
         case lark_cli_unavailable, connecting, request_pending, recent_failure
+        case codex_not_enabled, codex_auth_required, codex_limit, codex_access_denied, codex_permission_unsupported
+        case agy_permission_scope, agy_permission_unsupported, agy_permission_denied, agy_permission_changed, agy_empty_reply
+        case agy_auth_required, agy_attachment_unavailable, file_blocked, file_changed
     }
     struct Check: Codable, Equatable {
         let area: Area
@@ -113,7 +116,7 @@ struct DiagnosisResult: Codable, Equatable {
                      report.issues.contains(where: { $0.contains("隔离成员设置") || $0.contains("sandbox-exec") })) {
             add(area,.protection_unavailable,e)
         } else if !report.ready {
-            add(area, report.issues.contains(where: { $0.contains("ACP") }) ? .runtime_error : .needs_login,e)
+            add(area, report.codexBridgeUnavailable || report.issues.contains(where: { $0.contains("ACP") }) ? .runtime_error : .needs_login,e)
         } else if report.nodeReady { add(area,.ready,e) }
     }
 
@@ -126,7 +129,9 @@ struct DiagnosisResult: Codable, Equatable {
               h.updatedAt <= time()+1000, (h.engine ?? .codex) == e else { add(area,.offline,e); return }
         add(area,h.connection == "online" ? .online : h.connection == "connecting" ? .connecting : .offline,e)
         if h.hasTask { add(area,.busy,e) }
-        if !h.lastError.isEmpty { add(area,.recent_failure,e) }
+        if let failure=h.agentFailure(for:e),let code=Code(rawValue:failure.rawValue) {
+            add(area,code,e)
+        } else if !h.lastError.isEmpty { add(area,.recent_failure,e) }
         // Inspect just the active directory. Never enumerate project files.
         if let i=h.projectIndex, projects.indices.contains(i) {
             let path=projects[i].cwd

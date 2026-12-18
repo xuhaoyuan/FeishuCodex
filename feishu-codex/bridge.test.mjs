@@ -934,3 +934,51 @@ test('Antigravity manual fork changes only the current channel group, with no pr
     assert.equal(calls.length,0);
   }
 });
+
+test('app diagnostics distinguish channel, entitlement, permission and later task errors without private text',async t=>{
+ const {mon,health,cfg,bridge,msg,cwd,messages}=monitored(t);
+ mon.log('ready');
+ const sample='private-raw-error';
+ cfg.agent.run=async()=>{throw Object.assign(Error(sample),{code:'codex_not_enabled'})};
+ await msg('test');await bridge.job;
+ const at=health().lastAgentErrorAt;
+ assert.ok(at>0);
+ mon.log('reply_sent');mon.log('owner_message');mon.update();
+ assert.equal(health().lastAgentError,'codex_not_enabled');
+ assert.equal(health().lastAgentErrorAt,at);
+ assert.equal(health().connection,'online');
+ cfg.agent.run=async()=>{throw Error(sample)};
+ await msg('second');await bridge.job;
+ assert.equal(health().lastAgentError,undefined);
+ assert.equal(health().lastError,'turn_error');
+ cfg.agent.run=async input=>{
+   input.onPermissionIssue('codex_permission_unsupported');
+   input.onPermissionIssue(sample);
+   return {threadId:'demo',text:'已结束'};
+ };
+ await msg('test approval');await bridge.job;
+ assert.equal(health().lastAgentError,'codex_permission_unsupported');
+ cfg.agent.run=async()=>({threadId:'demo',text:'ok'});
+ await msg('healthy');await bridge.job;
+ assert.equal(health().lastAgentError,undefined);
+ assert.equal(health().lastAgentErrorAt,undefined);
+ mon.log('file_changed');mon.log('reply_sent');
+ assert.equal(health().lastAgentError,'file_changed');
+ mon.log('file_sent');
+ assert.equal(health().lastAgentError,undefined);
+ assert.ok(!JSON.stringify([health(),messages,readFileSync(join(cwd,'service.log'),'utf8')]).includes(sample));
+});
+test('a turn-scoped Codex read is labelled on the approval and on the completed card',async t=>{
+ const {bridge,msg,cards,updates,cfg}=fixture(t);
+ cfg.agent.run=async x=>{
+   assert.equal(await x.onApproval({kind:'read',scope:'turn',command:'文件 test.pdf',external:true,cwd:x.cwd}),true);
+   return {threadId:'demo',text:'ok'};
+ };
+ await msg('test');
+ const body=JSON.stringify(cards.at(-1));
+ assert.match(body,/仅本轮允许/);
+ assert.match(body,/工作区外/);
+ assert.ok(!body.includes('批准一次'));
+ await msg('批准 '+bridge.pending.code);await bridge.job;
+ assert.match(JSON.stringify(updates.at(-1)),/已允许本轮读取/);
+});

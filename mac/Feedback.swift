@@ -39,13 +39,14 @@ struct FeedbackContext {
         }
         if let report {
             func result(_ ok: Bool) -> String { ok ? "正常" : "未就绪" }
-            var checks = ["Node.js " + result(report.nodeReady), report.engine.title + " " + result(report.ready)]
+            var checks = ["Node.js " + result(report.nodeReady), report.engine.title + (report.ready ? " 已登录" : " 未确认登录")]
             if area == .feishu { checks.append("飞书 CLI " + result(report.larkReady)) }
             lines.append("最近检查 · " + checks.joined(separator: " · "))
         }
         var codes: [String] = []
-        for code in [health.lastError, health.lastEvent] + events.map(\.code)
-            where Self.errors.contains(code) && !codes.contains(code) {
+        let outstanding = engine.flatMap { health.agentFailure(for: $0)?.rawValue }
+        for code in [outstanding ?? "", health.lastError, health.lastEvent] + events.map(\.code)
+            where (Self.errors.contains(code) || AgentFailure(rawValue: code) != nil) && !codes.contains(code) {
             codes.append(code)
             if codes.count == 3 { break }
         }

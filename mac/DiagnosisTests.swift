@@ -119,9 +119,58 @@ import Darwin
             }
         }
         precondition(count == 9)
+        try agentFailures(root)
         try requests(ticket)
         try unavailable(root.appendingPathComponent("empty"))
         print("PASS · Nine diagnosis scopes, protected member probes, private summaries and single-use requests")
+    }
+
+    private static func agentFailures(_ root: URL) throws {
+        let scope = DiagnosisScope(engine: .both, channel: .both)
+        let log = root.appendingPathComponent("sample.log")
+        let legacy = try JSONDecoder().decode(Health.self, from: JSONEncoder().encode(Health()))
+        precondition(legacy.lastAgentError == nil && legacy.lastAgentErrorAt == nil)
+        for failure in AgentFailure.allCases {
+            let engine = failure.engine ?? .codex
+            var h = Health(updatedAt: time(), engine: engine, connection: "online", lastError: failure.rawValue)
+            precondition(h.agentFailure(for:engine) == failure)
+            h.lastAgentError = failure.rawValue
+            h.lastAgentErrorAt = h.updatedAt
+            h.lastError = ""
+            h.lastEvent = "reply_sent"
+            h.updatedAt += 1
+            let loaded = try JSONDecoder().decode(Health.self, from: JSONEncoder().encode(h))
+            precondition(loaded.agentFailure(for:engine) == failure && loaded.lastAgentErrorAt == h.lastAgentErrorAt)
+            precondition(loaded.taskFailureStatus(for:engine) == failure.message.status)
+            precondition(loaded.agentFailure(for:engine == .codex ? .antigravity : .codex) == nil)
+            let record = "2026-12-18T07:59:00.000Z "
+            try (record + failure.rawValue + "\n" + record + marker + "\n").write(to: log, atomically: true, encoding: .utf8)
+            for wechat in [true, false] {
+                let events = readEvents(log, wechat:wechat)
+                precondition(events.map(\.text) == [failure.message.detail])
+                var result = DiagnosisResult(scope)
+                result.service(wechat ? .member : .feishu,engine:engine,enabled:true,expired:false,
+                               health:h,running:true,projects:[])
+                precondition(result.checks.map(\.code.rawValue) == ["online",failure.rawValue])
+                let context = FeedbackContext(wechat ? .member : .feishu,engine:engine,health:h)
+                precondition(context.summary.contains(failure.rawValue))
+            }
+            h.activity = "approval"
+            precondition(h.taskFailureStatus(for:engine) == nil)
+            h.activity = "idle"
+            h.lastAgentError = nil
+            h.lastEvent = "turn_completed"
+            precondition(h.agentFailure(for:engine) == nil)
+        }
+        var h = Health(engine:.codex, connection:"online", lastError:"turn_error", lastAgentError:marker)
+        precondition(h.agentProblem(for:.codex) == nil)
+        precondition(h.taskFailureStatus(for:.codex) == "任务失败")
+        precondition(!FeedbackContext(.wechat,engine:.codex,health:h).summary.contains(marker))
+        h.lastAgentError = "codex_access_denied"
+        precondition(h.agentProblem(for:.codex)?.contains("未开放") == false)
+        h.lastAgentError = "codex_not_enabled"
+        precondition(h.agentProblem(for:.codex)?.contains("未开放 Codex") == true)
+        print("PASS · Per-account model and file failures survive heartbeats, with safe activity and diagnosis codes")
     }
 
     private static func requests(_ ticket: URL) throws {

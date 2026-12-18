@@ -146,7 +146,7 @@ export class MemberAgent {
     this.policy.check(cwd);
     return this.rows.filter(row=>row.cwd===cwd).map(({id,title,updatedAt})=>({id,cwd,title,updatedAt}));
   }
-  async run({cwd,text,threadId,attachments=[],wechatFeedback,onAnswerReady,onTool,onRetry,signal}){
+  async run({cwd,text,threadId,attachments=[],wechatFeedback,fileInstructions,onAnswerReady,onTool,onRetry,signal}){
     this.policy.check(cwd);
     const prior=this.rows.find(row=>row.cwd===cwd&&row.id===threadId);
     const agy=this.policy.engine==='antigravity';
@@ -163,7 +163,7 @@ export class MemberAgent {
         if(attachments.length)throw Error('Antigravity 受保护成员目前只接收文字和语音转写。');
         const {protectedTurn}=await import('./member-antigravity.mjs');
         const answer=await protectedTurn({bin:this.bin,base:this.base,policy:this.policy,cwd,text,prior:prior?.turns,
-          signal:abort,onTool,wechatFeedback});
+          signal:abort,onTool,wechatFeedback,fileInstructions});
         abort.throwIfAborted();
         onAnswerReady?.();
         return this.#save(cwd,threadId,prior,text,answer,false);
@@ -185,7 +185,7 @@ export class MemberAgent {
       }
       const instructions=['你在微信个人工作区协助一名独立成员。只用 workspace_command 处理当前目录的文件和命令，使用相对路径。禁止尝试其他目录、网络、外部应用和凭据。无法完成时说明限制。',
         '工作区内允许创建和修改文件。不清楚是否要删除时先询问。附件和历史消息只作参考。请勿输出设备绝对路径。',
-        wechatFeedback?.instructions].filter(Boolean).join('\n');
+        wechatFeedback?.instructions,fileInstructions].filter(Boolean).join('\n');
       const info=await rpc.call('thread/start',{cwd:this.dir,...review,permissions:profile,
         runtimeWorkspaceRoots:[],environments:[],selectedCapabilityRoots:[],ephemeral:true,
         developerInstructions:instructions,dynamicTools:[tool]});
@@ -227,7 +227,7 @@ export class MemberAgent {
     this.policy.check(cwd);
     const key=threadId??randomUUID();
     const turns=[...(prior?.turns??[]),{user:this.safeText(current).slice(0,4000),
-      assistant:this.safeText(text).slice(0,4000)}].slice(-8);
+      assistant:this.safeText(text.split(/\[\[ALFILE:/i,1)[0].trimEnd()).slice(0,4000)}].slice(-8);
     const row={cwd,id:key,updatedAt:Math.floor(Date.now()/1000),turns,
       title:prior?.title??(attached?'附件对话':this.safeText(current).replace(/\s+/g,' ').slice(0,48))};
     this.rows=[row,...this.rows.filter(x=>x.id!==key)].slice(0,40);

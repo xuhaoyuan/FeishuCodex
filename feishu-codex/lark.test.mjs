@@ -161,7 +161,11 @@ if (args[0] === 'event') {
   } else if (args[8] === '--file') {
     assert.equal(args.length,10);
     assert.equal(args[9], './file_example.pdf');
-    assert.equal(process.cwd(), process.env.HOME);
+    if(process.cwd()!==process.env.HOME) {
+      assert.match(process.cwd(),/\/agentlink-file-[a-z0-9]+$/i);
+      assert.equal(readFileSync(args[9],'utf8'),'original');
+      writeFileSync(join(process.env.HOME,'snapshot-staging'),process.cwd());
+    }
   } else {
     assert.equal(args.length,10);
     assert.equal(args[8], '--text');
@@ -574,6 +578,12 @@ if (args[0] === 'event') {
     const pdf=join(dir,'file_example.pdf');
     writeFileSync(pdf,'fixture');
     assert.deepEqual(await l.file(pdf),success);
+    const snapshot={name:'file_example.pdf',data:Buffer.from('original')};
+    writeFileSync(pdf,'replacement');
+    assert.deepEqual(await l.file(pdf,snapshot),success);
+    assert.equal(existsSync(readFileSync(join(dir,'snapshot-staging'),'utf8')),false);
+    await assert.rejects(l.file(pdf,{...snapshot,name:'other.pdf'}),/lark_invalid_file/);
+    assert.equal(readFileSync(pdf,'utf8'),'replacement');
     for (const bad of ['bad','wrong','missing','nonzero']) await assert.rejects(l.send(bad), /lark_send_failed/);
     await l.close();
   });

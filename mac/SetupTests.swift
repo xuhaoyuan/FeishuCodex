@@ -418,6 +418,28 @@ struct SetupTests {
                 precondition(fit.width<=293 && fit.height<90,"Channel row overflow: \(fit)")
             }
         }
+        for page in [ChannelSection.workspace, .history] {
+            m.navigate(Channel.feishu.id, section:page)
+            precondition(m.detail == page && m.weChatRoute == nil)
+            m.backFromPage()
+            precondition(m.tab == Channel.feishu.id && m.detail == .connection)
+            m.backFromPage()
+            precondition(m.tab == 0)
+        }
+        m.navigate(Channel.feishu.id)
+        for agent in Engine.allCases {
+            m.config?.bindings.feishu=agent
+            m.engine=agent
+            let picker=NSHostingController(rootView:FeishuEngineChooser(m:m))
+            let fit=picker.sizeThatFits(in:CGSize(width:328,height:500))
+            precondition(fit.width<=329 && fit.height<450)
+            let host=NSHostingController(rootView:WindowRoot(m:m))
+            let frame=host.sizeThatFits(in:CGSize(width:760,height:555))
+            precondition(frame.width<=761 && frame.height<=556)
+            m.checking=true
+            precondition(!m.canChooseFeishuEngine)
+            m.checking=false
+        }
         let quick=NSHostingController(rootView:QuickPanel(m:m,open:{_,_ in},quit:{}))
         let panelSize=quick.sizeThatFits(in:CGSize(width:326,height:900))
         precondition(panelSize.width<=327 && panelSize.height<550)

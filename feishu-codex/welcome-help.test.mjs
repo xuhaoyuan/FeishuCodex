@@ -57,6 +57,8 @@ for(const engine of ['codex','antigravity']){
     check(help);
     for(const command of ['菜单','搜索','测试审批','清理附件','流式','进度','测试流式'])assert.ok(help.includes('/'+command));
     assert.match(help,/批准一次/);
+    assert.equal(help.includes('64 KiB'),agy);
+    assert.match(help,/把报告发给我/);
     assert.equal(help.includes('/分支'),agy);
     assert.doesNotMatch(help,/微信|\/自动审批|\/反馈/);
     transport.card=async()=>{throw Error('unavailable')};
@@ -91,6 +93,8 @@ for(const engine of ['codex','antigravity']){
       assert.equal(help.includes('/切换'),access!=='private');
       assert.equal(help.includes('Auto'),agy&&!restricted);
       assert.match(help,/文字审批[\s\S]*引用审批消息/);
+      assert.equal(help.includes('64 KiB'),agy&&!restricted);
+      assert.equal(help.includes('~/Downloads/'),!restricted);
       if(restricted)assert.match(help,/不能联网或越过目录/);
     });
   }

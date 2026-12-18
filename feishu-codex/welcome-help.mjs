@@ -2,11 +2,11 @@ import {shortcuts} from './lark-chat.mjs';
 
 // Never interpolate a workspace, account, thread, file or message into the
 // introduction. The transport decides when a new binding can receive it.
-function inputs({channel,engine,inbox}){
+function inputs({channel,engine,inbox,protectedMember}){
   if(channel==='wechat')return engine==='codex'
     ?'可以发文字、语音、截图或文件。'
-    :'可以发文字或微信已转写的语音，暂不接收图片和文件。';
-  return engine==='codex'&&inbox?'可以发文字、截图或文件。':'请发文字提问。';
+    :protectedMember?'可以发文字或微信已转写的语音，保护模式不接收附件。':'可以发文字、微信已转写的语音或小型纯文本附件。';
+  return !inbox?'请发文字提问。':engine==='codex'?'可以发文字、截图或文件。':'请发文字提问，也可附小型纯文本文件。';
 }
 
 function scope({member}){
@@ -66,8 +66,11 @@ export function helpText(route){
       agy&&!protectedMember&&'/分支　从当前对话另开分支，需本机版本支持',
       agy&&!protectedMember&&'这里的会话不包含 Antigravity 桌面版和编辑器中的聊天。'),
     section('【文件与审批】',
-      '/文件 报告.pdf　按相对路径取回当前工作区的文件，单个最多 30 MB，逐个确认',
-      wechat?'支持日志、图片、文档和构建包等。':'支持图片、PDF、Office 文档、MP4 和构建包。',
+      agy&&!protectedMember&&inbox&&'可以发 UTF-8 纯文本附件给我分析，支持 txt、md、csv、json、log，每批合计最多 64 KiB。临时分析不调用电脑工具，追问请重新附文件。',
+      '直接说「把报告发给我」，也可发 /文件 报告.pdf。每轮最多 5 个，单个最多 30 MB，发送前逐个确认。',
+      protectedMember?'取回文件只能用当前工作区的相对路径。':'可以请我在桌面、下载或文稿中查找文件。工作区外使用完整路径，如 ~/Downloads/report.pdf。',
+      !protectedMember&&!agy&&'标为「仅本轮允许」的读取授权，本轮可多次读取列出的文件或目录。',
+      wechat?'支持日志、图片、文档和构建包等。':'支持日志、图片、PDF、Office 文档、MP4 和构建包等。',
       inbox&&'/清理附件　清除本机临时附件和引用缓存，保留项目文件',
       protectedMember?'成员可在当前目录读写、删除文件。任务命令不能联网或越过目录，只有 Mac 管理者能更改权限。':
         agy?'普通编辑可能直接执行，请先核对工作区。':'按需审批。允许范围内可直接执行命令、修改或删除工作区文件。',

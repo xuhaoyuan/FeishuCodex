@@ -1,8 +1,10 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
-import { isAbsolute, normalize } from 'node:path';
+import { lstatSync, realpathSync } from 'node:fs';
+import { dirname, isAbsolute, normalize, resolve as absolute, sep } from 'node:path';
 import { createInterface } from 'node:readline';
+import { isOwnerPath } from './local-path.mjs';
 import { searchRow } from './session-search.mjs';
 
 // The server evaluates eligible requests. Never synthesize an approval locally.
@@ -16,6 +18,8 @@ const events = {
   contextCompaction: '正在整理会话上下文',
 };
 const commandRequest = 'item/commandExecution/requestApproval';
+const permissionRequest = 'item/permissions/requestApproval';
+const editRequest = 'item/fileChange/requestApproval';
 // Distinguish a definite rejection from a missing or malformed acknowledgement.
 const steerDeclined = Symbol('steerDeclined');
 function declinedSteer(error) {
@@ -26,6 +30,51 @@ function declinedSteer(error) {
 const writerBusy = () => Object.assign(new Error(
   '所选会话仍被占用，暂时无法安全分支。本次未执行，请稍后重发或发 /新建。'
 ), {code: 'writer_busy'});
+
+// Report only a fixed local diagnosis. Error payloads may include arbitrary
+// provider text, request identifiers, user input, local paths or credentials.
+const issues = {
+  codex_not_enabled:'当前账号或组织未开通 Codex。请在 Mac 上核对登录账号和使用权限，或切换智能体。',
+  codex_auth_required:'登录或凭据验证失败。请在 Mac 上重新登录 Codex 或检查凭据，再重试。',
+  codex_limit:'请求频率或可用额度已达上限。请稍后重试，或在 Mac 上检查 Codex 额度。',
+  codex_access_denied:'请求被服务拒绝。请在 Mac 上核对账号、模型和组织权限。',
+  codex_permission_unsupported:'无法安全确认这次授权，已拒绝该操作。请缩小范围，或在 Mac 上核对目录和权限。',
+};
+const issue = code => Object.assign(new Error('Codex ' + issues[code]), {code});
+const limits = new Set(['usageLimitExceeded','apiKeySpendLimitExceeded','projectSpendLimitExceeded',
+  'organizationSpendLimitExceeded','gatewaySpendLimitExceeded','sessionBudgetExceeded','rateLimitExceeded',
+  'usage_limit_reached','usage_limit_exceeded','insufficient_quota','rate_limit_exceeded']);
+const httpVariants = ['httpConnectionFailed','responseStreamConnectionFailed',
+  'responseStreamDisconnected','responseTooManyFailedAttempts'];
+
+function serviceIssue(error) {
+  if (!error || typeof error!=='object') return;
+  const records=[error,error.data,error.data?.error].filter(x=>x && typeof x==='object');
+  const tags=records.flatMap(x=>[x.codexErrorInfo,x.code]).filter(x=>typeof x==='string');
+  const codes=records.flatMap(x=>[x.httpStatusCode,x.statusCode,x.code,
+    ...httpVariants.map(k=>x.codexErrorInfo?.[k]?.httpStatusCode)]);
+  const text=records.flatMap(x=>[x.message,x.additionalDetails])
+    .filter(x=>typeof x==='string').map(x=>x.slice(0,4096)).join('\n');
+  // A bare 403, model rejection, or local file permission error does not
+  // establish whether the plan or the workspace includes Codex.
+  if (tags.some(x=>/^(?:codex_not_enabled|codex_access_disabled|codex_not_entitled|codex_not_available_for_plan)$/i.test(x)) ||
+      /\b(?:access to codex|codex(?: access)?) (?:is |has been )?(?:(?:currently )?not enabled|disabled|not (?:included|available) (?:in|on|for) (?:your |this |the )?(?:current )?(?:chatgpt )?(?:plan|workspace|account|organization))\b/i.test(text) ||
+      /\bto use codex\b[^.\n]{0,75}\bupgrade (?:your (?:chatgpt )?plan|to (?:plus|pro|business|team|enterprise))\b/i.test(text) ||
+      /\b(?:you|your (?:account|workspace|organization)) (?:do not|does not|don't|doesn't) have access to codex\b(?![- ](?:models?|cli|mini|tools?|api)\b)/i.test(text) ||
+      /(?:未开通|没有开通|未启用|无权使用)\s*Codex|Codex\s*(?:权限)?(?:尚未开通|未开通|未启用)/i.test(text))
+    return issue('codex_not_enabled');
+  if (tags.some(x=>limits.has(x))) return issue('codex_limit');
+  if (tags.some(x=>['unauthorized','invalid_api_key','invalid_token','token_expired','not_logged_in'].includes(x)))
+    return issue('codex_auth_required');
+  for (const status of [401,403,429]) {
+    if (codes.includes(status) || new RegExp('(?:\\b(?:http(?: status)?|status(?: code)?|last status)[: =]+|^)' + status + '\\b','i').test(text))
+      return issue(status===401?'codex_auth_required':status===429?'codex_limit':'codex_access_denied');
+  }
+  if (/\b(?:usage limit (?:reached|exceeded)|hit your usage limit|rate limit (?:reached|exceeded)|exceeded your current quota|insufficient_quota|usage_limit_reached|out of (?:codex )?credits)\b/i.test(text))
+    return issue('codex_limit');
+  if (/\b(?:not logged in|login required|authentication required|please log in again|incorrect api key provided|refresh token has (?:expired|already been used))\b/i.test(text))
+    return issue('codex_auth_required');
+}
 
 function cleanEnv() {
   const keys = ['HOME', 'USER', 'LOGNAME', 'PATH', 'TMPDIR', 'LANG', 'LC_ALL', 'SHELL'];
@@ -73,12 +122,114 @@ async function serverArgs(bin,cwd,signal) {
 function deny(method) {
   switch (method) {
     case commandRequest:
-    case 'item/fileChange/requestApproval': return { result: { decision: 'decline' } };
-    case 'item/permissions/requestApproval': return { result: { permissions: {}, scope: 'turn' } };
+    case editRequest: return { result: { decision: 'decline' } };
+    case permissionRequest: return { result: { permissions: {}, scope: 'turn' } };
     case 'mcpServer/elicitation/request': return { result: { action: 'decline' } };
     case 'item/tool/requestUserInput': return { result: { answers: {} } };
     default: return { error: { code: -32601, message: 'Unsupported request' } };
   }
+}
+
+const within = (cwd,path) => path===cwd || path.startsWith(cwd+sep);
+const hasOnly = (o,keys) => o && typeof o==='object' && !Array.isArray(o) &&
+  Object.keys(o).every(k=>keys.includes(k));
+const itemId = value => typeof value==='string' && value.trim() && value.length<=512;
+
+// Local, explicit paths only. Snapshot the real object before asking and
+// compare it again immediately before sending the user's decision.
+function snapshot(path,type='read') {
+  if (type!=='cwd' && !isOwnerPath(path)) throw Error();
+  const stat=lstatSync(path,{bigint:true,throwIfNoEntry:false});
+  if (type==='add') {
+    if (stat) throw Error();
+    return snapshot(dirname(path),'cwd');
+  }
+  if (!stat || realpathSync(path)!==path) throw Error();
+  if (stat.isDirectory() && type!=='file') return 'directory:'+stat.dev+':'+stat.ino;
+  if (type!=='cwd' && stat.isFile() && stat.nlink===1n)
+    return 'file:'+stat.dev+':'+stat.ino+':'+stat.ctimeNs+':'+stat.size;
+  throw Error();
+}
+
+// Codex grants permissions for an entire turn or session, never a single
+// read. Accept only an explicit read set. Entries and legacy lists must
+// agree if both are present. Never echo a supplied permission profile.
+function readSet(permissions) {
+  if (!hasOnly(permissions,['network','fileSystem'])) return;
+  const {network,fileSystem:fs}=permissions;
+  if (network!=null && (!hasOnly(network,['enabled']) || ![false,null].includes(network.enabled))) return;
+  if (!hasOnly(fs,['read','write','entries']) ||
+      (fs.write!=null && (!Array.isArray(fs.write) || fs.write.length))) return;
+  const read=fs.read??[], entries=fs.entries??[];
+  if (![read,entries].every(a=>Array.isArray(a) && a.length<=8)) return;
+  if (!entries.every(e=>hasOnly(e,['path','access']) && e.access==='read' &&
+      hasOnly(e.path,['type','path']) && e.path.type==='path')) return;
+  const listed=entries.map(e=>e.path.path);
+  const paths=read.length ? read:listed;
+  if (!paths.length || new Set(paths).size!==paths.length ||
+      (read.length && listed.length && (read.length!==listed.length ||
+        new Set(listed).size!==listed.length || listed.some(path=>!read.includes(path))))) return;
+  const ids=paths.map(path=>snapshot(path));
+  const detail=paths.map((path,i)=> (ids[i].startsWith('directory:')?'目录及全部子项 ':'文件 ')+path).join('\n');
+  const fileSystem={read:read.length?[...read]:null,write:null};
+  if (listed.length) fileSystem.entries=listed.map(path=>({access:'read',path:{type:'path',path}}));
+  return {paths,ids,detail,fileSystem};
+}
+
+function offerApproval(method,p,cwd,patches) {
+  if ((p.environmentId!=null && p.environmentId!=='local') || p.grantRoot!=null || p.networkApprovalContext!=null ||
+      (p.scope!=null && (method!==permissionRequest || p.scope!=='turn')) ||
+      (p.permissions!=null && method!==permissionRequest) ||
+      (p.additionalPermissions!=null && method!==commandRequest)) return;
+  const request={kind:'command',cwd,reason:typeof p.reason==='string'?p.reason:''};
+  const ids=[];
+  const offer={request,ids,result:{decision:'accept'}};
+  if (method===editRequest) {
+    // A grantRoot would grant write access beyond the displayed patch.
+    const changes=patches.get(p.itemId);
+    if (!changes?.length) return;
+    request.kind='edit';
+    request.command=changes.map(change=>{
+      const {path,kind,diff}=change;
+      if (!hasOnly(change,['path','kind','diff']) || !hasOnly(kind,['type','move_path']) ||
+          !['add','update','delete'].includes(kind.type) || kind.move_path!=null ||
+          typeof path!=='string'||!path || path.split(sep).includes('..') ||
+          typeof diff!=='string' || !diff.trim()) throw Error();
+      const target=absolute(cwd,path);
+      ids.push(snapshot(target,kind.type==='add'?'add':'file'));
+      if (!within(cwd,target)) request.external=true;
+      return {add:'新建',update:'修改',delete:'删除'}[kind.type]+' '+target+'\n'+diff;
+    }).join('\n');
+    return offer;
+  }
+  const dir=p.cwd;
+  if (typeof dir!=='string' || !isAbsolute(dir) || normalize(dir)!==dir) return;
+  if (!within(cwd,dir)) {
+    if (!isOwnerPath(dir)) return;
+    request.external=true;
+  }
+  ids.push(snapshot(dir,'cwd'));
+  request.cwd=dir;
+  if (method===commandRequest) {
+    // commandActions is best-effort metadata. Display the actual command and
+    // retain single-use acceptance even if the server offers policy changes.
+    if (![undefined,'command','humanCommand'].includes(p.kind) ||
+        typeof p.command!=='string' || !p.command.trim() || (p.availableDecisions!=null &&
+          (!Array.isArray(p.availableDecisions) || !p.availableDecisions.includes('accept')))) return;
+    request.command=p.command;
+    if (p.additionalPermissions==null) return offer;
+  } else if (method!==permissionRequest || !itemId(p.itemId)) return;
+  const grant=readSet(method===permissionRequest?p.permissions:p.additionalPermissions);
+  if (!grant) return;
+  ids.push(...grant.ids);
+  if (grant.paths.some(path=>!within(cwd,path))) request.external=true;
+  if (method===permissionRequest) {
+    request.kind='read';
+    request.scope='turn';
+    request.command='仅本轮可多次读取，回合结束后失效。\n'+grant.detail;
+    offer.result={permissions:{fileSystem:grant.fileSystem},scope:'turn'};
+  } else request.command+='\n这条命令还申请读取\n'+grant.detail;
+  return offer;
 }
 
 // One stdio server per operation. No public listener, shared sessions or shell interpolation.
@@ -128,8 +279,11 @@ export class Rpc {
         /\balready has an active writer\b/i.test(error.message)) req.reject(writerBusy());
     else if (req.method === 'turn/steer' && result === undefined && declinedSteer(error))
       req.resolve(steerDeclined);
-    else if (error) req.reject(new Error('Codex ' + req.method + ' 失败（' + Number(error.code) + '）'));
-    else req.resolve(result);
+    else if (error) {
+      const {code}=error;
+      const suffix=Number.isInteger(code) && code>=-32768 && code<=-32000 ? '（'+code+'）':'';
+      req.reject(serviceIssue(error) ?? new Error('Codex ' + req.method + ' 失败'+suffix));
+    } else req.resolve(result);
   }
   async call(method, params, timeout = 45000) {
     if (this.failure) throw this.failure;
@@ -274,14 +428,15 @@ function validateThread(info,cwd,original,forked,requested) {
 
 // developerInstructions replaces the configured instructions. If we cannot
 // read the effective project setting, keep the normal turn unmodified.
-async function feedbackInstructions(rpc, cwd, feedback) {
-  if (typeof feedback?.instructions !== 'string' || !feedback.instructions.trim() ||
-      typeof feedback.commentary !== 'function') return;
+async function feedbackInstructions(rpc, cwd, feedback, fileInstructions) {
+  const cue=typeof feedback?.commentary==='function' ? feedback.instructions : undefined;
+  const instructions=[cue,fileInstructions].filter(s=>typeof s==='string'&&s.trim()).join('\n\n');
+  if (!instructions) return;
   const {config} = await rpc.call('config/read',{cwd,includeLayers:false},1000).catch(()=>null) || {};
   if (!config || typeof config !== 'object' || Array.isArray(config)) return;
   const existing = config.developer_instructions;
   if (existing != null && typeof existing !== 'string') return;
-  return existing ? existing + '\n\n' + feedback.instructions : feedback.instructions;
+  return existing ? existing + '\n\n' + instructions : instructions;
 }
 
 async function openThread(rpc, cwd, threadId, allowFork, signal, review, developerInstructions) {
@@ -307,7 +462,11 @@ async function openThread(rpc, cwd, threadId, allowFork, signal, review, develop
       lastTurnId=await completedHead(rpc,cwd,threadId);
       signal.throwIfAborted();
       info=await rpc.call('thread/fork',{...params,threadId,lastTurnId,excludeTurns:true});
-    } catch {signal.throwIfAborted();throw writerBusy();}
+    } catch (e) {
+      signal.throwIfAborted();
+      if (Object.hasOwn(issues,e?.code)) throw e;
+      throw writerBusy();
+    }
     const opened=validateThread(info,cwd,threadId,true,review);
     // Refuse a moving source even if a fork was successfully created.
     if(await completedHead(rpc,cwd,threadId)!==lastTurnId)throw writerBusy();
@@ -379,10 +538,10 @@ function answerPreview(emit) {
   };
 }
 
-export function execute(rpc, { member, threadId, cwd, input, wechat, onTool, onStage, onCommentary, onAnswerReady, onAnswerDelta, review, onReview, onApproval, onProgress, onRetry, onSteerReady, signal }) {
+export function execute(rpc, { member, threadId, cwd, input, wechat, onTool, onStage, onCommentary, onAnswerReady, onAnswerDelta, review, onReview, onApproval, onPermissionIssue, onProgress, onRetry, onSteerReady, signal }) {
   return new Promise((resolve, reject) => {
     let turnId, done = false, approving = false, lastProgress = 0;
-    let retryReported = false, awaitingProgress = false;
+    let retryReported = false, awaitingProgress = false, terminalIssue, permissionIssue;
     let commentaryOpen = typeof onCommentary === 'function';
     const startedAt = Date.now();
     const seenCommentary = new Set();
@@ -393,6 +552,7 @@ export function execute(rpc, { member, threadId, cwd, input, wechat, onTool, onS
     const pendingSteers = new Set();
     const usedCalls = new Set();
     const tools = new Map();
+    const patches = new Map();
     function steer(message, attachments=[]) {
       if (done || signal.aborted || !turnId) return Promise.resolve('defer');
       let followup;
@@ -462,7 +622,7 @@ export function execute(rpc, { member, threadId, cwd, input, wechat, onTool, onS
       if (error) { preview?.close(); return reject(error); }
       const reply = [...answers.values()].join('\n\n').trim();
       preview?.verify(reply);
-      if (!reply) return reject(new Error('Codex 本轮结束但未返回可展示的答复'));
+      if (!reply) return reject(terminalIssue ?? permissionIssue ?? new Error('Codex 本轮结束但未返回可展示的答复'));
       // turn/completed may arrive before the last turn/steer reply on stdio.
       // Keep reading responses until it settles, without accepting new input.
       Promise.all(pendingSteers).then(() => resolve({ threadId, text: reply }), reject);
@@ -494,18 +654,31 @@ export function execute(rpc, { member, threadId, cwd, input, wechat, onTool, onS
           contentItems:[{type:'inputText',text:output.text}]}});
         return;
       }
-      if (member || method !== commandRequest || !onApproval || approving || signal.aborted ||
-          p.threadId !== threadId || p.turnId !== turnId || p.networkApprovalContext ||
-          ![undefined, 'command', 'humanCommand'].includes(p.kind) ||
-          typeof p.command !== 'string' || !p.command.trim() || !isAbsolute(p.cwd || '')) return no();
+      if (member || !onApproval || approving || signal.aborted || p.threadId!==threadId || p.turnId!==turnId ||
+          ![commandRequest,permissionRequest,editRequest].includes(method)) return no();
+      const unsupported=()=>{
+        if (!permissionIssue) {
+          permissionIssue=issue('codex_permission_unsupported');
+          report(onPermissionIssue,permissionIssue.code);
+        }
+        no();
+      };
+      let offered;
+      try { offered=offerApproval(method,p,cwd,patches); } catch { return unsupported(); }
+      if (!offered) return unsupported();
       approving = true;
       let yes;
       try {
-        yes = await onApproval({ kind: 'command', command: p.command, cwd: p.cwd, reason: p.reason || '' });
+        yes = await onApproval({...offered.request});
       } catch { yes = false; }
       finally { approving = false; }
       if (done || signal.aborted || yes !== true) return no();
-      rpc.send({ id, result: { decision: 'accept' } });
+      try {
+        const current=offerApproval(method,p,cwd,patches);
+        if (!current || JSON.stringify(current)!==JSON.stringify(offered)) return unsupported();
+      } catch { return unsupported(); }
+      if (method===editRequest) patches.set(p.itemId,null);
+      rpc.send({id,result:offered.result});
     }
     function completedCommentary(item) {
       if (!commentaryOpen || done || signal.aborted || typeof item.id !== 'string' ||
@@ -543,7 +716,7 @@ export function execute(rpc, { member, threadId, cwd, input, wechat, onTool, onS
       }
       if (!turnId) {
         if (id != null || method===reviewCompleted || ((preview || commentaryOpen) && method==='turn/moderationMetadata') ||
-            (method === 'error' && p.willRetry === true) ||
+            method === 'error' ||
             ['item/started', 'item/completed', 'item/agentMessage/delta', 'turn/completed'].includes(method))
           early.push(packet);
         return;
@@ -558,11 +731,23 @@ export function execute(rpc, { member, threadId, cwd, input, wechat, onTool, onS
           preview?.observe(item,'snapshot',approving);
           itemCompleted(item);
         }
+        if (p.turn.status === 'interrupted') return finish(new Error('Codex 任务已中断'));
         if (p.turn.status !== 'completed')
-          return finish(new Error(p.turn.status === 'interrupted' ? 'Codex 任务已中断' : 'Codex 任务执行失败'));
+          return finish(serviceIssue(p.turn.error) ?? terminalIssue ?? permissionIssue ?? new Error('Codex 任务执行失败'));
         return finish();
       }
       if (p.turnId !== turnId || signal.aborted) return;
+      if (!member && onApproval && ['item/started','item/completed'].includes(method) && itemId(p.item?.id)) {
+        const item=p.item;
+        // Bind a patch approval to the exact in-progress item. A replacement,
+        // duplicate or completed item invalidates a pending decision.
+        if (patches.has(item.id)) patches.set(item.id,null);
+        else if (item.type==='fileChange' && patches.size<128) {
+          const ok=method==='item/started' && item.status==='inProgress' && isPublic(item) &&
+            Array.isArray(item.changes) && JSON.stringify(item.changes).length<=4096;
+          patches.set(item.id,ok?item.changes:null);
+        }
+      }
       if (commentaryOpen) {
         // Delayed completions cannot issue cosmetic actions after approval,
         // moderation, or the beginning of a final answer. Older servers have
@@ -593,6 +778,7 @@ export function execute(rpc, { member, threadId, cwd, input, wechat, onTool, onS
         if (['approved','denied','timedOut','aborted'].includes(status)) report(onReview,status);
         return;
       }
+      if (method === 'error' && p.willRetry === false) terminalIssue = serviceIssue(p.error);
       if (method === 'error' && p.willRetry === true && !retryReported) {
         // The server owns the retry. Never submit another turn/start here.
         retryReported = awaitingProgress = true;
@@ -618,14 +804,18 @@ export function execute(rpc, { member, threadId, cwd, input, wechat, onTool, onS
       if (done) return;
       if (typeof turn?.id !== 'string' || !turn.id) return finish(new Error('Codex 未返回本轮标识'));
       turnId = turn.id;
-      if (turn.status != null && turn.status !== 'inProgress') {
+      const active=turn.status==null || turn.status==='inProgress';
+      if (!active) {
         commentaryOpen = false;
         preview?.close();
       }
-      for (const packet of early) handle(packet);
+      for (const packet of early) {
+        if (!active && packet.id!=null) rpc.send({id:packet.id,...deny(packet.method)});
+        else handle(packet);
+      }
       early.length = 0;
-      if (!done && !signal.aborted && (turn.status == null || turn.status === 'inProgress'))
-        report(onSteerReady, steer);
+      if (!done && ['failed','interrupted'].includes(turn.status)) handle({method:'turn/completed',params:{threadId,turn}});
+      if (!done && !signal.aborted && active) report(onSteerReady, steer);
     }).catch(finish);
   });
 }
@@ -694,7 +884,7 @@ export class Codex {
       return rows.sort((a,b)=>b.updatedAt-a.updatedAt);
     });
   }
-  async run({ cwd, threadId, text, attachments=[], onTool, onStage, onCommentary, feishuFeedback, wechatFeedback, onAnswerReady, onAnswerDelta, autoReview, onReview, onApproval, onProgress, onRetry, onSteerReady, signal, onFork }) {
+  async run({ cwd, threadId, text, attachments=[], onTool, onStage, onCommentary, feishuFeedback, wechatFeedback, fileInstructions, onAnswerReady, onAnswerDelta, autoReview, onReview, onApproval, onPermissionIssue, onProgress, onRetry, onSteerReady, signal, onFork }) {
     const wechat=this.section===sections.wechat;
     const input=userInput(text,attachments,wechat);
     const limit = AbortSignal.timeout(4 * 3600000);
@@ -702,7 +892,7 @@ export class Codex {
     return this.#withServer(cwd, cancel, async (rpc, dir) => {
       const requested=wechat && autoReview===true ? automatic : manual;
       const hints=wechat ? wechatFeedback : this.section===sections.feishu ? feishuFeedback : undefined;
-      const instructions=await feedbackInstructions(rpc,dir,hints);
+      const instructions=await feedbackInstructions(rpc,dir,hints,this.section?fileInstructions:undefined);
       cancel.throwIfAborted();
       const {id,forked,review}=await openThread(rpc,dir,threadId,!!this.section,cancel,requested,instructions);
       cancel.throwIfAborted();
@@ -710,9 +900,9 @@ export class Codex {
       if(forked) await onFork?.(id);
       cancel.throwIfAborted();
       const answer=await execute(rpc,{threadId:id,cwd:dir,input,wechat,onTool,onStage,onAnswerReady,
-        onCommentary:instructions ? text=>hints.commentary(text) : wechat&&!hints ? onCommentary : undefined,
+        onCommentary:instructions && hints?.commentary ? text=>hints.commentary(text) : wechat&&!hints ? onCommentary : undefined,
         onAnswerDelta:this.section===sections.feishu?onAnswerDelta:undefined,
-        review,onReview,onApproval,onProgress,onRetry,onSteerReady,signal:cancel});
+        review,onReview,onApproval,onPermissionIssue,onProgress,onRetry,onSteerReady,signal:cancel});
       if(forked) answer.forked=true;
       // A fresh thread may not be persisted until after its first turn.
       if(this.section && (!threadId||forked) && !cancel.aborted){

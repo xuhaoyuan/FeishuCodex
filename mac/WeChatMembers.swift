@@ -143,6 +143,9 @@ enum WeChatMembers {
             if report.issues.contains(where: { $0.contains("sandbox-exec") }) {
                 return .unavailable("这台 Mac 无法开启成员工作区保护。")
             }
+            if report.codexBridgeUnavailable {
+                return .unavailable("无法确认 Codex 支持本机连接，请让 AI 检查或更新 Codex CLI。")
+            }
             if engine == .antigravity && report.issues.contains(where: { $0.contains("ACP") || $0.contains("隔离成员设置") }) {
                 return .unavailable("请先更新 Antigravity，以支持成员工作区保护。")
             }

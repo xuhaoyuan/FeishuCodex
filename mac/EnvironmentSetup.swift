@@ -109,7 +109,7 @@ struct LocalEnvironment {
                 Mark(icon: "sparkles", tint: .blue, size: 44)
                 VStack(alignment: .leading, spacing: 5) {
                     Text(copied ? "已复制，粘贴给这台 Mac 上的 AI" :
-                            ready ? check.available.map(\.title).joined(separator: " 和 ") + " 已就绪" : "让 AI 帮你准备这台 Mac")
+                            ready ? check.available.map(\.title).joined(separator: " 和 ") + " 已登录" : "让 AI 帮你准备这台 Mac")
                         .font(.system(size: 17, weight: .semibold))
                     Text(guidance)
                         .font(.callout).foregroundStyle(.secondary).lineSpacing(3)
@@ -150,7 +150,7 @@ struct LocalEnvironment {
             }
             Divider()
             HStack(spacing: 14) {
-                Label(ready ? "环境已就绪。添加用户时可为每个账号单独选智能体。" :
+                Label(ready ? "本机检查已通过。智能体账号的权限和额度以实际任务为准。" :
                           "基础组件和任一智能体就绪后，即可添加用户。",
                       systemImage: ready ? "checkmark.circle.fill" : "info.circle")
                     .foregroundColor(ready ? Color.weChatStatus : .secondary)

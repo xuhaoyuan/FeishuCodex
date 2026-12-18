@@ -216,3 +216,24 @@ test('WeChat Codex merges local policy and acts only on fresh same-turn, public 
     assert.deepEqual(actions,mode==='wx'?[['Progress',''],['Note','已完成检查。']]:[]);
   }
 });
+
+test('file proposals retain original project instructions even when feedback is disabled',async t=>{
+  const {fileIntent}=await import('./delivery.mjs');
+  for(const channel of ['feishu','wechat']){
+    for(const mode of ['start','resume','fork','missing']){
+      const f=fixture(t,mode,channel),fileInstructions=fileIntent(false).instructions;
+      const result=await f.run({feishuFeedback:undefined,wechatFeedback:undefined,fileInstructions});
+      assert.equal(result.text,'done');
+      const requests=f.requests();
+      const opens=requests.filter(x=>['thread/start','thread/resume','thread/fork'].includes(x.method));
+      assert.ok(opens.length>0);
+      for (const {p} of opens){
+        assert.equal(p.developerInstructions,mode==='missing'?undefined:' original\n\n\n'+fileInstructions);
+        assert.equal(p.approvalPolicy,'on-request');
+        assert.equal(p.sandbox,'workspace-write');
+      }
+      assert.deepEqual(f.hints,[]);
+      assert.deepEqual(requests.filter(x=>x.method==='turn/start').map(x=>x.p.input[0].text),['original user input']);
+    }
+  }
+});

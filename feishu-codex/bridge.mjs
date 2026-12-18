@@ -1,8 +1,8 @@
 import {AsyncResource} from 'node:async_hooks';
 import {createHash,randomBytes} from 'node:crypto';
-import {existsSync,lstatSync,realpathSync,readFileSync,statSync,writeFileSync,renameSync} from 'node:fs';
-import {openSync,closeSync,constants,fstatSync,readSync} from 'node:fs';
-import {Inbox,fileTypes,inspectFile} from './inbox.mjs';
+import {lstatSync,realpathSync,readFileSync,statSync,writeFileSync,renameSync} from 'node:fs';
+import {fileIntent,publicPart,prepareDelivery,approvedBytes} from './delivery.mjs';
+import {Inbox} from './inbox.mjs';
 import {taskProgress} from './progress.mjs';
 import {taskFeedback,wechatAssistant} from './feedback.mjs';
 import {assistantFeedback,cleanFeedback} from './lark-assistant.mjs';
@@ -10,9 +10,15 @@ import {answerStream,testStream} from './lark-stream.mjs';
 import {welcomeText,helpMenu,helpText} from './welcome-help.mjs';
 import {searchSessions} from './session-search.mjs';
 import {LarkPanels,browse,dashboard,deliver,trackTurn,shortcutsByLabel,searchView} from './lark-chat.mjs';
-import {basename,extname,isAbsolute,resolve,sep} from 'node:path';
+import {isAbsolute} from 'node:path';
 import {idString as wechatMessageId} from './wechat.mjs';
 
+export const agentErrors=new Set([
+  'codex_not_enabled','codex_auth_required','codex_limit','codex_access_denied','codex_permission_unsupported',
+  'agy_permission_scope','agy_permission_unsupported','agy_permission_denied','agy_permission_changed','agy_empty_reply',
+  'agy_auth_required','agy_attachment_unavailable','file_blocked','file_changed'
+]);
+const approvalLabels={command:'命令审批',edit:'文件修改审批',read:'文件读取审批',search:'文件搜索审批',transfer:'文件发送审批',demo:'模拟审批'};
 const engineNames={codex:'Codex',antigravity:'Antigravity'};
 const channelNames={feishu:'飞书',wechat:'微信'};
 const reviewEvents={active:'review_active',manual:'review_manual',approved:'review_approved',
@@ -23,7 +29,7 @@ export const safeText=s=>suspect.test(s)?'内容可能包含凭据，已暂停�
 const visibleReply=s=>safeText(String(s)).replace(/<oai-mem-citation>[\s\S]*?<\/oai-mem-citation>/g,'').trim();
 const resultLifetime=30*60*1000;
 function feedbackText(raw){
-  if(typeof raw!=='string'||raw.length>4096||suspect.test(raw))return;
+  if(typeof raw!=='string'||raw.length>4096||/ALFILE:/i.test(raw)||suspect.test(raw))return;
   const text=visibleReply(raw);
   if(!text||hidden.test(text)||Array.from(text).length>800||
      /(?:批准|拒绝|approve|deny)\s+[0-9a-f]{8}\b|审批\s*·\s*等待确认|<\/?(?:oai-mem-citation|tool_call|think|analysis)\b|(?:^|\n)\s*(?:\x60{3}|~~~)|\/Users\/[^\s/]+\//i.test(text)||
@@ -34,16 +40,16 @@ const short=s=>safeText(s.replace(/\s+/g,' ')).slice(0,48);
 const tag=s=>createHash('sha256').update(s).digest('hex').slice(0,32);
 const plain=content=>({tag:'plain_text',content});
 function approvalCard(p,detail,state='pending'){
-  const title=p.demo?'模拟审批':p.transfer?'文件发送审批':p.kind==='edit'?'文件修改审批':'命令审批';
+  const title=approvalLabels[p.kind];
   const [status,template]=({
-    pending:['等待确认','blue'],approved:['已批准一次','green'],denied:['已拒绝','red'],
+    pending:['等待确认','blue'],approved:[p.turnOnly?'已允许本轮读取':'已批准一次','green'],denied:['已拒绝','red'],
     expired:['已超时，自动拒绝','grey'],cancelled:['已取消','grey']
   })[state];
   const button=(decision,type,label)=>({tag:'button',text:plain(label),type,
     value:{fc:'approval-v1',nonce:p.nonce,decision}});
   const elements=[{tag:'div',text:plain(detail)}];
   if(state==='pending'){
-    elements.push({tag:'action',actions:[button('approve','primary','批准一次'),button('deny','danger','拒绝')]});
+    elements.push({tag:'action',actions:[button('approve','primary',p.turnOnly?'仅本轮允许':'批准一次'),button('deny','danger','拒绝')]});
     const note='仅本人可操作 · 5 分钟后自动拒绝'+(p.demo?'':'\n按钮不可用时可回复「批准 '+p.code+'」或「拒绝 '+p.code+'」');
     elements.push({tag:'note',elements:[plain(note)]});
   }else if(p.demo){
@@ -336,16 +342,20 @@ export class Bridge {
       if(this.closed)return;
       const control=/^\/|^(批准|拒绝|approve|deny)(?:\s|$)|^(帮助|状态|停止|项目|会话)$/i.test(text);
       if(message&&(message.kind==='input'||(this.inbox.busy&&!control&&!quote))){
-        if(this.engine!=='codex'&&message.media?.some(x=>x.type!==3||typeof x.voice_item?.text!=='string'||!x.voice_item.text.trim()))
-          return this.say(this.member?'Antigravity 仅支持文字和微信已转写的语音。要发送图片或文件，请在 Mac 上为此成员选择 Codex。':
-            '图片和文件输入需要在'+channelNames[this.channel]+'连接设置中选择 Codex。');
+        const inline=this.engine==='antigravity'&&!this.protectedMember;
+        if(this.engine!=='codex'&&message.media?.some(x=>
+           !(inline&&x.type===(this.channel==='wechat'?4:'file'))&&
+           !(x.type===3&&typeof x.voice_item?.text==='string'&&x.voice_item.text.trim())))
+          return this.say(this.protectedMember?'Antigravity 仅支持文字和微信已转写的语音。要发送图片或文件，请在 Mac 上为此成员选择 Codex。':
+            'Antigravity 可分析 UTF-8 文本附件。图片或其他文件请改用 Codex，语音请先转写成文字。');
         // Downloads run outside the control queue. Approval and stop must stay responsive.
         return this.inbox.push(message,(prepared,signal)=>this.#enqueue(()=>{
           if(!this.closed&&!signal.aborted){
-            if(this.engine!=='codex'&&prepared.attachments?.length)return this.say('引用包含附件，请改用 Codex 或单独粘贴文字。');
+            if(this.engine!=='codex'&&prepared.attachments?.length&&(!inline||this.protectedMember||
+               prepared.attachments.some(a=>a.kind!=='text')))return this.say('引用包含附件，请改用 Codex 或单独粘贴文字。');
             return this.#dispatch(prepared.text,chatId,createdAt,undefined,prepared);
           }
-        }),msg=>this.say(msg));
+        }),msg=>this.say(msg),{inline});
       }
       if(message&&this.inbox.busy&&/^\/(?:切换|use|新建|new|继续|resume|分支|文件|file|测试审批|自动审批|清理附件)(?:\s|$)/i.test(text))
         return this.say('正在接收附件，请稍后再操作。发 /停止 可取消接收。');
@@ -759,9 +769,9 @@ export class Bridge {
       this.changed();
     }
   }
-  async ask(chatId,detail,kind='command'){
+  async ask(chatId,detail,kind='command',turnOnly=false){
     const transfer=kind==='transfer',demo=kind==='demo';
-    if(this.pending||this.closed||this.running?.signal.aborted||!['command','edit','transfer','demo'].includes(kind)||
+    if(this.pending||this.closed||this.running?.signal.aborted||!Object.hasOwn(approvalLabels,kind)||
        typeof detail!=='string'||!detail.trim()||detail.length>1800||suspect.test(detail)||hidden.test(detail)){
       await this.say('操作内容不适合完整展示，已拒绝。请在电脑上核对。');return false;
     }
@@ -769,7 +779,7 @@ export class Bridge {
     const ready=new Promise(r=>{finish=r});
     const started=Date.now();
     const pending=this.pending={code:randomBytes(4).toString('hex'),nonce:randomBytes(16).toString('hex'),
-      chatId,started,kind,transfer,demo,until:started+this.timeout,finish:(yes,reason)=>{
+      chatId,started,kind,transfer,demo,turnOnly,until:started+this.timeout,finish:(yes,reason)=>{
       if(this.pending!==pending)return;
       const granted=yes===true && pending.delivered===true && !this.closed && Date.now()<pending.until;
       if(transfer && granted)this.uploading=true;
@@ -781,7 +791,7 @@ export class Bridge {
     const timer=setTimeout(()=>pending.finish(false,'expired'),this.timeout);
     this.log(demo?'test_requested':'approval_requested');
     if(this.channel==='wechat'){
-      const label=demo?'模拟审批':transfer?'文件发送审批':kind==='edit'?'文件修改审批':'命令审批';
+      const label=approvalLabels[kind];
       try{
         const receipt=await this.transport.send(label+' · 等待确认\n'+detail+
           '\n\n5 分钟后自动拒绝。核对操作后，可引用本条回复「批准」或「拒绝」，也可直接复制以下任一整行发送。\n批准 '+pending.code+'\n拒绝 '+pending.code);
@@ -795,7 +805,7 @@ export class Bridge {
       }
       const granted=await ready;
       if(!this.closed&&(demo||pending.state==='expired')){
-        const status={approved:'已批准一次',denied:'已拒绝',expired:'已超时，自动拒绝',cancelled:'已取消'}[pending.state];
+        const status={approved:turnOnly?'已允许本轮读取':'已批准一次',denied:'已拒绝',expired:'已超时，自动拒绝',cancelled:'已取消'}[pending.state];
         await this.say(label+' · '+status+(demo?'，未执行任何操作。':'。')).catch(()=>this.log('send_error'));
       }
       return granted;
@@ -821,65 +831,64 @@ export class Bridge {
         .then(()=>this.log('card_updated')).catch(()=>{
           if(this.closed)return;
           this.log('card_update_failed');
-          const status={approved:'已批准一次',denied:'已拒绝',expired:'已超时并拒绝',cancelled:'已取消'}[pending.state];
+          const status={approved:turnOnly?'已允许本轮读取':'已批准一次',denied:'已拒绝',expired:'已超时并拒绝',cancelled:'已取消'}[pending.state];
           return this.say((demo?'模拟审批':'本次审批')+'已结束，'+status+'。原卡片已失效。').catch(()=>this.log('send_error'));
         });
     }
     return granted;
   }
-  async file(arg,chatId){
-    const root=this.project.cwd;
-    this.member?.check(root);
-    const path=resolve(root,arg);
-    const wx=this.channel==='wechat',extension=extname(path).toLowerCase();
-    const allowed=wx?fileTypes.has(extension):['.apk','.ipa','.aab','.pdf','.png','.jpg','.jpeg','.webp','.mp4','.docx','.xlsx','.pptx'].includes(extension);
-    if(!arg||isAbsolute(arg)||arg.split('/').some(x=>x.startsWith('.'))||!path.startsWith(root+sep)||
-       !allowed||hidden.test(arg)||suspect.test(arg)||/[\r\n\t]/.test(arg)||
-       !existsSync(path)||realpathSync(path)!==path)return this.say(wx?
-        '请指定项目内现有的日志、文档、图片或构建包，例如 /文件 build/app.apk。':
-        '请指定当前项目里现有的普通文件，例如 /文件 build/app.apk。仅支持构建包、图片、视频、PDF 和 Office 文档。');
-    const st=statSync(path);
-    if(!st.isFile()||st.nlink!==1||st.size>30*1024*1024||!st.size)return this.say('请选取不超过 30 MB 的非空普通文件。');
-    this.activeSince=Date.now();
-    const label=wx?'请核对文件内容。将这个文件发送到你的微信私聊\n项目 '+this.project.name:'将这个文件上传至你的飞书私聊';
-    this.job=this.ask(chatId,label+'\n'+arg+'\n'+st.size+' 字节','transfer').then(async yes=>{
-      if(!yes)return;
+  file(arg,chatId){
+    // A manual transfer runs outside the command queue so a button or a
+    // quoted approval can be processed while the transfer waits.
+    this.job=this.#deliverFiles([arg],chatId).catch(()=>this.log('send_error'));
+  }
+  async #deliverFiles(paths,chatId,signal){
+    const root=this.project.cwd,wx=this.channel==='wechat';
+    const active=()=>!this.closed&&!signal?.aborted&&this.project.cwd===root;
+    const items=new Map();
+    for(const arg of paths){
+      if(!active())return;
       try{
-        if(this.closed)return;
         this.member?.check(root);
-        const after=statSync(path);
-        if(realpathSync(path)!==path||after.ino!==st.ino||after.size!==st.size||after.ctimeMs!==st.ctimeMs)return this.say('文件已变化，取消发送。');
-        let upload=path;
-        if(wx){
-          // Only transfer the bounded, inspected bytes of the approved inode.
-          const fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
-          try{
-            const matches=()=>{
-              const f=fstatSync(fd);
-              return f.isFile()&&f.nlink===1&&f.dev===st.dev&&f.ino===st.ino&&f.size===st.size&&
-                f.ctimeMs===st.ctimeMs&&f.mtimeMs===st.mtimeMs&&realpathSync(path)===path;
-            };
-            if(!matches())throw Error('file changed');
-            const data=Buffer.alloc(st.size);
-            let used=0;
-            while(used<data.length){
-              const size=readSync(fd,data,used,data.length-used,used);
-              if(!size)throw Error('short file');
-              used+=size;
-            }
-            if(!matches())throw Error('file changed');
-            const name=basename(path);
-            try{upload={data,name,image:inspectFile(name,data,suspect)}}
-            catch{return this.say('文件内容可能包含凭据、口令或与格式不符，已取消发送。')}
-          }finally{closeSync(fd)}
+        const item=prepareDelivery({arg,root,restricted:this.protectedMember,wechat:wx,suspect});
+        items.set(item.path,item);
+      }catch(e){
+        this.log('file_blocked');
+        return this.say(e.message==='file_size'?'请选取不超过 30 MB 的非空普通文件。':
+          '请指定项目内现有的普通文件，例如 /文件 报告.pdf。'+
+          (this.protectedMember?'只能使用当前工作区的相对路径。':'也可指定个人目录中的普通文件。')+
+          '请核对文件名、格式和读取权限。隐藏文件、敏感路径和链接不能发送。');
+      }
+    }
+    let index=0;
+    for(const item of items.values()){
+      if(!active())return;
+      this.activeSince=Date.now();
+      const count=items.size>1?'（'+(++index)+'/'+items.size+'，拒绝会停止后续发送）':'';
+      const detail='请核对文件内容。将这个文件发送到你的'+channelNames[this.channel]+'私聊'+count+
+        (item.local?'\n项目 '+this.project.name:'\n当前工作区外')+'\n'+item.label+'\n'+item.st.size+' 字节';
+      if(!await this.ask(chatId,detail,'transfer'))return;
+      try{
+        if(!active())return;
+        let payload;
+        try{
+          this.member?.check(root);
+          payload=approvedBytes(item,suspect);
+          this.member?.check(root);
+        }catch(e){
+          const blocked=e.message==='file_blocked';
+          this.log(blocked?'file_blocked':'file_changed');
+          return this.say(blocked?'文件内容可能包含凭据、口令或与格式不符，已取消发送。':'文件已变化，取消发送。');
         }
         this.log('uploading');
-        const receipt=await this.transport.file(upload);
+        const receipt=await (wx?this.transport.file(payload):this.transport.file(item.path,payload));
         this.log('file_sent');
-        if(wx&&receipt?.messageId)this.inbox.remember([{id:receipt.messageId,text:'已发送的项目文件 '+arg+'。文件内容可能已变化。'}]);
-      }
-      finally{this.uploading=false;this.changed()}
-    }).catch(()=>{this.log('file_error');return this.say('文件发送失败。')}).catch(()=>this.log('send_error'));
+        if(wx&&receipt?.messageId)this.inbox.remember([{id:receipt.messageId,text:'已发送的项目文件 '+item.label+'。文件内容可能已变化。'}]);
+      }catch{
+        this.log('file_error');
+        return this.say('未能确认文件送达。请先检查当前私聊，未自动重发。');
+      }finally{this.uploading=false;this.changed()}
+    }
   }
   async run(text,chatId,ctl,follow,attachments,replyTo){
     const cwd=this.project.cwd;
@@ -973,8 +982,9 @@ export class Bridge {
       if(this.protectedMember)return false;
       recovered();
       const {kind,command,cwd:dir}=request??{};
-      const edit=kind==='edit'&&this.engine==='antigravity';
-      if(finished||this.closed||ctl.signal.aborted||(!edit&&kind!=='command')||
+      const edit=kind==='edit',turnOnly=request?.scope==='turn';
+      if(finished||this.closed||ctl.signal.aborted||!['edit','command','read','search'].includes(kind)||
+         (request?.scope!=null&&(!turnOnly||kind!=='read'))||
          typeof command!=='string'||!command.trim()||typeof dir!=='string'||!isAbsolute(dir)||/[\n\t]/.test(dir))return false;
       tools?.finish('unknown');
       stream?.hide();
@@ -983,25 +993,52 @@ export class Bridge {
       stopProgress();
       if(progress)await progress;
       if(finished||this.closed||ctl.signal.aborted)return false;
-      const action=edit?'修改文件':'执行命令';
-      const warning=this.engine==='codex'?'，可能超出项目沙箱':'';
+      const action={edit:'修改文件',read:'读取文件或目录',search:'搜索文件',command:'执行命令'}[kind];
+      const warning=(request.external?'，涉及工作区外的访问':'')+
+        (kind==='command'?'，命令可能影响工作区外的文件':'')+
+        (turnOnly?'。仅本轮允许，可多次读取下列范围':'');
       const reason=this.autoReview&&typeof request.reason==='string'?request.reason.trim():'';
       const purpose=reason&&reason.length<=240&&!/[\r\n]/.test(reason)&&!suspect.test(reason)&&!hidden.test(reason)
         ?'\n申请说明 '+reason:'';
       const detail=this.engineName+' 请求'+action+warning+'。\n目录 '+dir+
-          (edit?'\n修改内容\n':'\n命令\n')+command;
+          (edit?'\n修改内容\n':kind==='command'?'\n命令\n':'\n范围和参数\n')+command;
       try{
-        return await this.ask(chatId,detail.length+purpose.length<=1800?detail+purpose:detail,kind);
+        return await this.ask(chatId,detail.length+purpose.length<=1800?detail+purpose:detail,kind,turnOnly);
       }finally{tracking?.set('running');feedback?.resume();startTyping()}
     };
     try{
       if(ctl.signal.aborted)return;
       this.log('turn_start');
       this.member?.check(cwd);
+      if(this.engine==='antigravity' && attachments?.length){
+        // This is a one-off document analysis. No existing session, workspace
+        // broker, approval hooks, stream previews or delivery instructions.
+        if(this.protectedMember||!this.inbox)throw Error('Antigravity 当前账号无法接收附件。');
+        const answer=await this.agent.run({cwd,text,signal:ctl.signal,attachments,attachmentBase:this.inbox.root});
+        finished=true;
+        stopProgress();
+        if(ctl.signal.aborted||this.closed)return;
+        if(answer?.ephemeral!==true||typeof answer.text!=='string'||!answer.text.trim())
+          throw Error('Antigravity 未能完成隔离分析，未切换原会话。');
+        follow.records=[];
+        this.#clearResult();
+        this.log('turn_completed');
+        const body=visibleReply(answer.text.split(/\[\[ALFILE:/i,1)[0]);
+        const note='本次仅临时分析附件，没有调用电脑工具。后续消息回到原对话，追问附件请重新附上文件。';
+        try{
+          await this.say((body||'没有可展示的分析结果。')+'\n\n'+note);
+          this.log('result_delivered');outcome='已完成';
+        }catch{this.log('send_error');outcome='答复未确认送达'}
+        return true;
+      }
+      const proposal=typeof this.transport.file==='function'?fileIntent(this.protectedMember):null;
       const result=await this.agent.run({cwd,threadId:this.id,text,signal:ctl.signal,
-        feishuFeedback,wechatFeedback,
+        feishuFeedback,wechatFeedback,fileInstructions:proposal?.instructions,
+        onPermissionIssue:code=>{
+          if(!finished&&!this.closed&&!ctl.signal.aborted&&agentErrors.has(code))this.log(code);
+        },
         onAnswerDelta:stream?value=>{
-          if(!finished&&!this.closed&&!this.pending&&!ctl.signal.aborted&&this.running===ctl)stream.update(typeof value==='string'?cleanFeedback(value):value);
+          if(!finished&&!this.closed&&!this.pending&&!ctl.signal.aborted&&this.running===ctl)stream.update(typeof value==='string'?cleanFeedback(publicPart(value)):value);
         }:undefined,
         onStage:feishuFeedback?event=>{
           if(!finished&&!this.closed&&!ctl.signal.aborted&&(!this.pending||event?.phase==='end'))tracking.stage(event);
@@ -1044,7 +1081,11 @@ export class Bridge {
       if(tools)await tools.close();
       if(progress)await progress;
       if(ctl.signal.aborted||this.closed)return;
-      const reply=withReviewNotes(visibleReply(this.panels||wechat?cleanFeedback(String(result.text)):result.text)||'本轮没有可展示的文字答复。');
+      const proposed=proposal?.extract(result.text)??{text:String(result.text)};
+      if(proposed.invalid)this.log('file_blocked');
+      const body=visibleReply(this.panels||wechat?cleanFeedback(proposed.text):proposed.text);
+      const reply=withReviewNotes(proposed.invalid?'没有取得可核对的文件清单，未发送。请让我核对具体文件或使用 /文件 相对路径。':
+        proposed.paths?(body||'已整理文件，发送前请逐个核对。'):body||'本轮没有可展示的文字答复。');
       this.#cacheResult(chatId,reply);
       // A failed send cannot invalidate a completed action. Only /结果 may resend it.
       try{
@@ -1058,6 +1099,11 @@ export class Bridge {
         this.log('result_delivered');outcome='已完成';
       }
       catch{this.log('send_error');outcome='答复未确认送达，可发 /结果'}
+      if(proposed.paths&&!ctl.signal.aborted&&!this.closed){
+        follow.steer=null;
+        tracking?.pause();
+        await this.#deliverFiles(proposed.paths,chatId,ctl.signal).catch(()=>this.log('send_error'));
+      }
       return true;
     }catch(e){
       finished=true;
@@ -1065,7 +1111,7 @@ export class Bridge {
       if(progress)await progress;
       if(tools)await tools.close();
       await stream?.finish().catch(()=>{});
-      this.log(ctl.signal.aborted?'turn_cancelled':e.code==='writer_busy'?'writer_busy':'turn_error');
+      this.log(ctl.signal.aborted?'turn_cancelled':e.code==='writer_busy'?'writer_busy':agentErrors.has(e.code)?e.code:'turn_error');
       const msg=ctl.signal.aborted?'任务已中断。':e.name==='TimeoutError'?'任务已超时。':/^(Codex |Antigravity |当前账号或项目|所选会话|会话正忙)/.test(e.message)?e.message:'本次处理未完成。请发 /状态 检查或 /新建 后重试。';
       await this.say((branched?'已切到新分支，原记录保留。\n':'')+
         (ctl.signal.aborted?msg:withReviewNotes(msg))).catch(()=>this.log('send_error'));

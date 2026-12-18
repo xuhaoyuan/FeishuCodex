@@ -259,10 +259,14 @@ enum WeChatKeychain {
         if !issue.isEmpty {return "需检查"}
         return "连接中"
     }
+    var visibleAgentFailure:AgentFailure? {
+        issue.isEmpty && !expired ? health.agentFailure(for:actual) : nil
+    }
     var problem:String {
         if !issue.isEmpty {return issue}
         if expired {return "微信授权失效，请重新扫码。"}
-        return ["wechat_retry","wechat_error","send_error","writer_busy","turn_error"].contains(health.lastError)
+        if let failure=visibleAgentFailure {return failure.message.detail}
+        return ["wechat_retry","wechat_error","send_error","writer_busy","turn_error","file_error"].contains(health.lastError)
               ? activityText(health.lastError,wechat:true) ?? "" : ""
     }
     var workspace:String {health.project.isEmpty ? (memberWorkspace?.name ?? "默认工作区"):health.project}
@@ -403,7 +407,7 @@ enum WeChatKeychain {
                 }
                 guard saved || selected==self.engine else {return}
                 switch action {
-                case .inspect:self.note=selected.title+" 已登录，运行环境可用。"
+                case .inspect:self.note=selected.title+" 已登录，账号权限和额度以实际任务为准。"
                 case .pair:self.showingQR=true
                 case .apply,.restore,.resume:
                     guard var p=self.profile,!p.expired else {return}

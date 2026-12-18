@@ -5,7 +5,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Codex } from './codex.mjs';
-import { Bridge, storeState, safeText } from './bridge.mjs';
+import { agentErrors, Bridge, storeState, safeText } from './bridge.mjs';
 import { Lark } from './lark.mjs';
 
 // A route is fixed for the lifetime of its listener. Never silently send a
@@ -106,7 +106,7 @@ export async function welcomeFeishu({base,cfg,transport,bridge,log}) {
 }
 
 const EVENTS = new Set([
-  ...ERRORS, 'welcome_submitted', 'welcome_unavailable', 'starting', 'ready', 'stopping', 'restart_requested', 'lark_ws_connected',
+  ...ERRORS, ...agentErrors, 'welcome_submitted', 'welcome_unavailable', 'starting', 'ready', 'stopping', 'restart_requested', 'lark_ws_connected',
   'approval_requested', 'approval_granted', 'approval_denied', 'stop_requested',
   'owner_message', 'reply_sent', 'project_changed', 'project_reset', 'thread_selected',
   'thread_new', 'thread_forked', 'manual_fork', 'section_failed', 'turn_start', 'turn_completed', 'turn_cancelled', 'result_delivered',
@@ -134,6 +134,7 @@ export function monitor(base, { now = Date.now, pid = process.pid } = {}) {
   let projectRequestAt = 0, projectRequestOK = false, wasBusy = false, busyThrough = 0;
   let connection = 'connecting', lastEvent = 'starting', lastError = '';
   let lastMessageAt = 0, lastResultAt = 0;
+  let lastAgentError, lastAgentErrorAt, issueInTurn=false;
   function update() {
     const updatedAt = now();
     // A request written during a turn must still be rejected if the turn
@@ -147,7 +148,7 @@ export function monitor(base, { now = Date.now, pid = process.pid } = {}) {
     health.write({
       updatedAt, pid, connection, activity: connection === 'offline' ? 'idle' : bridge?.inbox?.busy&&bridge.activity==='idle'?'running':bridge?.activity || 'idle',
       projectIndex: bridge?.s.idx ?? -1, projectRequestAt, projectRequestOK,
-      engine: bridge?.engine, project, lastEvent, lastError, lastMessageAt, lastResultAt,
+      lastAgentError,lastAgentErrorAt,engine: bridge?.engine, project, lastEvent, lastError, lastMessageAt, lastResultAt,
       codexAutoReview: bridge?.channel==='wechat' && bridge.engine==='codex' && !bridge.protectedMember ? bridge.autoReview : undefined,
       antigravityReview: bridge?.antigravityReview,
     });
@@ -160,10 +161,18 @@ export function monitor(base, { now = Date.now, pid = process.pid } = {}) {
     if (['ready','lark_ws_connected','wechat_connected'].includes(code)) connection = 'online';
     if (code === 'wechat_retry') connection = 'connecting';
     if (['stopping','restart_requested','wechat_expired','wechat_error'].includes(code)) connection = 'offline';
+    if (code==='turn_start')issueInTurn=false;
+    if (agentErrors.has(code)){
+      lastAgentError=code;lastAgentErrorAt=at;issueInTurn=true;
+    } else if (((code==='turn_completed'||code==='turn_error')&&!issueInTurn)||
+               (code==='file_sent'&&lastAgentError?.startsWith('file_'))){
+      lastAgentError=lastAgentErrorAt=undefined;
+    }
     if (code === 'owner_message') lastMessageAt = at;
     if (['panel_sent','panel_updated'].includes(code) && lastError==='send_error') lastError='';
     if (['result_delivered','result_recalled','file_sent'].includes(code)) lastResultAt = at;
     if (ERRORS.has(code)) lastError = code;
+    if (code==='file_sent' && lastError==='file_error') lastError='';
     if (['ready','wechat_connected','result_delivered', 'result_recalled', 'thread_new', 'thread_selected', 'thread_forked', 'project_changed','card_sent'].includes(code))
       lastError = '';
     if (existsSync(logPath) && statSync(logPath).size > 524288) renameSync(logPath, logPath + '.1');

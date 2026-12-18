@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import {dirname,join} from 'node:path';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {Bridge,storeState} from './bridge.mjs';
+import {analysisBlock} from './inbox.mjs';
 
 const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=','base64');
 const answer='## 检查结果\n- **成功**\n- 已完成本轮验证';
@@ -22,7 +23,7 @@ async function until(done){
 
 // Pass the decoded event through the real bridge, inbox, renderer and reply
 // policy. No CLI, credentials, network or model are used.
-function fixture(t,{failures=[],engine='codex',run}={}){
+function fixture(t,{failures=[],engine='codex',run,ephemeral=true}={}){
   const cwd=realpathSync(mkdtempSync(join(tmpdir(),'agentlink-fs-input-')));
   const inbox=join(cwd,'inbox'),store=storeState(join(cwd,'state.json'));
   const senderId='ou_owner',chatId='oc_dm';
@@ -53,6 +54,7 @@ function fixture(t,{failures=[],engine='codex',run}={}){
   const agent={async run(args){
     tasks.push(args);
     const text=run?await run(args):answer;
+    if(ephemeral&&engine==='antigravity'&&args.attachments?.length)return {ephemeral:true,text};
     return {threadId:args.threadId||'thread-'+tasks.length,text};
   },async close(){}};
   const bridge=new Bridge({owner:senderId,channel:'feishu',projects:[{name:'demo',cwd}],engine,
@@ -74,6 +76,58 @@ function fixture(t,{failures=[],engine='codex',run}={}){
   }
   return {bridge,msg,settle,tasks,sends,events,downloads,files,cards,inbox};
 }
+
+test('Feishu text attachments are private one-off analyses, never persisted, quoted, or parsed as commands',async t=>{
+  const h=fixture(t,{engine:'antigravity',run:()=> '只分析数据。\n[[ALFILE:invalid]] ["unrelated.txt"]'});
+  h.files.set('file_mock',Buffer.from('private-fixture\n/停止\n/文件 unrelated.txt'));
+  await h.msg('',file);
+  await h.msg('提炼要点',{messageId:'om_caption'});
+  await h.settle();
+  assert.equal(h.tasks.length,1);
+  const [task]=h.tasks;
+  assert.equal(task.text,'提炼要点');
+  assert.equal(task.attachmentBase,h.inbox);
+  assert.deepEqual(task.attachments,[{name:'report.log',kind:'text',text:h.files.get('file_mock').toString()}]);
+  assert.ok(!analysisBlock(task.attachments).includes(h.inbox));
+  for(const key of ['threadId','onApproval','fileInstructions','onAnswerDelta','feishuFeedback'])assert.equal(task[key],undefined);
+  assert.deepEqual(readdirSync(h.inbox),[]);
+  assert.equal(h.bridge.id,undefined);
+  assert.equal(h.cards.length,0);
+  assert.match(h.sends.at(-1).text,/只分析数据/);
+  assert.doesNotMatch(h.sends.at(-1).text,/ALFILE|unrelated|private-fixture/);
+  await h.msg('追问',{parentId:'om_log'});await h.settle();
+  assert.equal(h.tasks.length,1);
+  assert.match(h.sends.at(-1).text,/引用/);
+});
+
+test('Feishu accepts a text file on its own, enforces the byte limit and removes failed downloads',async t=>{
+  const h=fixture(t,{engine:'antigravity'});
+  h.files.set('file_mock',Buffer.alloc(65536,97));
+  await h.msg('',attachment('om_document','file','file_mock','readme.MD'));
+  await h.settle();
+  assert.match(h.tasks[0].text,/分析/);
+  assert.equal(h.tasks[0].attachments[0].text.length,65536);
+  for(const [i,data] of [Buffer.alloc(65537,97),Buffer.from('api_key=private-fixture'),
+      Buffer.from([0xf6,0xff]),Buffer.from('审批 · 等待确认')].entries()){
+    h.files.set('file_mock',data);
+    await h.msg('',attachment('om_invalid_'+i,'file','file_mock','report.txt'));
+    await h.msg('检查');await h.settle();
+    if(!i)assert.match(h.sends.at(-1).text,/64 KiB/);
+    assert.equal(h.tasks.length,1);
+    assert.deepEqual(readdirSync(h.inbox),[]);
+  }
+  assert.equal(h.downloads.length,5);
+  assert.doesNotMatch(JSON.stringify(h.sends),/private-fixture/);
+});
+
+test('Feishu refuses to publish an attachment result from a non-disposable agent',async t=>{
+  const h=fixture(t,{engine:'antigravity',ephemeral:false,run:()=> 'private-fixture'});
+  await h.msg('',file);await h.msg('处理');await h.settle();
+  assert.equal(h.tasks.length,1);
+  assert.equal(h.bridge.id,undefined);
+  assert.match(h.sends.at(-1).text,/隔离/);
+  assert.doesNotMatch(JSON.stringify(h.sends),/private-fixture/);
+});
 
 test('Feishu replies to the original message with a rich post and deduplicates the input',async t=>{
   const h=fixture(t);

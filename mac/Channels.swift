@@ -174,6 +174,10 @@ extension Model {
     }
     func backFromPage() {
         if tab==Self.environmentPage {finishEnvironment(addUser:false);return}
+        if tab==Channel.feishu.id && detail != .connection && config != nil {
+            navigate(Channel.feishu.id)
+            return
+        }
         if tab==Channel.wechat.id && detail != .connection {
             if weChatRoute?.fromUserList == true {
                 if let account=routedWeChatAccount {navigate(Channel.wechat.id,account:account)}

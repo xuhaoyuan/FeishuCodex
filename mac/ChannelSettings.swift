@@ -16,7 +16,7 @@ extension Channel {
     var approvalHint: String {
         switch self {
         case .feishu:
-            return "核对审批卡片后点「批准一次」或「拒绝」。私聊发送 /测试审批 可试用按钮。"
+            return "核对审批卡片中的操作和范围后再批准。标为「仅本轮允许」的读取可在本轮重复使用。发送 /测试审批 可试用。"
         case .wechat:
             return "核对操作后，引用原审批消息回复「批准」或「拒绝」。若无法核对引用，请直接发送原消息中的「批准 口令」或「拒绝 口令」。5 分钟未处理会自动拒绝。发送 /测试审批 可试用。"
         }
@@ -25,7 +25,7 @@ extension Channel {
 
 // Doctor requires only the selected engine. Don't let an invalid edit to the
 // other executable silently revert to its old saved value on apply.
-@MainActor private func validAlternatePath(_ m: Model) -> Bool {
+@MainActor func validAlternatePath(_ m: Model) -> Bool {
     let alternate: Engine = m.engine == .codex ? .antigravity : .codex
     let value = alternate == .codex ? m.paths.codex : m.paths.agy
     let saved = alternate == .codex ? m.config?.codex : m.config?.agy
@@ -102,10 +102,11 @@ struct SetupCard: View {
 
     private var checkText: String {
         if locked { return "正在检查 " + engine.title + " 和登录状态…" }
-        if engineAvailable { return engine.title + " 已就绪" }
+        if engineAvailable { return engine.title + " 已登录 · 尚未验证使用权限和额度" }
         if let r = checkReport, r.engine == engine {
             if !r.nodeReady { return "需要安装或更新运行环境，让 AI 帮你处理。" }
             if (engine == .codex ? r.codex : r.agy).isEmpty { return "未找到 " + engine.title + "，可以让 AI 帮你安装。" }
+            if r.codexBridgeUnavailable { return "请让 AI 检查或更新 Codex CLI。" }
             return engine.title + " 尚不可用，让 AI 检查登录或版本。"
         }
         return "请重新检查 " + engine.title + " 是否可用。"
@@ -282,7 +283,7 @@ struct ConfigPane:View{
             if m.awaitingEngine != .feishu { actions }
         }
     }
-    @ViewBuilder private var details: some View {
+    @ViewBuilder var details: some View {
         Panel{
             VStack(spacing:0){
                 AgentSetupRow(m:m)
@@ -313,13 +314,6 @@ struct ConfigPane:View{
         VStack(spacing:0){
             Divider()
             HStack(spacing:14){
-                if m.config != nil && (m.enabled || m.busy || !m.needsSetup) {
-                    HStack(spacing:6){
-                        Dot(color:m.tone)
-                        Text(m.label).font(.callout).foregroundStyle(.secondary)
-                    }
-                    ServiceButton(m:m,channel:.feishu)
-                }
                 Group {
                     if !m.authState.isEmpty {Text(m.authState)}
                     else if !m.checking && m.report.engine != m.engine && !m.damagedConfig &&
@@ -331,19 +325,11 @@ struct ConfigPane:View{
                 }.font(.callout).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
                 Spacer(minLength:0)
                 if m.isLocked{ProgressView().controlSize(.small)}
-                if m.config == nil || m.needsSetup {
-                    Button(m.config == nil ? "绑定并启动":"重新绑定并启动"){
-                        if validAlternatePath(m) {m.check(activate:true,apply:true)}
-                    }
-                        .keyboardShortcut(.defaultAction).controlSize(.large)
-                        .disabled(m.isLocked || m.busy || m.damagedConfig || (m.config == nil && (m.report.engine != m.engine || !m.report.nodeReady || !m.report.ready || !m.report.feishuReady)))
-                } else if m.engineDirty || m.paths != m.config?.paths {
-                    Button(m.enabled ? "应用并重连":"保存更改"){
-                        if validAlternatePath(m) {m.check(activate:m.config?.enabled == true,apply:true,preservePause:true)}
-                    }.buttonStyle(.borderedProminent).controlSize(.large).disabled(m.isLocked || m.busy)
-                } else if m.enabled && !m.busy {
-                    Button("重新连接"){m.check(activate:true)}.disabled(m.isLocked)
+                Button("绑定并启动"){
+                    if validAlternatePath(m) {m.check(activate:true,apply:true)}
                 }
+                .keyboardShortcut(.defaultAction).controlSize(.large)
+                .disabled(m.isLocked || m.busy || m.damagedConfig || m.report.engine != m.engine || !m.report.nodeReady || !m.report.ready || !m.report.feishuReady)
             }.padding(.horizontal,25).padding(.vertical,10)
         }.background(Color(nsColor:.windowBackgroundColor))
     }
