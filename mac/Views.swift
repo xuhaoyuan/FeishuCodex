@@ -76,30 +76,43 @@ enum ServiceAction:Equatable {
 struct ServiceButton:View {
     @ObservedObject var m:Model
     let channel:Channel
+    var member:WeChatModel? = nil
     private var wechat:Bool {channel == .wechat}
-    private var busy:Bool {wechat ? m.wx.busy:m.busy}
+    private var account:WeChatModel {member ?? m.wx}
+    private var busy:Bool {wechat ? account.busy:m.busy}
+    private var health:Health {wechat ? account.health:m.health}
     private var action:ServiceAction {
-        ServiceAction(enabled:wechat ? m.wx.enabled:m.enabled,busy:busy,health:m.heartbeat(channel))
+        ServiceAction(enabled:wechat ? account.enabled:m.enabled,busy:busy,health:health)
     }
     private var disabled:Bool {
-        if busy {return !m.heartbeat(channel).canInterrupt || (wechat && m.wx.locked)}
-        return (wechat ? m.wx.locked:m.isLocked) || m.selection?.channel==channel
+        if busy {return !health.canInterrupt || (wechat && account.locked)}
+        return (wechat ? account.locked:m.isLocked) || (member == nil && m.selection?.channel==channel)
     }
     private func perform(_ requested:ServiceAction) {
         guard requested==action,!disabled else{return}
         switch requested {
-        case .pause:if wechat {m.wx.pause()}else{m.stop()}
-        case .start:if wechat {m.wx.check(.resume,projects:m.projects)}else{m.check(activate:true)}
-        case .interrupt,.rejectAndStop:if wechat {m.wx.interrupt()}else{m.interrupt()}
+        case .pause:if wechat {account.pause()}else{m.stop()}
+        case .start:if wechat {account.check(.resume,projects:m.projects)}else{m.check(activate:true)}
+        case .interrupt,.rejectAndStop:if wechat {account.interrupt()}else{m.interrupt()}
         case .stopping,.uploading:break
+        }
+    }
+    private var title:String {
+        guard wechat, !m.members.isEmpty else {return action.title(channel)}
+        let accountLabel = member == nil ? "主账号" : ""
+        switch action {
+        case .pause: return "暂停"+accountLabel
+        case .start: return "启动"+accountLabel
+        default: return action.title(channel)
         }
     }
     var body:some View {
         let item=action
         let control=Button{perform(item)}label:{
-            Label(item.title(channel),systemImage:item.symbol).labelStyle(.titleAndIcon)
+            Label(title,systemImage:item.symbol).labelStyle(.titleAndIcon)
         }.disabled(disabled).fixedSize(horizontal:true,vertical:false)
-            .accessibilityIdentifier("service."+String(channel.id))
+            .help(member.map{title+" · "+$0.memberName} ?? title)
+            .accessibilityIdentifier("service."+(member?.memberID?.uuidString ?? String(channel.id)))
         if item == .start {control.buttonStyle(.borderedProminent)}
         else {control.buttonStyle(.bordered)}
     }
@@ -152,6 +165,7 @@ struct WindowRoot:View {
                 Picker("渠道页面",selection:$m.detail) {
                     ForEach(ChannelSection.allCases){section in Text(section.rawValue).tag(section)}
                 }.labelsHidden().pickerStyle(.segmented).controlSize(.large).frame(width:294)
+                    .disabled(m.weChatPairing)
             }
         }
         .padding(.horizontal,24).padding(.top,6).padding(.bottom,16)
@@ -255,6 +269,7 @@ struct ChannelCard:View {
         let tint=channel.tint
         let status=m.channelLabel(channel)
         let failure=m.channelProblem(channel)
+        let showMembers=channel == .wechat && !m.members.isEmpty
         Button{m.navigate(channel.id)}label:{
             VStack(alignment:.leading,spacing:0){
                 HStack(spacing:13){
@@ -262,9 +277,13 @@ struct ChannelCard:View {
                     Text(channel.title).font(.system(size:19,weight:.semibold))
                     HStack(spacing:6){
                         Circle().fill(tone).frame(width:7,height:7)
-                        Text(status).font(.system(size:12,weight:.medium))
+                        Text(showMembers ? "主账号 "+status : status).font(.system(size:12,weight:.medium))
                     }.foregroundColor(tone).padding(.vertical,5).padding(.horizontal,10)
                         .background(tone.opacity(0.10),in:Capsule())
+                    if showMembers {
+                        Label(m.memberPresence,systemImage:"person.2.fill").font(.callout.monospacedDigit())
+                            .foregroundStyle(.secondary).fixedSize()
+                    }
                     Spacer()
                     if !failure.isEmpty {
                         Label(failure,systemImage:"exclamationmark.triangle").foregroundStyle(.orange)
@@ -309,24 +328,40 @@ struct ChannelCard:View {
 struct ChannelActivity:View {
     @ObservedObject var m:Model
     let channel:Channel
-    var items:[Activity]{channel == .wechat ? m.wx.events:m.events}
-    var log:URL? {channel == .wechat ? m.wx.profile?.log:file("service.log")}
+    @State private var memberID:UUID?
+    private var account:WeChatModel {m.members.first{$0.memberID==memberID} ?? m.wx}
+    var items:[Activity]{channel == .wechat ? account.events:m.events}
+    var log:URL? {channel == .wechat ? account.profile?.log:file("service.log")}
     var body:some View {
         VStack(alignment:.leading,spacing:16){
             HStack {
                 Text(channel.title+"的最近活动").font(.title2.bold())
+                if channel == .wechat && !m.members.isEmpty {
+                    Picker("查看账号",selection:$memberID){
+                        Text("主账号").tag(nil as UUID?)
+                        ForEach(m.members,id:\.memberID){member in
+                            Text(member.memberName).tag(member.memberID)
+                        }
+                    }.labelsHidden().frame(width:168)
+                }
                 Spacer()
                 Button("查看完整记录"){
                     if let log {NSWorkspace.shared.open(log)}
                 }.disabled(log.map{!fm.fileExists(atPath:$0.path)} ?? true)
             }
             HStack(spacing:8) {
-                let engine=m.channelEngine(channel)
-                let name=(channel == .wechat ? "Wechat":"Feishu")+engine.title
-                Label(engine == .codex ? "Codex 分区":"AgentLink 本机分组",systemImage:"rectangle.stack")
-                Text(name).fontWeight(.medium).textSelection(.enabled)
-                Spacer()
-                Text("私聊发 /分区 查看当前项目的对话").foregroundStyle(.secondary)
+                if channel == .wechat && account.memberID != nil {
+                    Label("成员 · "+account.memberName,systemImage:"person").lineLimit(1)
+                    Spacer()
+                    Text("仅显示此成员的活动").foregroundStyle(.secondary)
+                } else {
+                    let engine=m.channelEngine(channel)
+                    let name=(channel == .wechat ? "Wechat":"Feishu")+engine.title
+                    Label(engine == .codex ? "Codex 分区":"AgentLink 本机分组",systemImage:"rectangle.stack")
+                    Text(name).fontWeight(.medium).textSelection(.enabled)
+                    Spacer()
+                    Text("私聊发 /分区 查看当前项目的对话").foregroundStyle(.secondary)
+                }
             }.font(.callout)
             Panel{
                 if items.isEmpty {
@@ -372,10 +407,39 @@ struct ChannelActivity:View {
     }
 }
 
+private struct WorkspaceNameSheet:View {
+    @ObservedObject var m:Model
+    let project:Project
+    @State var draft:String
+    @Environment(\.dismiss) private var dismiss
+    private var name:String {draft.trimmingCharacters(in:.whitespacesAndNewlines)}
+    private var issue:String? {m.workspaceNameIssue(name,for:project)}
+
+    var body:some View {
+        VStack(alignment:.leading,spacing:14) {
+            Label("修改工作区名称",systemImage:"folder").font(.title3.bold())
+            Text(project.display).font(.callout.monospaced()).foregroundStyle(.secondary)
+                .lineLimit(2).truncationMode(.middle).help(project.cwd)
+            TextField("例如，日常工作",text:$draft).textFieldStyle(.roundedBorder).controlSize(.large)
+            Text(issue ?? "飞书、微信主账号和已获授权的成员都会看到新名称。文件夹路径和会话保持不变。")
+                .font(.callout).foregroundColor(issue == nil ? .secondary:.orange)
+                .fixedSize(horizontal:false,vertical:true)
+            HStack {
+                Spacer()
+                Button("取消"){dismiss()}.keyboardShortcut(.cancelAction)
+                Button("保存"){m.renameWorkspace(project,to:name);dismiss()}
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(issue != nil || name==project.title || m.channelBusy || m.isLocked)
+            }
+        }.padding(24).frame(width:440)
+    }
+}
+
 struct ProjectsPane:View{
     @ObservedObject var m:Model
     let channel:Channel
     @State private var query=""
+    @State private var editing:Project?
     var current:Project? {m.currentProject(channel)}
     var filtered:[Project] {
         let value=query.trimmingCharacters(in:.whitespacesAndNewlines)
@@ -390,6 +454,7 @@ struct ProjectsPane:View{
         if !m.online(channel) {return "连接恢复后可切换工作区。"}
         if m.heartbeat(channel).hasTask {return "任务完成后可切换工作区。"}
         if m.projectList(channel) != m.projects {return "正在同步项目列表，暂时无法切换。"}
+        if !m.members.isEmpty {return "飞书和微信主账号共用清单，已开放其他工作区的成员也会同步新增目录。"}
         return "两个渠道共用项目清单，各自选择工作区。~ 代表你的 Mac 用户主目录。"
     }
     var body:some View{
@@ -438,6 +503,7 @@ struct ProjectsPane:View{
                 .foregroundColor(m.selectionFailed && m.selectionChannel==channel ? .orange:.secondary)
                 .lineLimit(2).fixedSize(horizontal:false,vertical:true)
         }.padding(.horizontal,24).padding(.vertical,19)
+        .sheet(item:$editing) { p in WorkspaceNameSheet(m:m,project:p,draft:p.title) }
     }
     func projectRow(_ p:Project)->some View{
         let selected=current==p
@@ -457,6 +523,7 @@ struct ProjectsPane:View{
                     .help("只更改"+channel.title+"的工作区")
             }
             Menu{
+                Button("修改工作区名称"){editing=p}.disabled(listLocked)
                 Button("在访达中显示"){browse(URL(fileURLWithPath:p.cwd))}
                 Button("复制完整路径"){
                     let board=NSPasteboard.general
@@ -601,7 +668,7 @@ struct QuickChannel:View {
                 }
                 Spacer(minLength:0)
                 if dirty || needsSetup {
-                    Button(needsSetup ? (wechat ? "重新授权":"检查设置"):"设置待应用"){
+                    Button(needsSetup ? (wechat ? (m.wx.bound ? "重新授权":"绑定主账号"):"检查设置"):"设置待应用"){
                         open(channel.id,.connection)
                     }.buttonStyle(.link).fixedSize()
                 } else {
@@ -624,9 +691,19 @@ struct QuickChannel:View {
                     ServiceButton(m:m,channel:channel).controlSize(.small)
                 }
             }
+            if wechat && !m.members.isEmpty {
+                Button{open(channel.id,.connection)}label:{
+                    HStack(spacing:5){
+                        Label(m.memberPresence,systemImage:"person.2.fill")
+                        Spacer()
+                        Text("管理成员")
+                        Image(systemName:"chevron.right").font(.system(size:9,weight:.semibold))
+                    }.font(.callout.monospacedDigit()).contentShape(Rectangle())
+                }.buttonStyle(.plain).foregroundStyle(.secondary)
+            }
         }
     }
-    private var name:some View {Text(channel.title).font(.headline).fixedSize()}
+    private var name:some View {Text(wechat && !m.members.isEmpty ? "微信主账号":channel.title).font(.headline).fixedSize()}
     private var status:some View {
         HStack(spacing:4){
             Circle().fill(tone).frame(width:6,height:6).accessibilityHidden(true)

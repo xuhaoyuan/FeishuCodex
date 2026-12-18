@@ -5,18 +5,25 @@ import { createHash, randomBytes } from 'node:crypto';
 import { isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Codex } from './codex.mjs';
-import { Bridge, storeState } from './bridge.mjs';
+import { Bridge, storeState, safeText } from './bridge.mjs';
 import { Lark } from './lark.mjs';
 
 // A route is fixed for the lifetime of its listener. Never silently send a
 // message to a different provider when the selected agent is unavailable.
-export async function bindAgent(cfg, channel) {
+export async function bindAgent(cfg, channel, base, expected=process.env.AGENTLINK_MEMBER_ID) {
   if (!['feishu','wechat'].includes(channel)) throw Error('unsupported_channel');
   const engine = channel === 'wechat' ? cfg.engine :
     Object.hasOwn(cfg, 'bindings') ? cfg.bindings?.[channel] : 'codex';
   if (engine !== 'codex' && engine !== 'antigravity') throw Error('invalid_binding');
   const bin = channel === 'wechat' ? cfg.bin : engine === 'codex' ? cfg.codex : cfg.agy;
   if (typeof bin !== 'string' || !isAbsolute(bin) || /[\0\r\n]/.test(bin)) throw Error('invalid_agent_path');
+  if(channel==='wechat'&&(expected!==undefined || 'memberID' in cfg || 'memberAccess' in cfg || 'memberAccessAt' in cfg)){
+    const {MemberAgent,memberPolicy}=await import('./member.mjs');
+    const member=memberPolicy(cfg,base,expected);
+    const agent=member.access==='owner'?new Codex({bin,channel}):
+      new MemberAgent({bin,base,policy:member,safeText,history:storeState(resolve(base,'member-history.json'))});
+    return {engine,member,agent};
+  }
   const Adapter = engine === 'codex' ? Codex : (await import('./antigravity.mjs')).Antigravity;
   return { engine, agent: new Adapter({ bin, channel }) };
 }
@@ -122,7 +129,7 @@ export function monitor(base, { now = Date.now, pid = process.pid } = {}) {
       updatedAt, pid, connection, activity: connection === 'offline' ? 'idle' : bridge?.inbox?.busy&&bridge.activity==='idle'?'running':bridge?.activity || 'idle',
       projectIndex: bridge?.s.idx ?? -1, projectRequestAt, projectRequestOK,
       engine: bridge?.engine, project, lastEvent, lastError, lastMessageAt, lastResultAt,
-      codexAutoReview: bridge?.channel==='wechat' && bridge.engine==='codex' ? bridge.autoReview : undefined,
+      codexAutoReview: bridge?.channel==='wechat' && bridge.engine==='codex' && !bridge.protectedMember ? bridge.autoReview : undefined,
       antigravityReview: bridge?.antigravityReview,
     });
   }
@@ -232,7 +239,7 @@ export async function serve({channel,base,readConfig,createTransport}) {
       else if (bridge) { consumeStop(); consumeProject(); }
     }, 400);
     const cfg = await readConfig();
-    const binding = await bindAgent(cfg, channel);
+    const binding = await bindAgent(cfg, channel, base);
     if (exiting || orphaned()) return end(0);
     const acquire = workspaceLocks(process.env.AGENTLINK_LOCK_DIR ??
       (channel==='feishu' ? resolve(base,'locks') : ''));
@@ -240,7 +247,7 @@ export async function serve({channel,base,readConfig,createTransport}) {
     bridge = new Bridge({ owner: cfg.owner, projects: cfg.projects, channel,
       botId:cfg.botId, boundAt:cfg.boundAt, acquire, transport,
       inboxBase:base,
-      reviewStore:channel==='wechat'?storeState(resolve(base,binding.engine+'-review.json')):undefined,
+      reviewStore:channel==='wechat'&&(!binding.member||binding.member.access==='owner')?storeState(resolve(base,binding.engine+'-review.json')):undefined,
       store: storeState(resolve(base, 'state.json')), ...binding, log:whileActive, changed:update });
     bind(bridge);
     heartbeat = setInterval(update, 15000);

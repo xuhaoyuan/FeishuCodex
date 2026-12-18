@@ -139,7 +139,7 @@ enum Setup {
         return copied
     }
     func handleSetupRequest(){
-        guard !isLocked,!wx.locked,!terminating,let request=Setup.claim() else{return}
+        guard !isLocked,!wx.locked,!weChatPairing,!isBindingWeChat,!terminating,let request=Setup.claim() else{return}
         if request.wechat==true {
             showWechat()
             guard !wx.bound else {return}

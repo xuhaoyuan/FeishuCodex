@@ -16,7 +16,7 @@ const engineNames={codex:'Codex',antigravity:'Antigravity'};
 const channelNames={feishu:'飞书',wechat:'微信'};
 const reviewEvents={active:'review_active',manual:'review_manual',approved:'review_approved',
   denied:'review_denied',timedOut:'review_timed_out',aborted:'review_aborted'};
-const help=({engine,channel,routeName})=>[
+const help=({engine,channel,routeName,protectedMember})=>[
   routeName+' · 仅限本人私聊',
   '直接发文字即可提问或交代任务。默认在独立工作区运行。',
   '执行中可以直接补充要求或提出新问题。'+(engine==='codex'?'我会按顺序接收，赶不上本轮的消息会接着处理。':'本轮结束后会接着处理。'),
@@ -31,7 +31,7 @@ const help=({engine,channel,routeName})=>[
   '/状态　查看工作区、会话和进度',
   '/结果　取回最近一次答复，30 分钟内有效',
   ...(channel==='wechat'?[
-    '/自动审批　查看设置，可加「开启」或「关闭」。按微信绑定和智能体分别保存，切换项目或重启后保留。',
+    protectedMember?'工作区权限只能由 Mac 管理。成员任务不能申请扩大权限。':'/自动审批　查看设置，可加「开启」或「关闭」。按微信绑定和智能体分别保存，切换项目或重启后保留。',
     ...(engine==='antigravity'?['默认优先使用 Antigravity Auto，允许直接修改文件及运行安全命令。需要你确认的操作仍会发来审批。']:[]),
     '发截图、语音、日志或文件即可提问。多图可连续发送，再补一句问题。引用旧消息可以接着问。',
     '/文件 相对路径　取回项目内的日志、图片、报告或构建包，单个最多 30 MB',
@@ -52,12 +52,12 @@ const help=({engine,channel,routeName})=>[
     '/测试审批　试用审批卡片，不会执行命令或发送文件',
     '收到审批卡片时，请核对内容再点「批准一次」或「拒绝」。5 分钟后自动拒绝。',
   ]),
-  engine==='codex'?'按需审批。沙箱内可直接运行命令和改删工作区文件，越界需申请。':'项目内普通编辑可能直接执行。',
+  protectedMember?'仅在当前目录运行受保护的本地文件和文本命令。':engine==='codex'?'按需审批。沙箱内可直接运行命令和改删工作区文件，越界需申请。':'项目内普通编辑可能直接执行。',
   '不要发送密码、验证码或密钥。'
 ].join('\n');
 const suspect=/(?:-----BEGIN [\w ]*PRIVATE KEY-----|\b(?:sk-[\w-]{20,}|gh[pousr]_[\w]{20,}|AKIA[A-Z0-9]{16}|AIza[\w-]{32,}|ya29\.[\w.-]{16,}|eyJ[\w-]{18,}\.[\w-]{8,}\.)|(?:secret|password|passphrase|passwd|(?:auth|session)?[_-]?token|session[_-]?id|set-cookie|api[-_]?key|(?:access|refresh|id|bot|context)[-_]?token|authorization|cookie|appsecret|client_secret|private_key)\s*["']?\s*[:=]\s*\S|bearer\s+\S{8,}|https?:\/\/[^\s/]+:[^\s/]+@|\.lark-cli|\.codex\/auth\.json|\.gemini\/(?:[^\s/]+\/)?(?:oauth|credentials|auth\.json|tokens?\.json)|\bsecurity\s+(?:find|dump)-|\bvault\s+read\b)/i;
 const hidden=/[\x00-\x08\x0b-\x1f\x7f-\x9f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/;
-const safeText=s=>suspect.test(s)?'内容可能包含凭据，已暂停转发。请在 Mac 上查看。':s;
+export const safeText=s=>suspect.test(s)?'内容可能包含凭据，已暂停转发。请在 Mac 上查看。':s;
 const visibleReply=s=>safeText(String(s)).replace(/<oai-mem-citation>[\s\S]*?<\/oai-mem-citation>/g,'').trim();
 const resultLifetime=30*60*1000;
 function feedbackText(raw){
@@ -139,7 +139,7 @@ export class Bridge {
     catch{this.log('send_error')}
   }
   constructor({owner,projects,store,engine,agent,channel='feishu',lark,transport=lark,
-    botId,boundAt,acquire,reviewStore,inboxBase,groupMs,progressOptions,feedbackOptions,log=()=>{},changed=()=>{},timeout=300000,progressDelay}) {
+    botId,boundAt,acquire,reviewStore,member,inboxBase,groupMs,progressOptions,feedbackOptions,log=()=>{},changed=()=>{},timeout=300000,progressDelay}) {
     const wechat=channel==='wechat';
     const identityOK=wechat?(
       /^[\w.+-]{1,256}@im\.wechat$/.test(owner)&&/^[\w.+-]{1,256}@im\.bot$/.test(botId)&&
@@ -148,10 +148,13 @@ export class Bridge {
     if(!identityOK||!projects.length||typeof engine!=='string'||!Object.hasOwn(engineNames,engine)||
        !agent||!transport)throw Error('bad setup');
     Object.assign(this,{owner,projects,store,engine,agent,channel,transport,boundAt,acquire,log,changed,timeout,progressDelay:progressDelay??5000});
+    this.member=member;
+    if(member)this.boundAt=Math.max(boundAt,member.since);
+    this.protectedMember=!!member && member.access!=='owner';
     const previousState=store.read();
-    const scope=wechat?tag(JSON.stringify([owner,botId,boundAt])):undefined;
+    const scope=wechat?member?.scope??tag(JSON.stringify([owner,botId,boundAt])):undefined;
     this.autoReview=false;
-    if(wechat&&reviewStore){
+    if(wechat&&reviewStore&&!this.protectedMember){
       this.reviewStore=reviewStore;
       // Preserve the original Codex preference format. Even a copied preference
       // file cannot opt another binding or engine into automatic review.
@@ -164,7 +167,10 @@ export class Bridge {
         else log('review_unreadable');
       }catch{log('review_unreadable')}
     }
-    this.s=previousState && previousState.scope===scope ? previousState : {idx:0,threads:{},seen:[],scope};
+    // A member's runtime directory is unique to one binding. Keep its replay
+    // filter across permission changes, never the old context or project.
+    const seen=member&&Array.isArray(previousState?.seen)?previousState.seen.slice(-1000):[];
+    this.s=previousState && previousState.scope===scope ? previousState : {idx:0,threads:{},seen,scope};
     this.threads=threadsFor(this.s,channel,engine);
     const previous=this.s.current;
     const index=projects.findIndex(p=>p.cwd===previous);
@@ -196,6 +202,8 @@ export class Bridge {
     return this.autoReview?(this.lastReview??'preferred'):'manual';
   }
   get reviewLabel(){
+    if(this.protectedMember)return this.member.access==='private'?'仅专属工作区 · 受保护':'已开放全部工作区 · 限当前目录';
+    if(this.member)return '主账号权限 · '+(this.autoReview?'自动审核':'按需审批');
     if(this.channel!=='wechat')return '按需审批';
     if(this.engine==='antigravity')return {
       preferred:'优先使用 Auto，待下一轮确认',
@@ -206,13 +214,14 @@ export class Bridge {
     if(!this.autoReview)return '按需人工审批';
     return this.manualFallback?'本轮转人工审批':'自动审批已开启，必要时请你确认';
   }
-  get sectionName(){return (this.channel==='wechat'?'Wechat':'Feishu')+this.engineName}
+  get sectionName(){return this.protectedMember?'微信成员会话':(this.channel==='wechat'?'Wechat':'Feishu')+this.engineName}
   remember(id){
     const cwd=this.project.cwd;
     const previous=this.threads[cwd];
     const oldGroups=this.s.agentLinkGroups;
     this.threads[cwd]=id;
-    if(this.engine==='antigravity'){
+    if(this.engine==='antigravity'||this.member){
+      // Members never enumerate another user's conversations.
       // ACP has no sidebar section API. Store only the IDs of CLI sessions
       // previously linked to this binding. Always resolve titles via ACP.
       const group=oldGroups?.[this.sectionName]??{};
@@ -260,6 +269,7 @@ export class Bridge {
     const next={...this.s,idx:index,current:cwd};
     delete next.projectReset;
     try{
+      this.member?.check(cwd);
       if(realpathSync(cwd)!==cwd||!statSync(cwd).isDirectory())return false;
       this.store.write(next);
     }catch{return false}
@@ -466,6 +476,7 @@ export class Bridge {
     if(this.panels&&['菜单','menu','帮助','start'].includes(cmd))
       return this.#panel(chatId,shortcuts(this.engineName),help(this),input.panelId);
     if(cmd==='帮助'||cmd==='start'||(cmd==='指令'&&this.panels))return this.say(help(this));
+    if(cmd==='自动审批'&&this.protectedMember)return this.say(this.reviewLabel+'。权限只能由 Mac 上的管理者更改。');
     if(cmd==='自动审批'&&this.reviewStore){
       if(!arg)return this.say('微信 '+this.engineName+' · '+this.reviewLabel+'。\n'+
         (this.antigravityReview==='fallback'?'请在 Mac 上检查 Antigravity CLI 版本、账号权限和终端沙箱。\n':'')+
@@ -619,9 +630,10 @@ export class Bridge {
         return this.say('请用 /搜索 加 1 至 64 字的关键词，避免包含凭据、审批口令或换行。');
       this.menu=null;
       const sectionOnly=cmd==='分区';
-      const local=sectionOnly && this.engine==='antigravity';
-      const known=local?new Set([this.id,...(this.s.agentLinkGroups?.[this.sectionName]?.[this.project.cwd]??[])]):null;
-      const candidates=(await this.agent.list(this.project.cwd,search?{sectionOnly,search:true}:{sectionOnly}))
+      const local=!!this.member || (sectionOnly && this.engine==='antigravity');
+      const known=local?new Set([this.id,...(this.s.agentLinkGroups?.[this.sectionName]?.[this.project.cwd]??[])].filter(Boolean)):null;
+      const candidates=(this.member&&!known.size ? [] :
+        await this.agent.list(this.project.cwd,search?{sectionOnly,search:true}:{sectionOnly:sectionOnly&&!this.member}))
         .filter(x=>x.cwd===this.project.cwd&&(!local||known.has(x.id)));
       const matches=search?searchSessions(candidates,arg):candidates.filter(x=>x.title.toLowerCase().includes(arg.toLowerCase()));
       const rows=matches.slice(0,search?50:20);
@@ -641,11 +653,12 @@ export class Bridge {
       const row=/^[1-9]\d?$/.test(arg)&&this.menu?.rows[Number(arg)-1];
       if(!row||this.menu.cwd!==this.project.cwd||Date.now()>this.menu.until)return this.say('请先发 /会话，再选择列表中的编号。');
       this.remember(row.id);this.selected={id:row.id,title:short(row.title)};this.#clearResult();this.menu=null;this.log('thread_selected');
-      return this.#confirmation(chatId,input,'已切换会话','已选中「'+short(row.title)+'」。下一条消息会接着聊，请避免在电脑上同时运行这段对话。');
+      return this.#confirmation(chatId,input,'已切换会话','已选中「'+short(row.title)+'」。下一条消息会接着聊'+(this.protectedMember?'。':'，请避免在电脑上同时运行这段对话。'));
     }
     if(cmd==='文件')return this.file(arg,chatId);
     if(cmd)return this.say('不认识这条指令。发 /帮助 查看用法。');
     if(text.length>16000||suspect.test(text))return this.say('消息过长或可能包含凭据，未交给 '+this.engineName+'。请删去敏感信息或分段发送。');
+    this.member?.check(this.project.cwd);
     if(realpathSync(this.project.cwd)!==this.project.cwd)throw Error('directory changed');
     const release=this.acquire?.(this.project.cwd);
     if(this.acquire&&!release){
@@ -812,6 +825,7 @@ export class Bridge {
   }
   async file(arg,chatId){
     const root=this.project.cwd;
+    this.member?.check(root);
     const path=resolve(root,arg);
     const wx=this.channel==='wechat',extension=extname(path).toLowerCase();
     const allowed=wx?fileTypes.has(extension):['.apk','.ipa','.aab','.pdf','.png','.jpg','.jpeg','.webp','.mp4','.docx','.xlsx','.pptx'].includes(extension);
@@ -828,6 +842,7 @@ export class Bridge {
       if(!yes)return;
       try{
         if(this.closed)return;
+        this.member?.check(root);
         const after=statSync(path);
         if(realpathSync(path)!==path||after.ino!==st.ino||after.size!==st.size||after.ctimeMs!==st.ctimeMs)return this.say('文件已变化，取消发送。');
         let upload=path;
@@ -976,6 +991,7 @@ export class Bridge {
     try{
       if(ctl.signal.aborted)return;
       this.log('turn_start');
+      this.member?.check(cwd);
       const result=await this.agent.run({cwd,threadId:this.id,text,signal:ctl.signal,
         feishuFeedback,wechatFeedback,
         onAnswerDelta:stream?value=>{

@@ -185,14 +185,14 @@ private struct WeChatLoginAPI {
                                 boundAt: Int64(Date().timeIntervalSince1970 * 1000))
     }
 
-    func start() {
+    func start(member: Bool) {
         stop()
         let api = WeChatLoginAPI()
         session = api.session
         job = Task {
             defer { api.session.invalidateAndCancel() }
             do {
-                var notice = "请用本人的手机微信扫一扫。"
+                var notice = member ? "请这位成员用自己的微信扫码。" : "请用本人的手机微信扫一扫。"
                 for attempt in 1...3 {
                     try Task.checkCancellation()
                     let (ticket, image) = try await api.createQR()
@@ -290,6 +290,10 @@ private struct WeChatLoginAPI {
 }
 
 @MainActor struct WeChatLoginView: View {
+    var memberName: String? = nil
+    var workspaceName: String? = nil
+    var sharing = false
+    var ownerAccess = false
     let onSuccess: (WeChatCredential) -> Void
     let onCancel: () -> Void
     @StateObject private var login = WeChatLoginModel()
@@ -297,7 +301,12 @@ private struct WeChatLoginAPI {
 
     var body: some View {
         VStack(spacing: 16) {
-            Text("连接个人微信").font(.title2.bold())
+            Text(memberName.map { "为「" + $0 + "」绑定微信" } ?? "连接主账号微信")
+                .font(.title2.bold()).lineLimit(2)
+            if let workspaceName {
+                Label(workspaceName,systemImage:"folder")
+                    .font(.headline).foregroundStyle(.secondary).lineLimit(2)
+            }
             content.frame(maxWidth: .infinity, minHeight: 242)
             Text("在手机微信「我 → 设置 → 插件」中查看或管理微信 ClawBot。")
                 .font(.callout).foregroundStyle(.secondary)
@@ -325,12 +334,12 @@ private struct WeChatLoginAPI {
         }
         .padding(24).frame(width: 448)
         .multilineTextAlignment(.center)
-        .onAppear { login.start() }
+        .onAppear { login.start(member: memberName != nil) }
         .onDisappear { login.stop() }
     }
 
     private var refresh: some View {
-        Button("刷新二维码") { login.start() }
+        Button("刷新二维码") { login.start(member: memberName != nil) }
     }
 
     @ViewBuilder private var content: some View {
@@ -367,8 +376,8 @@ private struct WeChatLoginAPI {
                 Image(systemName: "person.crop.circle.badge.checkmark")
                     .font(.system(size: 42)).foregroundStyle(.green)
                 Text("微信账号标识 · ••••" + suffix).font(.title3.weight(.semibold))
-                Text("请确认刚才使用的是你本人的微信。")
-                Text("绑定后，仅该账号的私聊能发起任务。智能体可在这台 Mac 上执行命令和修改文件。")
+                Text(memberName == nil ? "请确认刚才扫码的是你的主账号。" : "请核对扫码成员的微信账号。")
+                Text(accessNotice)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(12).background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
                 Text("取消后，AgentLink 不会保存本次授权凭据。")
@@ -380,5 +389,15 @@ private struct WeChatLoginAPI {
                 Text(message).font(.headline)
             }
         }
+    }
+
+    private var accessNotice: String {
+        guard memberName != nil else {
+            return "主账号可使用本机项目清单，智能体可执行命令和修改文件。家人请从「微信成员」单独添加。"
+        }
+        let login = "成员使用这台 Mac 的 Codex 登录和额度。"
+        if ownerAccess { return login + "已授予主账号权限，可执行命令、修改本机文件，也可能访问工作区外的文件。" }
+        if sharing { return login + "已开放全部现有及新增工作区，成员可查看、修改或删除所选目录中的文件。" }
+        return login + "仅开放成员的专属工作区。"
     }
 }

@@ -19,9 +19,9 @@ enum Channel:Int, Identifiable, CaseIterable {
 
 extension Project {
     var isDefault:Bool {cwd==home.appendingPathComponent("Projects/FeishuWorkspace").path}
-    var title:String {isDefault ? "默认工作区":name}
+    var title:String {isDefault && name=="飞书工作区" ? "默认工作区":name}
     func matches(_ reported:String)->Bool {
-        name==reported || (isDefault && reported=="默认工作区")
+        name==reported || title==reported
     }
 }
 
@@ -44,12 +44,35 @@ struct ProjectSelection:Encodable {
 }
 
 extension Model {
+    func workspaceNameInUse(_ name:String,in list:[Project],excluding current:Project?=nil)->Bool {
+        let same=WeChatMembers.sameWorkspaceName
+        return list.contains { p in
+            p.id != current?.id && (same(name,p.title) || same(name,p.name))
+        } || members.contains { same(name,$0.memberWorkspace?.name ?? "") }
+    }
+    func workspaceNameIssue(_ name:String,for project:Project)->String? {
+        guard projects.contains(project) else {return "工作区已变更，请重新选择。"}
+        guard WeChatMembers.validWorkspaceName(name) else {return "请输入 1 至 48 个字，不能只用数字或包含换行。"}
+        if project.id==projects.first?.id && name=="飞书工作区" {
+            return "这是旧版默认名称，请换一个名称。"
+        }
+        if workspaceNameInUse(name,in:projects,excluding:project) {return "这个名称已有工作区在用，请换一个。"}
+        return nil
+    }
+    func renameWorkspace(_ project:Project,to name:String) {
+        guard !channelBusy,!isLocked,!terminating,workspaceNameIssue(name,for:project)==nil,
+              let index=projects.firstIndex(of:project),name != project.title else {return}
+        var list=projects
+        list[index].name=name
+        selectionMessage=""
+        if var c=config {c.projects=list;reconfigure(c)} else {projects=list;syncWeChatProjects()}
+    }
     var shownChannels:[Channel] {
-        Channel.visible(feishu:config?.enabled==true || enabled, wechat:wx.enabled, expired:wx.expired)
+        Channel.visible(feishu:config?.enabled==true || enabled, wechat:weChatEnabled, expired:weChatAccounts.contains{$0.expired} || !memberIssue.isEmpty)
     }
     var hiddenChannels:[Channel] {Channel.allCases.filter{!shownChannels.contains($0)}}
     func navigate(_ page:Int,section:ChannelSection = .connection) {
-        if wx.showingQR {return}
+        if weChatPairing {return}
         tab=page
         detail=section
         if selection==nil {selectionMessage=""}

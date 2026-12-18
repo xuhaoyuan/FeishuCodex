@@ -179,16 +179,21 @@ func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
 }
 @MainActor final class Model:ObservableObject {
     let wx=WeChatModel()
+    @Published var members:[WeChatModel]=[] {didSet {observeMembers()}}
+    @Published var memberIssue=""
+    var memberObservers=[AnyCancellable]()
     let sleepControl=SleepControl()
     private var wxUpdates:AnyCancellable?
-    var anyBusy:Bool {busy || wx.busy}
-    var channelBusy:Bool {anyBusy || changing || wx.locked || selection != nil}
-    var connected:Bool {workerOnline || wx.online}
+    var anyBusy:Bool {busy || weChatAccounts.contains{$0.busy}}
+    var channelBusy:Bool {anyBusy || changing || weChatLocked || selection != nil}
+    var connected:Bool {workerOnline || weChatOnline}
     var appLabel:String {
-        if anyBusy {return busy ? activity:wx.label}
-        if workerOnline && wx.online {return "双渠道在线"}
+        if busy {return activity}
+        if let member=members.first(where:{$0.busy}) {return member.memberName+" · "+member.label}
+        if wx.busy {return wx.label}
+        if workerOnline && weChatOnline {return "双渠道在线"}
         if workerOnline {return "飞书在线"}
-        if wx.online {return "微信在线"}
+        if weChatOnline {return "微信在线"}
         if shownChannels.isEmpty {return "未启用"}
         if shownChannels == [.wechat] {return wx.label}
         return label
@@ -270,6 +275,7 @@ func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
         }
         needsSetup=config==nil
         tab=0
+        loadMembers()
         wxUpdates=wx.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         login=fm.fileExists(atPath:userAgent.path)
         events=readEvents()
@@ -283,9 +289,10 @@ func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
         timer=Timer.scheduledTimer(withTimeInterval:1,repeats:true){[weak self] _ in
             Task{@MainActor in self?.tick()}
         }
-        sleepControl.start(running:enabled || wx.enabled)
+        sleepControl.start(running:enabled || weChatEnabled)
         wx.begin(paths:paths,projects:projects)
-        if config==nil && wx.bound {return}
+        for member in members {member.begin(paths:wx.paths,projects:projects)}
+        if config==nil && (wx.bound || !members.isEmpty) {return}
         if fm.fileExists(atPath:oldAgent.path) {
             issue="检测到旧版后台仍已安装。为避免重复监听，尚未启动新连接。"
             return
@@ -294,8 +301,8 @@ func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
         check(activate:config?.enabled==true)
     }
     func tick(){
-        wx.tick()
-        sleepControl.update(running:enabled || wx.enabled)
+        for account in weChatAccounts {account.tick()}
+        sleepControl.update(running:enabled || weChatEnabled)
         if let p=worker,p.isRunning,let h=decode(file("health.json"),Health.self),h.pid==p.processIdentifier {
             if h != health {
                 health=h;events=readEvents()
@@ -384,7 +391,7 @@ func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
         // A task might have arrived while login and permissions were being checked.
         if let p=worker, p.isRunning, let latest=decode(file("health.json"),Health.self),
            latest.pid==p.processIdentifier {health=latest}
-        guard !busy,!changing,!terminating,(cfg.projects==projects || (!wx.busy && !wx.locked)) else{issue="请先等待任务结束。";return}
+        guard !busy,!changing,!terminating,(cfg.projects==projects || (!anyBusy && !weChatLocked)) else{issue="请先等待任务结束。";return}
         do {
             try secureDir(store)
             if let p=cfg.projects.first, p.cwd==home.appendingPathComponent("Projects/FeishuWorkspace").path {
@@ -403,7 +410,7 @@ func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
                         if !keepDraft {self.engine=verified;self.paths=cfg.paths}
                     }
                     self.issue="";self.enabled=cfg.enabled==true
-                    if updatedProjects {self.wx.syncProjects(cfg.projects)}
+                    if updatedProjects {self.syncWeChatProjects()}
                     if self.enabled {self.start()}
                 }catch{self.changing=false;self.issue="无法更新本机配置，请检查目录权限。"}
             }
@@ -479,21 +486,23 @@ func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
                 !path.path.hasPrefix(store.path+"/"),path.path != store.path,!path.path.hasPrefix(home.path+"/."),
                 !name.isEmpty,!name.hasPrefix("."),name.count<=72,!name.contains("\n"),!list.contains(where:{$0.cwd==path.path}) else{issue="目录重复、范围过大或不适合用作项目。";return}
             var title=name;var count=2
-            while list.contains(where:{$0.name.lowercased()==title.lowercased()}){title=name+" (\(count))";count+=1}
+            while workspaceNameInUse(title,in:list){title=name+" (\(count))";count+=1}
             list.append(Project(name:title,cwd:path.path))
         }
-        if var c=config {c.projects=list;reconfigure(c)} else {projects=list;wx.syncProjects(list)}
+        if var c=config {c.projects=list;reconfigure(c)} else {projects=list;syncWeChatProjects()}
     }
     func remove(_ project:Project){
         guard !channelBusy,!checking,project.id != projects.first?.id,confirm("从清单移除「\(project.name)」？","两个渠道的清单都会移除这个项目。使用该项目的渠道会切回默认工作区，磁盘上的文件会保留。","移除") else{return}
         var list=projects;list.removeAll{$0.id==project.id}
-        if var c=config {c.projects=list;reconfigure(c)} else {projects=list;wx.syncProjects(list)}
+        if var c=config {c.projects=list;reconfigure(c)} else {projects=list;syncWeChatProjects()}
     }
     func shutdown(){
-        terminating=true;sleepControl.stop();timer?.invalidate();authProcess?.terminate();wx.shutdown()
+        terminating=true;sleepControl.stop();timer?.invalidate();authProcess?.terminate()
+        for account in weChatAccounts {account.shutdown()}
         if let p=worker,p.isRunning {
             p.terminate()
             for _ in 0..<60 {if !p.isRunning{break};Thread.sleep(forTimeInterval:0.1)}
         }
+        for account in weChatAccounts {account.waitForExit()}
     }
 }

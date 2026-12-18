@@ -7,7 +7,7 @@ struct WeChatPane: View {
     init(m:Model){self.m=m;self.wx=m.wx}
     var statusText:String {
         if wx.expired {return "请使用本人微信重新扫码"}
-        if wx.bound {return "账号尾号 "+(wx.profile?.ownerLabel ?? "")+"  ·  "+wx.actual.title+"  ·  "+wx.workspace}
+        if wx.bound {return "尾号 "+(wx.profile?.ownerLabel ?? "")+"  ·  "+wx.actual.title+"  ·  "+wx.workspace}
         return "环境就绪后，用手机微信扫一扫，在这台 Mac 上确认账号。"
     }
     private var ready: Bool {
@@ -23,7 +23,7 @@ struct WeChatPane: View {
                         if wx.bound {
                             Dot(color: wx.online ? teal : wx.expired ? .orange : .secondary)
                         }
-                        Text(wx.bound ? wx.label : ready ? "确认微信账号" : "手动接入微信").font(.headline)
+                        Text(wx.bound ? "主账号 · "+wx.label : "绑定主账号").font(.headline)
                     }
                     Text(statusText).foregroundStyle(.secondary).font(.callout).lineLimit(2)
                 }
@@ -35,7 +35,7 @@ struct WeChatPane: View {
                         wx.check(.pair, projects: m.projects)
                     } label: {
                         Label(wx.expired ? "重新扫码" : "扫码绑定微信", systemImage: "qrcode")
-                    }.disabled(wx.locked)
+                    }.disabled(wx.locked || m.weChatPairing || m.isBindingWeChat)
                     if ready || wx.expired { scan.buttonStyle(.borderedProminent) }
                     else { scan.buttonStyle(.bordered) }
                 }
@@ -46,7 +46,8 @@ struct WeChatPane: View {
         ScrollView {
             VStack(alignment:.leading,spacing:16) {
                 if wx.bound { connection }
-                SetupCard(m: m, channel: .wechat)
+                if wx.bound || !m.members.isEmpty || !m.memberIssue.isEmpty { WeChatMembersPanel(m: m) }
+                SetupCard(m: m, channel: .wechat).disabled(m.weChatPairing || m.isBindingWeChat)
                 if !wx.bound { connection }
                 if wx.locked || !wx.problem.isEmpty || !wx.note.isEmpty {
                     HStack(spacing:10){
@@ -71,7 +72,7 @@ struct WeChatPane: View {
                                 .textSelection(.enabled)
                         }
                         Text(Channel.wechat.approvalHint)
-                        Text("仅处理绑定微信本人的私聊。微信和飞书共用工作区清单，各自续聊。发送 /会话 可选择同一项目的历史。")
+                        Text("主账号和飞书共用工作区清单，各自续聊。发送 /会话 可选择同一项目的历史。家人可在「微信成员」中单独扫码绑定。")
                         if !ready {
                             Text("需要登录时，在终端运行 "+(wx.engine == .codex ? "codex login":"agy login")+"。")
                                 .textSelection(.enabled)
@@ -87,7 +88,7 @@ struct WeChatPane: View {
                 if wx.bound {
                     Divider()
                     HStack {
-                        Text("管理绑定").font(.headline)
+                        Text("管理主账号").font(.headline)
                         Spacer()
                         if !wx.expired {
                             Button("重新扫码"){
@@ -97,11 +98,11 @@ struct WeChatPane: View {
                             }
                         }
                         Button("断开绑定"){wx.unlink()}
-                    }.disabled(wx.locked || wx.busy)
+                    }.disabled(wx.locked || wx.busy || m.weChatPairing || m.isBindingWeChat)
                 }
             }.padding(24)
         }.sheet(isPresented:$wx.showingQR) {
-            WeChatLoginView(onSuccess:{value in wx.bind(value,projects:m.projects)},onCancel:{wx.showingQR=false})
+            WeChatLoginView(onSuccess:{value in m.bindWeChat(wx,credential:value)},onCancel:{wx.showingQR=false})
         }
     }
 }

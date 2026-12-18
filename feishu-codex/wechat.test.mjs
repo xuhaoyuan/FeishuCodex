@@ -103,7 +103,7 @@ test('preserves uint64 IDs and literal message content, and routes each async re
     assert.equal(r.headers.AuthorizationType,'ilink_bot_token');
     assert.equal(r.headers.Authorization,'Bearer '+config.token);
     assert.match(Buffer.from(r.headers['X-WECHAT-UIN'],'base64').toString(),/^\d{1,10}$/);
-    assert.deepEqual(r.body.base_info,{channel_version:'2.4.10',bot_agent:'AgentLink/1.10.1'});
+    assert.deepEqual(r.body.base_info,{channel_version:'2.4.10',bot_agent:'AgentLink/1.11.0'});
   }
   assert.deepEqual(f.sends.map(r=>r.body.msg.context_token),['context-id-two','context-id-one']);
   const msg=f.sends[1].body.msg;

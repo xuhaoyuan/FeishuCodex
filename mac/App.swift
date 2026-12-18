@@ -52,7 +52,7 @@ import Sparkle
         model.showWechat={ [weak self] in self?.show(3) }
         model.showSetup={ [weak self] in self?.show(2) }
         updateStatus()
-        if CommandLine.arguments.contains("--login") && (model.config != nil || model.wx.bound) {
+        if CommandLine.arguments.contains("--login") && (model.config != nil || model.wx.bound || !model.members.isEmpty) {
             NSApp.setActivationPolicy(.accessory)
         } else {show(model.tab)}
         model.begin()
@@ -84,14 +84,14 @@ import Sparkle
     }
     func updateStatus(){
         let feishu = !model.shownChannels.contains(.feishu) ? nil:"飞书 "+model.activeEngine.title+" · "+model.label
-        let wechat=model.shownChannels.contains(.wechat) ? "微信 "+model.wx.actual.title+" · "+model.wx.label:nil
+        let wechat=model.shownChannels.contains(.wechat) ? "微信 "+model.wx.actual.title+" · "+model.wx.label+(model.members.isEmpty ? "" : " · "+model.memberPresence):nil
         let text=(["AgentLink"]+[feishu,wechat,model.sleepControl.enabled ? "接电防休眠 · "+model.sleepControl.status.rawValue : nil].compactMap{$0}).joined(separator:"  |  ")
-        if lastStatus==text{return}
+        let badge=(model.health.activity=="approval" || model.weChatAccounts.contains{$0.health.activity=="approval"}) ? " !" : (model.anyBusy ? " •":(model.connected ? "":" ◦"))
+        if lastStatus==text && status.button?.title==badge {return}
         lastStatus=text
         let icon=NSImage(named:"Status") ?? NSImage(systemSymbolName:"terminal",accessibilityDescription:"AgentLink")
         icon?.size=NSSize(width:18,height:18);icon?.isTemplate=true
         status.button?.image=icon
-        let badge=(model.health.activity=="approval" || model.wx.health.activity=="approval") ? " !" : (model.anyBusy ? " •":(model.connected ? "":" ◦"))
         status.button?.title=badge
         status.button?.toolTip=text
         status.button?.setAccessibilityLabel(text)
@@ -117,7 +117,7 @@ import Sparkle
     @objc func openMain(){show(0)}
     func show(_ tab:Int,section:ChannelSection = .connection) {
         popup.performClose(nil)
-        if !model.wx.showingQR {model.navigate(tab,section:section)}
+        if !model.weChatPairing {model.navigate(tab,section:section)}
         NSApp.setActivationPolicy(.regular)
         if window.isMiniaturized {window.deminiaturize(nil)}
         window.makeKeyAndOrderFront(nil)

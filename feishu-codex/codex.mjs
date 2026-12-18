@@ -82,12 +82,12 @@ function deny(method) {
 }
 
 // One stdio server per operation. No public listener, shared sessions or shell interpolation.
-class Rpc {
+export class Rpc {
   pending = new Map();
   seq = 0;
   stopping = false;
-  constructor(bin, cwd, overrides) {
-    this.child = spawn(bin, ['app-server','--listen','stdio://',...overrides], { cwd, env: cleanEnv(), stdio: ['pipe', 'pipe', 'ignore'] });
+  constructor(bin, cwd, overrides, env=cleanEnv()) {
+    this.child = spawn(bin, ['app-server','--listen','stdio://',...overrides], { cwd, env, stdio: ['pipe', 'pipe', 'ignore'] });
 
     this.exited = new Promise(resolve => this.child.once('close', resolve));
     const disconnected = () => this.fail(new Error('Codex 本地服务连接已断开'));
@@ -146,8 +146,8 @@ class Rpc {
       clearTimeout(timer);
     }
   }
-  async init() {
-    await this.call('initialize', { clientInfo: { name: 'feishu_local_codex', version: '1.0.0' } });
+  async init(capabilities) {
+    await this.call('initialize', { capabilities, clientInfo: { name: 'feishu_local_codex', version: '1.0.0' } });
     this.send({ method: 'initialized', params: {} });
   }
   async close() {
@@ -171,7 +171,7 @@ const sections = {wechat:'WechatCodex',feishu:'FeishuCodex'};
 
 // Only the trusted attachment preparer supplies paths. Never interpret a
 // path, URL or JSON object embedded in the user's text as a media request.
-function userInput(text, attachments, wechat, steering=false) {
+export function userInput(text, attachments, wechat, steering=false) {
   if (typeof text!=='string' || !text.trim()) throw new Error('请提供任务内容');
   if (!Array.isArray(attachments) || attachments.length>32 || attachments.some(a=>
       wechat?a?.channel==='feishu':a?.channel!=='feishu'||!['file','image'].includes(a.kind)))
@@ -379,7 +379,7 @@ function answerPreview(emit) {
   };
 }
 
-function execute(rpc, { threadId, cwd, input, wechat, onTool, onStage, onCommentary, onAnswerReady, onAnswerDelta, review, onReview, onApproval, onProgress, onRetry, onSteerReady, signal }) {
+export function execute(rpc, { member, threadId, cwd, input, wechat, onTool, onStage, onCommentary, onAnswerReady, onAnswerDelta, review, onReview, onApproval, onProgress, onRetry, onSteerReady, signal }) {
   return new Promise((resolve, reject) => {
     let turnId, done = false, approving = false, lastProgress = 0;
     let retryReported = false, awaitingProgress = false;
@@ -391,6 +391,7 @@ function execute(rpc, { threadId, cwd, input, wechat, onTool, onStage, onComment
     const answers = new Map();
     const hidden = new Set();
     const pendingSteers = new Set();
+    const usedCalls = new Set();
     const tools = new Map();
     function steer(message, attachments=[]) {
       if (done || signal.aborted || !turnId) return Promise.resolve('defer');
@@ -475,7 +476,25 @@ function execute(rpc, { threadId, cwd, input, wechat, onTool, onStage, onComment
     }
     async function approve({ method, id, params: p }) {
       const no = () => rpc.send({ id, ...deny(method) });
-      if (method !== commandRequest || !onApproval || approving || signal.aborted ||
+      if (member && method==='item/tool/call') {
+        const call=p.callId;
+        if (approving || signal.aborted || p.threadId!==threadId || p.turnId!==turnId ||
+            p.namespace!=null || p.tool!=='workspace_command' || typeof call!=='string' || !call ||
+            usedCalls.size>=128 || usedCalls.has(call)) return no();
+        usedCalls.add(call);
+        approving=true;
+        let output={success:false,text:'工作区操作未执行。'};
+        const key=randomUUID(),name='运行命令';
+        report(observer,{id:key,phase:'start',name,status:'unknown'});
+        try { output=await member.command(p.arguments); }
+        catch { /* do not disclose host paths or errors */ }
+        finally { approving=false; }
+        report(observer,{id:key,phase:'end',name,status:output.success?'completed':'failed'});
+        if (!done && !signal.aborted) rpc.send({id,result:{success:output.success,
+          contentItems:[{type:'inputText',text:output.text}]}});
+        return;
+      }
+      if (member || method !== commandRequest || !onApproval || approving || signal.aborted ||
           p.threadId !== threadId || p.turnId !== turnId || p.networkApprovalContext ||
           ![undefined, 'command', 'humanCommand'].includes(p.kind) ||
           typeof p.command !== 'string' || !p.command.trim() || !isAbsolute(p.cwd || '')) return no();
@@ -592,7 +611,8 @@ function execute(rpc, { threadId, cwd, input, wechat, onTool, onStage, onComment
     if (signal.aborted) return finish(signal.reason);
     rpc.call('turn/start', {
       threadId, cwd, ...review,
-      sandboxPolicy: { type: 'workspaceWrite', writableRoots: [], networkAccess: false },
+      ...(member ? {environments:[],runtimeWorkspaceRoots:[],permissions:member.profile}
+        : {sandboxPolicy:{type:'workspaceWrite',writableRoots:[],networkAccess:false}}),
       input,
     }).then(({ turn }) => {
       if (done) return;

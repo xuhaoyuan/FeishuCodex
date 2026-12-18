@@ -8,6 +8,7 @@ import Foundation
 struct SetupTests {
     static func main() throws {
         SleepTests.run()
+        try MemberTests.run()
         let project = Project(name:"PRIVATE_PROJECT_5179", cwd:"/Users/fixture-771/PRIVATE_PROJECT_5179")
         var report = Report()
         report.appId = "cli_fixture_529164"
@@ -292,6 +293,13 @@ struct SetupTests {
         precondition(Channel.visible(feishu:false,wechat:false,expired:true)==[.wechat])
         let fallback=Project(name:"飞书工作区",cwd:home.appendingPathComponent("Projects/FeishuWorkspace").path)
         precondition(fallback.title=="默认工作区" && fallback.matches("飞书工作区") && fallback.matches("默认工作区"))
+        let changedTitle=Project(name:"日常工作",cwd:fallback.cwd)
+        precondition(changedTitle.title=="日常工作" && changedTitle.matches("日常工作") && !changedTitle.matches("默认工作区"))
+        m.projects=[fallback,Project(name:"Photos",cwd:"/tmp/al-names-photos")]
+        precondition(m.workspaceNameIssue("日常工作",for:fallback)==nil)
+        precondition(m.workspaceNameIssue("photos",for:fallback) != nil)
+        precondition(m.workspaceNameIssue("123",for:fallback) != nil)
+        precondition(m.workspaceNameIssue("默认工作区",for:m.projects[1]) != nil)
         m.config=cfg
         m.engine = .codex
         m.projects=[project]
