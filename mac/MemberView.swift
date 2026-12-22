@@ -286,7 +286,8 @@ private struct MemberRow: View {
         member.locked || busy || m.weChatPairing || m.isBindingWeChat
     }
     private var permissionTitle: String {
-        member.ownerAccess ? "主账号权限" : member.sharing ? "全部工作区" : "仅专属工作区"
+        if member.profile?.usesAssistant == true { return "主账号权限 · 私人助理" }
+        return member.ownerAccess ? "主账号权限" : member.sharing ? "全部工作区" : "仅专属工作区"
     }
 
     private var permissionButton: some View {
@@ -326,6 +327,19 @@ private struct MemberRow: View {
         _ = m.setMemberAccess(member, sharing: sharing, ownerAccess: ownerAccess)
     }
 
+    private var personalHelp: String {
+        if !member.ownerAccess { return "仅限本人使用的微信，需先在上方单独授予主账号权限。" }
+        if member.profile?.personalCodexEligible != true { return "此成员称呼与主微信冲突，无法开启私人助理。" }
+        if let grant = member.profile?.personalPrimaryKey, grant != m.wx.profile?.key {
+            return "主微信绑定已变化。请关闭此开关，确认新绑定后重新开启。"
+        }
+        if !m.primaryCodexAssistant { return "请先在主微信启用 Codex 私人助理，并保持主微信服务开启。" }
+        if member.profile?.usesAssistant == true {
+            return "在任一微信发送 /助理 分工 查看分配。可直接说「以后把某个项目交给\(member.memberName)负责」。"
+        }
+        return "开启后可与主微信分管项目和会话。分工只决定跟进范围，文件权限保持不变。"
+    }
+
     private var access: some View {
         VStack(alignment: .leading, spacing: 10) {
             Divider()
@@ -348,6 +362,19 @@ private struct MemberRow: View {
                 .font(.callout).foregroundColor(member.ownerAccess ? .orange : .secondary)
                 .fixedSize(horizontal: false, vertical: true)
             Text("更改权限会回到专属工作区，并开启新会话。").font(.callout).foregroundStyle(.secondary)
+            if member.actual == .codex {
+                Divider()
+                Toggle("这是我本人的微信 · 私人助理", isOn: Binding(
+                    get: { member.profile?.usesAssistant == true },
+                    set: { m.choosePersonalCodex($0, for: member) }
+                ))
+                .toggleStyle(.switch).controlSize(.small)
+                .disabled(!m.canChangePersonalCodex(member))
+                .accessibilityIdentifier("wechat.member.personalCodex")
+                Text(personalHelp)
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .disabled(member.changing || m.weChatPairing || m.isBindingWeChat)
     }
@@ -403,7 +430,10 @@ private struct MemberRow: View {
                     }
                     actions
                 }
-                if member.bound { WeChatAccountLinks(m: m, account: member) }
+                if member.bound {
+                    WeChatAccountLinks(m: m, account: member)
+                    WeChatStorageToggle(m: m, account: member)
+                }
                 if renaming { renameForm }
                 if !member.problem.isEmpty || !member.note.isEmpty {
                     Text(member.problem.isEmpty ? member.note : member.problem)

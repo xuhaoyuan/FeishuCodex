@@ -191,8 +191,14 @@ enum AgentFailure:String,CaseIterable {
         }
     }
 }
+func isAssistantFailure(_ code:String)->Bool {
+    code.hasPrefix("assistant-") && code.hasSuffix("-failed") && eventText[code] != nil
+}
 let eventText=[
-    "welcome_submitted":"已提交连接欢迎消息","welcome_unavailable":"欢迎消息未确认，可发送 /帮助",
+    "welcome_submitted":"已提交连接欢迎消息","welcome_unavailable":"未确认欢迎消息送达，可发送 /帮助",
+    "welcome_deferred":"欢迎消息未确认，收到你的私聊后会补发一次",
+    "welcome_resubmitted":"已向微信补发欢迎消息",
+
     "engine_switched_notified":"已提交智能体切换通知","engine_switch_notice_unavailable":"切换通知未确认，可发送 /状态",
     "review_enabled":"已设置为优先自动审核","review_disabled":"已关闭自动审核",
     "review_unreadable":"未能读取自动审核设置，使用人工审批",
@@ -200,6 +206,11 @@ let eventText=[
     "review_approved":"自动审核已通过","review_denied":"自动审核未通过",
     "review_timed_out":"自动审核超时","review_aborted":"自动审核已中止",
     "assistant-check-failed":"私人助理未能检查其他会话",
+    "assistant-settings-failed":"私人助理无法核对分工，请检查微信助理设置",
+    "assistant-scan-failed":"私人助理无法读取会话列表，请检查智能体连接",
+    "assistant-model-failed":"私人助理未能完成会话分析，请检查智能体登录和额度",
+    "assistant-read-failed":"私人助理无法读取目标会话，请核对该会话是否仍可用",
+    "assistant-transfer-failed":"私人助理未能确认转达或交接结果，请核对原会话和待办",
     "assistant-replied":"私人助理已在原会话回复",
     "assistant-pending":"私人助理有重要决定等你确认",
     "assistant-delivery-failed":"私人助理未能确认消息送达，请查看原会话",
@@ -243,6 +254,7 @@ func activityText(_ code:String,wechat:Bool)->String? {
     guard let text=eventText[code] else{return nil}
     guard wechat else{return text}
     switch code {
+    case "welcome_unavailable":return "未确认欢迎消息送达，仍可直接发消息"
     case "reply_sent":return "回复已提交微信"
     case "result_delivered":return "结果已提交微信"
     case "result_recalled":return "上次回复已提交微信"

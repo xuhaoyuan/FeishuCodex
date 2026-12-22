@@ -343,3 +343,87 @@ test('Codex rejects config, renamed credential text and secrets inside a mixed b
     assert.doesNotMatch(f.visible(),/synthetic_value/);
   }
 });
+
+const footer=[
+  '<oai-mem-citation>','<citation_entries>',
+  'MEMORY.md:12-14|note=[private-fixture]',
+  '</citation_entries>','<rollout_ids>','00000000-0000-0000-0000-000000000001',
+  '</rollout_ids>','</oai-mem-citation>',
+].join('\n');
+for(const channel of ['feishu','wechat']){
+  test(channel+' Codex delivers a ZIP once with a trailing memory footer and recalls only the answer',async t=>{
+    const f=fixture(t,channel,'codex');
+    // Stored ZIP containing readme.txt with the single word "sample".
+    const data=Buffer.from('UEsDBBQAAAAAAAAAIQDDdgvxBgAAAAYAAAAKAAAAcmVhZG1lLnR4dHNhbXBsZVBLAQIUAxQAAAAAAAAAIQDDdgvxBgAAAAYAAAAKAAAAAAAAAAAAAACAAQAAAAByZWFkbWUudHh0UEsFBgAAAAABAAEAOAAAAC4AAAAAAA==','base64');
+    const name='AgentLink-trial.zip',path=join(f.cwd,name);
+    writeFileSync(path,data);
+    await f.request(token=>{
+      const reply=proposal(token,[name])+'\n\n'+footer;
+      assert.equal(publicPart(reply),'已找到资料。');
+      return channel==='wechat'?reply:reply.replaceAll('\n','\r\n');
+    });
+    await f.bridge.job;
+    await f.route('/结果');
+    const payload={data,name,image:false};
+    assert.deepEqual(f.files,[channel==='wechat'?[payload]:[path,payload]]);
+    assert.equal(f.events.filter(e=>e==='file_sent').length,1);
+    assert.ok(f.events.includes('result_recalled'));
+    assert.ok(!f.events.includes('file_blocked'));
+    assert.match(f.visible(),/已找到资料/);
+    assert.doesNotMatch(f.visible(),/ALFILE|oai-mem-citation|private-fixture|MEMORY\.md|rollout_ids/i);
+  });
+
+  test(channel+' Codex never joins text around citations or accepts extra text, markers or malformed footers',async t=>{
+    const f=fixture(t,channel,'codex');
+    await f.request(()=> '请先确认文件。');
+    await f.bridge.job;
+    const stale=proposal(f.tokens[0],[report]);
+    const invalid=[
+      line=>stale+'\n'+footer,
+      line=>line+footer,
+      line=>line+'\n附加说明\n'+footer,
+      line=>line+'\n'+footer+'\n附加说明',
+      line=>line+'\n'+footer.slice(0,-1),
+      line=>line+'\n'+footer+'\n'+footer,
+      line=>line+'\n'+footer.replace('private-fixture',footer),
+      line=>line+'\n'+footer.replace('private-fixture',stale),
+      line=>line+'\n'+footer.replace('private-fixture',line),
+      line=>line+'\n'+stale+'\n'+footer,
+      line=>footer+'\n'+line,
+      line=>'<oai-mem-citation>\n'+line+'\n</oai-mem-citation>',
+      line=>'<oai-mem-citation>\nprivate-fixture\n'+line,
+      line=>line.slice(0,-1)+'\n'+footer+'\n]',
+      line=>'  ~~~\n'+line+'\n'+footer,
+      line=>line+'\n<oai-mem-citation>'+('a'.repeat(65536))+'</oai-mem-citation>',
+    ];
+    for(const compose of invalid){
+      await f.request(token=>compose(proposal(token,[report])));
+      await f.bridge.job;
+    }
+    assert.deepEqual(f.files,[]);
+    assert.equal(f.events.filter(e=>e==='file_blocked').length,invalid.length);
+    assert.doesNotMatch(f.visible(),/ALFILE|oai-mem-citation|private-fixture|MEMORY\.md|rollout_ids/i);
+  });
+}
+
+test('a Codex footer cannot bypass protected WeChat member checks or local-only image delivery',async t=>{
+  const f=fixture(t,'wechat','codex','private');
+  symlinkSync(f.external,join(f.cwd,'alias.txt'));
+  linkSync(f.external,join(f.cwd,'hard.txt'));
+  writeFileSync(join(f.cwd,'auth.json'),'{}');
+  writeFileSync(join(f.cwd,'test.log'),'password=synthetic_value');
+  for(const paths of [[f.external],['../other.txt'],['alias.txt'],['hard.txt'],['auth.json'],['test.log'],Array(6).fill(report)]){
+    await f.request(token=>proposal(token,paths)+'\n'+footer);
+    await f.bridge.job;
+    assert.deepEqual(f.files,[]);
+  }
+  writeFileSync(join(f.cwd,'art.png'),Buffer.from('89504e470d0a1a0a','hex'));
+  await f.request(token=>proposal(token,[])+'\n'+footer,['art.png']);
+  await f.bridge.job;
+  assert.deepEqual(f.files,[]);
+  assert.match(f.visible(),/已找到资料/);
+  await f.request(token=>proposal(token,[report])+'\n'+footer);
+  await f.bridge.job;
+  assert.deepEqual(f.files,[[{name:report,data:Buffer.from(content),image:false}]]);
+  assert.doesNotMatch(f.visible(),/ALFILE|private-fixture|synthetic_value|其他资料/);
+});

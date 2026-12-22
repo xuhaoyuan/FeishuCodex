@@ -1,4 +1,5 @@
 import {AsyncResource} from 'node:async_hooks';
+import {setTimeout as delay} from 'node:timers/promises';
 import {createHash,randomBytes} from 'node:crypto';
 import {lstatSync,realpathSync,readFileSync,statSync,writeFileSync,renameSync} from 'node:fs';
 import {fileIntent,publicPart,prepareDelivery,snapshotBytes,verifyDelivery} from './delivery.mjs';
@@ -19,7 +20,18 @@ export const agentErrors=new Set([
   'agy_approval_undelivered','agy_permission_changed','agy_empty_reply',
   'agy_auth_required','agy_attachment_unavailable','file_blocked','file_changed'
 ]);
-const approvalLabels={delegate:'会话回复确认',command:'命令审批',edit:'文件修改审批',read:'文件读取审批',search:'文件搜索审批',demo:'模拟审批'};
+// Never forward the raw RPC exception, local path or model response to chat or the event log.
+export const assistantFailures=Object.freeze({
+  'assistant-settings-failed':'暂时无法核对助理分工。请在 Mac 上检查两个微信的助理设置，再发 /分工 查看。',
+  'assistant-scan-failed':'暂时读不到会话列表。可在 Mac 上检查智能体连接，再发 /助理 会话。',
+  'assistant-model-failed':'私人助理未能完成会话分析。可发 /助理 会话 查看编号，普通聊天仍可直接发送。',
+  'assistant-read-failed':'暂时读不到目标会话。请在 Mac 上核对原会话，或发 /助理 会话 查看最新编号。',
+  'assistant-transfer-failed':'未能确认这次转达或交接的结果。请先核对原会话和 /待办，避免重复操作。',
+  'assistant-check-failed':'私人助理未能完成核对。请查看原会话或发 /待办，避免重复操作。'
+});
+const assistantFailureCode=err=>typeof err?.code==='string'&&Object.hasOwn(assistantFailures,err.code)
+  ?err.code:'assistant-check-failed';
+const approvalLabels={delegate:'会话回复确认',assignment:'项目分工确认',command:'命令审批',edit:'文件修改审批',read:'文件读取审批',search:'文件搜索审批',demo:'模拟审批'};
 const engineNames={codex:'Codex',antigravity:'Antigravity'};
 const channelNames={feishu:'飞书',wechat:'微信'};
 const reviewEvents={active:'review_active',manual:'review_manual',approved:'review_approved',
@@ -120,6 +132,7 @@ function relocateMemberState(state,{access,relocation:{from,to}}){
 
 export class Bridge {
   #generation=0;
+  #backgroundCheck;
   #turn;
   #lastResult;
   #expiry;
@@ -155,7 +168,8 @@ export class Bridge {
        !agent||!transport)throw Error('bad setup');
     Object.assign(this,{owner,projects,store,engine,agent,channel,transport,boundAt,acquire,log,changed,timeout,progressDelay:progressDelay??5000});
     this.member=member;
-    if(assistant&&assistant.engine===engine&&!member)this.assistant=assistant;
+    if(assistant&&assistant.engine===engine&&(!member||
+       (wechat&&engine==='codex'&&member.access==='owner'&&assistant.assignments?.secondary===true)))this.assistant=assistant;
     if(ownSessions&&engine==='antigravity'&&(!member||member.access==='owner')){
       this.ownSessions=ownSessions;
       agent.setSessionRegistry?.(ownSessions);
@@ -384,7 +398,7 @@ export class Bridge {
           if(!this.closed&&!signal.aborted){
             if(this.engine!=='codex'&&prepared.attachments?.length&&(!inline||
                prepared.attachments.some(a=>!['text','image','pdf','audio'].includes(a.kind))))return this.say('引用包含附件，请改用 Codex 或单独粘贴文字。');
-            return this.#dispatch(prepared.text,chatId,createdAt,undefined,prepared);
+            return this.#dispatch(prepared.text,chatId,createdAt,undefined,{...prepared,indirect:true});
           }
         }),msg=>this.say(msg),{inline});
       }
@@ -590,8 +604,18 @@ export class Bridge {
     if(cmd==='停止'){
       return this.say(({receiving:'已取消附件接收。',idle:'当前没有运行中的任务。',uploading:'文件已经开始上传，无法撤回。',approval:'已取消本次审批。',turn:'已发出中断请求，待处理消息已清空。'})[this.cancel()]);
     }
-    const assistantCommand=['助理','待办','回复','忽略'].includes(cmd);
-    if(assistantCommand&&!this.assistant)return this.say(this.member?'私人助理仅支持主账号。':'请在 Mac 的 AgentLink 主账号设置中开启私人助理。');
+    const assistantCommand=['助理','待办','回复','忽略'].includes(cmd)||
+      (this.assistant?.assignments&&['分工','分配','委派','收回'].includes(cmd));
+    if(assistantCommand&&!this.assistant)return this.say(this.member?'此微信未启用私人助理。仅本人的 Codex 微信可在 Mac 端单独开启。':'请在 Mac 的 AgentLink 主账号设置中开启私人助理。');
+    // A foreground request must not wait behind a model classifying a
+    // background question. Never interrupt a committed reply or an approval.
+    const check=this.#backgroundCheck;
+    if(check && this.running===check.ctl && !check.ctl.signal.aborted){
+      check.yielded=true;
+      check.ctl.abort();
+      await this.job;
+      if(this.closed)return;
+    }
     if(this.activity!=='idle'){
       if(this.assistant&&this.follow&&this.follow.chatId==null)this.follow.chatId=chatId;
       if(!cmd && !text.startsWith('/') && this.running && !this.running.signal.aborted &&
@@ -824,7 +848,7 @@ export class Bridge {
     if(!this.assistant||this.closed||this.assistantTimer)return;
     const tick=async()=>{
       try{await this.checkAssistant()}
-      catch{if(!this.closed)this.log('assistant-check-failed')}
+      catch(err){if(!this.closed)this.log(assistantFailureCode(err))}
       finally{
         if(!this.closed){
           this.assistantTimer=setTimeout(tick,this.assistant.buffer.length?5000:45000);
@@ -854,7 +878,7 @@ export class Bridge {
   }
   async #assisted(text,chatId,ctl,follow,input){
     const signal=ctl.signal;
-    const ctx={signal,confirm:detail=>this.ask(chatId,detail,'delegate'),
+    const ctx={signal,confirm:(detail,kind)=>this.ask(chatId,detail,kind==='assignment'?'assignment':'delegate'),
       onApproval:(label,req,outcome)=>{
         if(signal.aborted||this.closed||this.running!==ctl)return false;
         const {kind,cwd,command,scope}=req??{};
@@ -864,31 +888,60 @@ export class Bridge {
         return this.ask(chatId,'目标会话 · '+label+'\n目录 '+cwd+
           (req.external?'\n涉及工作区外的访问':'')+'\n'+command,kind,scope==='turn',outcome);
       }};
+    let result;
     try{
       // Only a direct plain-text message may address a different thread.
       // Attachments, forwarded content and quotes keep their existing route.
-      const result=input.poll?await this.assistant.follow(input.poll,ctx):
-        input.attachments?null:await this.assistant.request(text,ctx);
+      if(input.poll){
+        const check=this.#backgroundCheck={ctl,yielded:false};
+        ctx.yielded=()=>check.yielded;
+        ctx.beforeCommit=()=>{if(this.#backgroundCheck===check)this.#backgroundCheck=undefined};
+        try{result=await this.assistant.follow(input.poll,ctx)}
+        finally{ctx.beforeCommit()}
+      }else result=input.attachments||input.indirect?null:await this.assistant.request(text,ctx);
       signal.throwIfAborted();
-      if(result===null){
-        const release=this.acquire?.(this.project.cwd);
-        if(this.acquire&&!release){
-          await this.say('这个工作区已有任务在运行。本条消息未执行，请稍后重发。');
-          return false;
-        }
-        try{return await this.run(text,chatId,ctl,follow,input.attachments,input.replyTo)}
-        finally{release?.()}
-      }
       if(result){
         if(!input.poll)this.#cacheResult(chatId,result);
         try{await this.say(result)}
         catch{this.log('assistant-delivery-failed');return false}
       }
-      return true;
+    }catch(err){
+      if(!signal.aborted&&!this.closed){
+        const code=assistantFailureCode(err);
+        this.log(code);
+        if(!input.poll)await this.say(assistantFailures[code]).catch(()=>this.log('send_error'));
+      }
+      return false;
+    }
+    // Only an explicit local decision can enter the ordinary turn. Never
+    // replay a failed lookup, a background scan or an uncertain delegation.
+    if(input.poll||result!==null)return true;
+    try{
+      // A second phone or a just-finished background reply can hold this
+      // directory briefly. Give it time to finish, retaining one writer.
+      const cwd=this.project.cwd;
+      let release=this.acquire?.(cwd);
+      if(this.acquire&&!release){
+        for(const ms of [50,100,200,400,600]){
+          await delay(ms,undefined,{signal});
+          if(this.closed||signal.aborted||this.project.cwd!==cwd)return false;
+          this.member?.check(cwd);
+          if(realpathSync(cwd)!==cwd)throw Error('directory changed');
+          release=this.acquire(cwd);
+          if(release)break;
+        }
+      }
+      if(this.acquire&&!release){
+        this.log('workspace_busy');
+        await this.say('这个工作区已有任务在运行。本条消息未执行，请稍后重发。').catch(()=>this.log('send_error'));
+        return false;
+      }
+      try{return await this.run(text,chatId,ctl,follow,input.attachments,input.replyTo)}
+      finally{release?.()}
     }catch{
       if(!signal.aborted&&!this.closed){
-        this.log('assistant-check-failed');
-        if(!input.poll)await this.say('私人助理未能完成核对。请查看原会话或发 /待办，避免重复操作。').catch(()=>this.log('send_error'));
+        this.log('turn_error');
+        await this.say('未能确认当前工作区的处理结果。请先发 /状态 核对，避免重复操作。').catch(()=>this.log('send_error'));
       }
       return false;
     }
@@ -905,7 +958,9 @@ export class Bridge {
         if(f.sending)await f.sending;
         if(completed&&!this.closed&&!f.signal.aborted)this.inbox?.remember(f.records);
         if(this.closed||f.signal.aborted||!f.queue.length)break;
-        if(!completed||this.project.cwd!==f.cwd){
+        // A direct message queued during a background notification is a
+        // new request. A failed notification cannot invalidate that request.
+        if((!completed&&!input.poll)||this.project.cwd!==f.cwd){
           this.follow=null;
           await this.say('上一个任务没有正常完成，剩余 '+f.queue.length+' 条补充未执行。请核对后重发。')
             .catch(()=>this.log('send_error'));

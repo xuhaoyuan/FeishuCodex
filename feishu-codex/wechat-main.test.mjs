@@ -50,6 +50,20 @@ test('WeChat reaches online only after connected, reports retry and expired stat
   }
 });
 
+test('each WeChat worker exposes its own welcome events without marking a healthy connection as failed',t=>{
+  const bases=[fixture(t).base,fixture(t).base];
+  const workers=bases.map(base=>monitor(base));
+  workers.forEach(m=>m.log('wechat_connected'));
+  for(const code of ['welcome_deferred','welcome_resubmitted','welcome_unavailable']){
+    workers[0].log(code);
+    const h=bases.map(base=>storeState(join(base,'health.json')).read());
+    assert.equal(h[0].lastEvent,code);
+    assert.equal(h[0].lastError,'');
+    assert.equal(h[0].connection,'online');
+    assert.equal(h[1].lastEvent,'wechat_connected');
+  }
+});
+
 test('workspace mutex recognizes aliases, allows unrelated paths and recovers after process exit',t=>{
   const {base,locks,cwd}=fixture(t);
   const alias=join(base,'alias');symlinkSync(cwd,alias);

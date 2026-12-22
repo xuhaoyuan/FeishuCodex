@@ -5,7 +5,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Codex } from './codex.mjs';
-import { agentErrors, Bridge, markLinkedAntigravity, storeState, safeText } from './bridge.mjs';
+import { agentErrors, assistantFailures, Bridge, markLinkedAntigravity, storeState, safeText } from './bridge.mjs';
 import { Lark } from './lark.mjs';
 
 // A route is fixed for the lifetime of its listener. Never silently send a
@@ -85,7 +85,7 @@ const ERRORS = new Set([
   'lark_identity_mismatch', 'lark_ws_locked', 'lark_ws_timeout', 'lark_ws_spawn_error',
   'lark_ws_io_error', 'lark_ws_disconnected', 'lark_ws_closed', 'lark_receive_error',
   'lark_disconnect_error', 'promise_error', 'unexpected_error', 'startup_error',
-  'assistant-check-failed','assistant-delivery-failed',
+  ...Object.keys(assistantFailures),'assistant-delivery-failed',
   'writer_busy', 'turn_error', 'route_error', 'send_error', 'file_error',
   'card_failed','card_update_failed','wechat_expired','wechat_error',
 ]);
@@ -125,6 +125,7 @@ export async function notifyFeishuSwitch({base,cfg,transport,bridge,log}) {
 const EVENTS = new Set([
   'assistant-replied','assistant-pending','assistant-stale',
   ...ERRORS, ...agentErrors, 'welcome_submitted', 'welcome_unavailable',
+  'welcome_deferred', 'welcome_resubmitted',
   'engine_switched_notified', 'engine_switch_notice_unavailable', 'starting', 'ready', 'stopping', 'restart_requested', 'lark_ws_connected',
   'approval_requested', 'approval_granted', 'approval_denied', 'stop_requested',
   'owner_message', 'reply_sent', 'project_changed', 'project_reset', 'thread_selected',
@@ -280,10 +281,18 @@ function indexAntigravityBindings(root,own){
   }
 }
 
-// A saved opt-in is scoped to this primary binding. Member workers never
-// construct a browser of local CLI/desktop threads, even with owner-equivalent rights.
+// Owner-level access is insufficient. A second phone also needs a separate,
+// explicit Mac grant tied to the current primary WeChat binding.
 export async function bindAssistant({cfg,channel,base,binding,lockRoot,acquire,ownSessions,log}){
-  if(cfg.assistantMode!==true||!['codex','antigravity'].includes(binding.engine)||binding.member)return;
+  if(cfg.assistantMode!==true||!['codex','antigravity'].includes(binding.engine))return;
+  let assignments;
+  if(channel==='wechat'&&binding.engine==='codex'&&cfg.assistantProfileKey){
+    const {Assignments,personalMember}=await import('./assistant-assignments.mjs');
+    if(binding.member&&!personalMember(cfg,binding,base))return;
+    if(!binding.member&&(cfg.memberID||cfg.personalCodex))return;
+    assignments=new Assignments({cfg,base,acquire,storeState});
+  }
+  if(binding.member&&!assignments?.secondary)return;
   const since=cfg.assistantModeAt;
   if(!Number.isSafeInteger(since)||since<=0||since>Date.now()+30000||
      (channel==='wechat'&&since<cfg.boundAt))return;
@@ -307,7 +316,7 @@ export async function bindAssistant({cfg,channel,base,binding,lockRoot,acquire,o
   const {AssistantThreads}=await import('./assistant-threads.mjs');
   const bin=channel==='wechat'?cfg.bin:cfg.codex;
   if(typeof bin!=='string'||!isAbsolute(bin)||/[\0\r\n]/.test(bin))return;
-  return new PersonalAssistant({projects:cfg.projects,threads:new AssistantThreads({bin}),
+  return new PersonalAssistant({projects:binding.member?cfg.projects.slice(1):cfg.projects,assignments,threads:new AssistantThreads({bin}),
     model:new AssistantModel({bin,base}),acquire,sharedDir:resolve(lockRoot,'../assistant-claims'),
     store:storeState(resolve(base,'assistant-state.json')),since,
     scope:[channel,cfg.owner,cfg.appId??cfg.botId,cfg.boundAt],engine:'codex',safeText,log});

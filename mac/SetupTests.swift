@@ -9,6 +9,7 @@ struct SetupTests {
     static func main() throws {
         SleepTests.run()
         try StorageTests.run()
+        try VaultTests.run()
         try MemberTests.run()
         try EnvironmentTests.run()
         try FeedbackTests.run()
@@ -522,7 +523,16 @@ struct SetupTests {
         }
         m.issue=""
         m.wx.issue=""
-        for code in ["assistant-check-failed","assistant-delivery-failed"] {
+        for code in ["welcome_deferred","welcome_submitted","welcome_resubmitted","welcome_unavailable"] {
+            precondition(activityText(code,wechat:true)?.contains("欢迎")==true)
+            precondition(!isAssistantFailure(code))
+        }
+        precondition(activityText("welcome_unavailable",wechat:true)?.contains("仍可直接")==true)
+        precondition(activityText("welcome_unavailable",wechat:false)?.contains("/帮助")==true)
+        precondition(!isAssistantFailure("assistant-pending") && !isAssistantFailure("assistant-unknown-failed"))
+        for code in ["assistant-check-failed","assistant-delivery-failed","assistant-settings-failed",
+                     "assistant-scan-failed","assistant-model-failed","assistant-read-failed","assistant-transfer-failed"] {
+            precondition(isAssistantFailure(code))
             m.health.lastError=code
             m.wx.health.lastError=code
             precondition(m.problem.contains("私人助理"))
@@ -591,6 +601,9 @@ struct SetupTests {
                 let controls = NSHostingController(rootView: WeChatAccountLinks(m: m, account: member))
                 let row = controls.sizeThatFits(in: CGSize(width: 680, height: 110))
                 precondition(row.width <= 681 && row.height > 0 && row.height <= 62, "Account controls overflow: \(row)")
+                let storage = NSHostingController(rootView: WeChatStorageToggle(m: m, account: member))
+                let toggle = storage.sizeThatFits(in: CGSize(width: 328, height: 60))
+                precondition(toggle.width <= 329 && toggle.height > 0 && toggle.height <= 40, "Storage toggle overflow: \(toggle)")
                 precondition(member.actual == engine && !member.enabled && member.profile?.memberAccess == access)
                 layouts += 1
             }

@@ -20,7 +20,7 @@ function scope({member}){
 
 export function welcomeText(route){
   return [
-    route.routeName+' 已连接',
+    route.routeName+(route.channel==='wechat'&&route.engine==='codex'?'\n微信已连接，发一句话就可以开始。':' 已连接'),
     inputs(route)+'我能回答问题、整理资料，也能处理工作区里的文件。',
     '试试发「帮我列一份周末出行清单，按用途分类」。',
     scope(route),
@@ -65,7 +65,7 @@ export function helpText(route){
       (inbox?(member?'可引用本账号当前对话中能核对的消息追问。':'可引用当前对话中能核对的消息追问。'):''),
       panels&&'/菜单 打开快捷操作卡片，或发 /指令 查看这份说明。'),
     route.assistant&&section('【私人助理】',
-      '已跟进所有已配置工作区的新问题'+(route.engine==='antigravity'?'（仅 Antigravity CLI 会话，不含桌面版与编辑器聊天）':'')+'。直接说「汇总最近会话进度」或指定要回复的会话。',
+      (route.channel==='wechat'&&route.engine==='codex'?'发 /分工 查看负责的项目':'已跟进所有已配置工作区的新问题')+(route.engine==='antigravity'?'（仅 Antigravity CLI 会话，不含桌面版与编辑器聊天）':'')+'。直接说「汇总最近会话进度」或指定要回复的会话。',
       '/助理 会话　查看最近的 '+(route.engine==='antigravity'?'Antigravity CLI':'Codex')+' 会话',
       '/待办　查看重要问题。发 /回复 编号 内容 或 /忽略 编号'),
     section('【任务】',

@@ -32,10 +32,51 @@ struct WeChatProfile: Codable, AssistantPreferences {
     var engineNoticeID: UUID?
     var assistantMode: Bool?
     var assistantModeAt: Int64?
-    var supportsAssistant: Bool { memberID == nil && memberAccess == nil }
+    // Independent, explicit consent for an additional *personal* WeChat. An
+    // owner-level member grant by itself must never opt someone into scanning.
+    var personalCodex: Bool?
+    var personalPrimaryKey: UUID?
+    var personalCodexEligible: Bool {
+        guard memberID != nil, memberAccess == .owner, engine == .codex,
+              let name = memberName, WeChatMembers.validName(name) else { return false }
+        return !WeChatMembers.sameWorkspaceName(name, "主微信")
+    }
+    var supportsAssistant: Bool {
+        if memberID == nil { return memberAccess == nil && personalCodex == nil && personalPrimaryKey == nil }
+        return personalCodex == true && personalCodexEligible &&
+            personalPrimaryKey != nil && personalPrimaryKey != key
+    }
+    var validAssistantGrant: Bool {
+        if memberID == nil { return personalCodex == nil && personalPrimaryKey == nil }
+        if personalCodex == nil { return assistantMode == nil && assistantModeAt == nil && personalPrimaryKey == nil }
+        return usesAssistant && (assistantModeAt ?? 0) <= time() + 30_000
+    }
+    mutating func clearPersonalCodex() {
+        guard memberID != nil else { return }
+        personalCodex = nil
+        personalPrimaryKey = nil
+        assistantMode = nil
+        assistantModeAt = nil
+    }
+    @discardableResult mutating func setPersonalCodex(_ enabled: Bool, primaryKey: UUID?) -> Bool {
+        guard memberID != nil, validAssistantGrant, enabled != usesAssistant else { return false }
+        if !enabled {
+            // Reject queued messages from the old mode without changing history.
+            memberEngineAt=Self.nextTimestamp(after:max(memberEngineAt ?? 0,assistantModeAt ?? 0))
+            clearPersonalCodex()
+            return true
+        }
+        guard personalCodexEligible, !expired, let primaryKey, primaryKey != key else { return false }
+        personalCodex = true
+        personalPrimaryKey = primaryKey
+        assistantMode = true
+        assistantModeAt = Self.nextTimestamp(after: max(memberAccessAt ?? 0, memberEngineAt ?? 0))
+        return true
+    }
     mutating func applyEngine(_ selected:Engine, bin:String, node:String, recordSwitch:Bool) {
         if engine != selected {
-            setAssistantMode(false)
+            if memberID == nil { setAssistantMode(false) }
+            else { clearPersonalCodex() }
             if recordSwitch { engineNoticeID = UUID() }
         }
         engine = selected
@@ -54,6 +95,7 @@ struct WeChatProfile: Codable, AssistantPreferences {
     // Display names are independent of the worker's scope and session history.
     mutating func setProjects(_ dirs:[Project],access:MemberAccess?) {
         if memberAccess != access || projects.map(\.cwd) != dirs.map(\.cwd) {renewAccess()}
+        if access != .owner || memberAccess != access { clearPersonalCodex() }
         memberAccess=access
         projects=dirs
     }
@@ -99,7 +141,7 @@ struct WeChatProfile: Codable, AssistantPreferences {
         }
     }
     private var validMemberScope:Bool {
-        guard assistantMode == nil,assistantModeAt == nil,let id=memberID,let access=memberAccess,
+        guard validAssistantGrant,let id=memberID,let access=memberAccess,
               let first=projects.first,first.cwd==WeChatMembers.workspace(id).cwd,
               WeChatMembers.validWorkspaceName(first.name),memberWorkspaceName==nil || memberWorkspaceName==first.name,
               !projects.dropFirst().contains(where:{WeChatMembers.sameWorkspaceName(first.name,$0.name)}),
@@ -119,6 +161,7 @@ struct WeChatProfile: Codable, AssistantPreferences {
             next.setProjects(retained,access:access)
         }
         guard next.validMemberScope else {return nil}
+        next.clearPersonalCodex()
         next.engine=selected
         next.bin=executable
         next.node=report.node
@@ -127,7 +170,8 @@ struct WeChatProfile: Codable, AssistantPreferences {
         return next
     }
     func bootData(_ login:WeChatCredential) throws -> Data {
-        guard login.isValid, Self.valid(projects), node.hasPrefix("/"),bin.hasPrefix("/") else {
+        guard login.isValid, Self.valid(projects), node.hasPrefix("/"),bin.hasPrefix("/"),
+              validAssistantGrant, personalCodex != true || (assistantModeAt ?? 0) >= login.boundAt else {
             throw CocoaError(.fileReadCorruptFile)
         }
         if memberID != nil {
@@ -141,6 +185,7 @@ struct WeChatProfile: Codable, AssistantPreferences {
             let memberAccessAt:Int64?,memberEngineAt:Int64?
             let welcome:Bool?,engineNoticeID:String?
             let assistantMode:Bool?,assistantModeAt:Int64?
+            let personalCodex:Bool?,assistantName:String?,assistantProfileKey:String?,personalPrimaryKey:String?
         }
         let dirs=memberID == nil ? WeChatMembers.weChatProjects(projects):projects
         var bytes=try JSONEncoder().encode(Input(owner:login.owner,botId:login.botId,token:login.token,
@@ -149,7 +194,10 @@ struct WeChatProfile: Codable, AssistantPreferences {
             memberAccessAt:memberID == nil ? nil:max(login.boundAt,memberAccessAt ?? 0),
             memberEngineAt:memberEngineAt.map{max(login.boundAt,$0)},welcome:welcome,
             engineNoticeID:engineNoticeID?.uuidString,
-            assistantMode:assistantMode.map{_ in usesAssistant},assistantModeAt:assistantModeAt))
+            assistantMode:assistantMode.map{_ in usesAssistant},assistantModeAt:assistantModeAt,
+            personalCodex:personalCodex,assistantName:personalCodex == true ? memberName:nil,
+            assistantProfileKey:engine == .codex && (memberID == nil || personalCodex == true) ? key.uuidString:nil,
+            personalPrimaryKey:personalPrimaryKey?.uuidString))
         bytes.append(10)
         guard bytes.count <= 1024*1024 else {throw CocoaError(.fileWriteOutOfSpace)}
         return bytes
@@ -171,6 +219,11 @@ enum WeChatKeychain {
         guard SecItemAdd(q as CFDictionary,nil)==errSecSuccess else {throw CocoaError(.fileWriteNoPermission)}
     }
     static func get(_ key:UUID,memberID:UUID?=nil)throws -> WeChatCredential {
+        try WeChatVault(root:store,key:key,memberID:memberID).resolve {
+            try keychainLogin(key,memberID:memberID)
+        }
+    }
+    private static func keychainLogin(_ key:UUID,memberID:UUID?)throws -> WeChatCredential {
         var q=query(key,memberID:memberID)
         q[kSecReturnData as String]=true
         q[kSecMatchLimit as String]=kSecMatchLimitOne
@@ -179,6 +232,28 @@ enum WeChatKeychain {
               let value=try? JSONDecoder().decode(WeChatCredential.self,from:data),value.isValid
         else {throw CocoaError(.fileReadNoPermission)}
         return value
+    }
+    static func usesLocalFile(_ profile:WeChatProfile)->Bool {
+        let vault=WeChatVault(root:store,key:profile.key,memberID:profile.memberID)
+        return (try? vault.enabled()) == true
+    }
+    static func setLocalFile(_ enabled:Bool,profile:WeChatProfile,
+                             ready:@escaping @MainActor (Bool)->Void) {
+        DispatchQueue.global(qos:.userInitiated).async {
+            let vault=WeChatVault(root:store,key:profile.key,memberID:profile.memberID)
+            let result=Result<Void,Error> {
+                try vault.change(toLocal:enabled) {
+                    let login=try keychainLogin(profile.key,memberID:profile.memberID)
+                    // A Keychain dialog may have outlived this account's binding.
+                    let url=profile.memberID.map(WeChatMembers.location) ?? WeChatProfile.location
+                    guard let saved=decode(url,WeChatProfile.self),saved.key==profile.key,
+                          saved.memberID==profile.memberID,saved.ownerLabel==login.ownerSuffix
+                    else {throw CocoaError(.fileReadCorruptFile)}
+                    return login
+                }
+            }
+            DispatchQueue.main.async {ready((try? result.get()) != nil)}
+        }
     }
     // SecItemCopyMatching may wait for a person at the Mac. Keep the menu
     // and the independent Feishu connection responsive during that wait.
@@ -191,6 +266,7 @@ enum WeChatKeychain {
         }
     }
     @discardableResult static func remove(_ key:UUID,memberID:UUID?=nil)->Bool{
+        do {try WeChatVault(root:store,key:key,memberID:memberID).remove()} catch {return false}
         let status=SecItemDelete(query(key,memberID:memberID) as CFDictionary)
         return status==errSecSuccess || status==errSecItemNotFound
     }
@@ -250,6 +326,8 @@ enum WeChatKeychain {
     private var afterStop:(()->Void)?
     private var retryAt:Date?
     private var pendingProjects:[Project]?
+    private var failedLoginKey: UUID?
+    private static let storageIssue="授权存储切换失败，请检查钥匙串授权和本机文件权限。"
     private var closing=false
     private var version=0
     var bound:Bool {profile != nil}
@@ -264,9 +342,33 @@ enum WeChatKeychain {
     var online:Bool {worker?.isRunning==true && health.connection=="online" && time()-health.updatedAt<65000}
     var busy:Bool {worker?.isRunning==true && health.hasTask}
     var locked:Bool {checking || changing || binding || readingLogin || showingQR || closing}
+    func changeLocalStorage(_ enabled: Bool) {
+        guard let p=profile,!locked,!busy,!expired else {return}
+        let detail = enabled
+            ? "首次复制可能需要允许访问钥匙串。此后启动和更新从本机文件读取这个微信的授权，原钥匙串记录保留用于恢复。密钥和密文分开保存在当前 Mac 账户下，有相同文件访问权限的程序可能同时读取两者。"
+            : "将先验证钥匙串中的原授权，再移除本机文件副本。以后启动时可能再次请求钥匙串访问。"
+        guard confirm(enabled ? "将这个微信的授权保存在本机文件？" : "恢复从钥匙串读取？",
+                      detail, enabled ? "保存到本机" : "恢复钥匙串"),
+              !locked,!busy,!expired,profile?.key==p.key else {return}
+        changing=true
+        WeChatKeychain.setLocalFile(enabled,profile:p) { [weak self] success in
+            guard let self else {return}
+            self.changing=false
+            guard !self.closing,let saved=self.profile,saved.key==p.key else {return}
+            if success {
+                let shouldRetry=self.failedLoginKey==p.key && saved.enabled && !saved.expired &&
+                    self.worker==nil && self.pendingProjects==nil && self.retryAt==nil && !self.locked
+                if shouldRetry || self.issue==Self.storageIssue {self.issue=""}
+                self.note=enabled ? "已保存授权，以后启动从本机加密文件读取。" : "已恢复从钥匙串读取授权。"
+                if shouldRetry {self.start(saved)}
+            } else {
+                self.issue=Self.storageIssue
+            }
+        }
+    }
     var label:String {
         if binding {return "正在核对微信"}
-        if readingLogin {return "等待钥匙串授权"}
+        if readingLogin {return "正在读取微信授权"}
         if changing {return "切换中"}
         if expired {return "授权过期"}
         if !bound {return "未绑定"}
@@ -284,9 +386,9 @@ enum WeChatKeychain {
         if !issue.isEmpty {return issue}
         if expired {return "微信授权失效，请重新扫码。"}
         if let failure=visibleAgentFailure {return failure.message.detail}
-        return ["wechat_retry","wechat_error","send_error","writer_busy","turn_error","file_error",
-                "assistant-check-failed","assistant-delivery-failed"].contains(health.lastError)
-              ? activityText(health.lastError,wechat:true) ?? "" : ""
+        let problem=isAssistantFailure(health.lastError) ||
+            ["wechat_retry","wechat_error","send_error","writer_busy","turn_error","file_error"].contains(health.lastError)
+        return problem ? activityText(health.lastError,wechat:true) ?? "" : ""
     }
     var workspace:String {health.project.isEmpty ? (memberWorkspace?.name ?? "默认工作区"):health.project}
     init(memberID:UUID?=nil,memberName:String="",workspaceName:String?=nil,restored:WeChatProfile?=nil) {
@@ -294,7 +396,7 @@ enum WeChatKeychain {
         self.memberName=memberName
         draftWorkspaceName=workspaceName ?? WeChatMembers.defaultWorkspaceName(memberName)
         let saved=memberID == nil ? decode(WeChatProfile.location,WeChatProfile.self):restored
-        if var p=saved,p.memberID==memberID,
+        if var p=saved,p.memberID==memberID,p.validAssistantGrant,
            memberID == nil ? (p.memberAccess==nil && p.memberName==nil && p.memberWorkspaceName==nil &&
                               p.memberAccessAt==nil && p.memberEngineAt==nil) : p.memberAccess != nil {
             if memberID != nil && !p.setWorkspaceName(p.memberWorkspaceName ?? draftWorkspaceName) {
@@ -378,7 +480,7 @@ enum WeChatKeychain {
                 }
                 self.profile=next;self.engine=selected;self.paths=next.preferences(target)
                 self.issue=""
-                self.note="已切换到 "+selected.title+"。"+(next.memberAccessAt==current.memberAccessAt
+                self.note="已切换到 "+selected.title+"。"+(current.usesAssistant ? "此微信的私人助理已关闭。":"")+(next.memberAccessAt==current.memberAccessAt
                     ? "各智能体的会话分别保留。":"已移除失效的共享目录，并重开成员会话。")
                 self.stop {
                     self.health=Health()
@@ -481,15 +583,16 @@ enum WeChatKeychain {
             try write(p,location)
         }catch {
             if reducing {
+                p.clearPersonalCodex()
                 p.enabled=false;p.memberAccess = .private;p.projects=Array(dirs.prefix(1))
                 profile=p
-                UserDefaults.standard.set(true,forKey:WeChatMembers.recoveryKey(id))
+                WeChatMembers.setRecovery(true,id:id)
                 stop {}
                 issue="无法保存权限，已暂停成员并关闭共享。请检查目录权限后重新连接。"
             }else {issue="无法保存成员权限，原设置保持不变。"}
             return false
         }
-        UserDefaults.standard.removeObject(forKey:WeChatMembers.recoveryKey(id))
+        WeChatMembers.setRecovery(false,id:id)
         profile=p
         issue="";note=""
         stop {
@@ -520,7 +623,7 @@ enum WeChatKeychain {
         }
     }
     func unlink(){
-        guard memberID==nil,bound,!busy,!locked,confirm("断开此微信？","这会停止本机主微信服务，删除该绑定的本机钥匙串凭据。可在手机微信插件中解除授权。其他成员、飞书和项目文件保持原样。","断开微信") else {return}
+        guard memberID==nil,bound,!busy,!locked,confirm("断开此微信？","这会停止本机主微信服务，删除该绑定的本机授权。可在手机微信插件中解除授权。其他成员、飞书和项目文件保持原样。","断开微信") else {return}
         removeBinding {}
     }
     func removeBinding(_ done:@escaping ()->Void){
@@ -530,8 +633,9 @@ enum WeChatKeychain {
         if let id=memberID {
             // If the app closes during shutdown or keychain removal fails,
             // the old grant must not restart on the next launch.
-            UserDefaults.standard.set(true,forKey:WeChatMembers.recoveryKey(id))
+            WeChatMembers.setRecovery(true,id:id)
             var paused=old
+            paused.clearPersonalCodex()
             paused.enabled=false;paused.memberAccess = .private
             paused.projects=Array(old.projects.prefix(1));paused.renewAccess()
             profile=paused;pendingProjects=nil
@@ -539,11 +643,11 @@ enum WeChatKeychain {
         }
         stop {
             guard WeChatKeychain.remove(old.key,memberID:self.memberID) else {
-                self.issue="无法删除微信钥匙串项，请重试。";return
+                self.issue="无法删除本机微信授权，请重试。";return
             }
             do {
                 try fm.removeItem(at:self.location)
-                if let id=self.memberID {UserDefaults.standard.removeObject(forKey:WeChatMembers.recoveryKey(id))}
+                if let id=self.memberID {WeChatMembers.setRecovery(false,id:id)}
                 self.profile=nil;self.pendingProjects=nil;self.health=Health();self.events=[];self.note="已断开微信。";self.issue=""
                 done()
             }catch {self.issue="本机授权已删除，未能移除微信设置。"}
@@ -556,10 +660,28 @@ enum WeChatKeychain {
     func setAssistantMode(_ value: Bool) {
         readHealth()
         guard canChangeAssistant, var next=profile, next.setAssistantMode(value) else { return }
+        saveAssistant(next)
+    }
+    var canChangePersonalCodex: Bool {
+        guard memberID != nil, let profile, !locked, !busy else { return false }
+        return profile.usesAssistant || (profile.personalCodexEligible && !expired &&
+            profile.engine == engine && pendingProjects == nil)
+    }
+    func changePersonalCodex(_ enabled: Bool, primaryKey: UUID?) {
+        readHealth()
+        guard canChangePersonalCodex, var next=profile,
+              next.setPersonalCodex(enabled,primaryKey:primaryKey) else { return }
+        saveAssistant(next)
+    }
+    private func saveAssistant(_ next: WeChatProfile) {
         // Revoke on disk first, as with a change to a member's access.
-        do { try write(next, location) }
+        do {
+            if memberID != nil { try WeChatMembers.prepare(next) }
+            try write(next, location)
+        }
         catch { issue="无法保存微信会话模式，请检查配置目录权限。"; return }
         profile=next
+        issue="";note=""
         stop {
             if next.enabled && !next.expired && self.pendingProjects == nil { self.start(next) }
         }
@@ -588,12 +710,12 @@ enum WeChatKeychain {
                 }
                 return
             }
-            if let id=p.memberID {UserDefaults.standard.removeObject(forKey:WeChatMembers.recoveryKey(id))}
+            if let id=p.memberID {WeChatMembers.setRecovery(false,id:id)}
             if let pending=self.pendingProjects,self.allowed(pending)==p.projects {self.pendingProjects=nil}
             self.profile=p;self.issue="";self.note=""
             if self.memberID==nil {self.originalAlternate=p.alternateBin ?? self.originalAlternate}
             if newKey,let old=prior,old.key != p.key,!WeChatKeychain.remove(old.key,memberID:self.memberID) {
-                self.issue="已换绑，原授权仍保留在登录钥匙串。请在旧微信中解除授权。"
+                self.issue="已换绑，原授权仍保留在本机。请在旧微信中解除授权。"
             }
             onSaved?(self)
             if p.enabled && !p.expired && self.pendingProjects == nil {self.start(p)}
@@ -626,11 +748,14 @@ enum WeChatKeychain {
             guard let saved=self.profile,saved.key==p.key,saved.enabled,!saved.expired,
                   saved.engine==p.engine,saved.memberEngineAt==p.memberEngineAt,
                   saved.assistantMode==p.assistantMode,saved.assistantModeAt==p.assistantModeAt,
+                  saved.personalCodex==p.personalCodex,saved.personalPrimaryKey==p.personalPrimaryKey,
                   saved.memberAccess==p.memberAccess,saved.memberAccessAt==p.memberAccessAt,saved.projects==p.projects,
                   self.worker==nil,self.pendingProjects==nil else{return}
             guard let input else {
-                self.issue="无法读取微信授权。请检查登录钥匙串后重新连接。";return
+                self.failedLoginKey=p.key
+                self.issue="无法读取微信授权。请检查本机授权存储后重新连接。";return
             }
+            self.failedLoginKey=nil
             self.launch(p,input:input)
         }
     }

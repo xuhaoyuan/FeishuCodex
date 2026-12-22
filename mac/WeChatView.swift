@@ -179,6 +179,22 @@ struct WeChatAccountLinks: View {
     }
 }
 
+struct WeChatStorageToggle: View {
+    @ObservedObject var m: Model
+    @ObservedObject var account: WeChatModel
+    var body: some View {
+        if let profile=account.profile {
+            Toggle("微信授权保存在本机加密文件", isOn: Binding(
+                get: { WeChatKeychain.usesLocalFile(profile) },
+                set: { account.changeLocalStorage($0) }
+            ))
+            .toggleStyle(.switch).controlSize(.small).font(.caption)
+            .help("首次开启可能需要允许访问钥匙串。后续启动和更新优先从本机文件读取这个微信的授权。")
+            .disabled(account.locked || account.busy || account.expired || m.weChatPairing || m.isBindingWeChat || m.terminating)
+        }
+    }
+}
+
 // Keep navigation, hover state and keyboard accessibility identical for both channels.
 struct AccountLinks<Chooser: View>: View {
     let name: String
@@ -316,6 +332,7 @@ struct WeChatPane: View {
                 }
                 if wx.bound {
                     WeChatAccountLinks(m: m, account: wx)
+                    WeChatStorageToggle(m: m, account: wx)
                     ConversationModePicker(m: m, channel: .wechat)
                 }
                 let attachmentNote = wx.actual == .antigravity && wx.report?.engine == .antigravity &&

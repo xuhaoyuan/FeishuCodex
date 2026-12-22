@@ -504,7 +504,7 @@ struct ChannelActivity:View {
                             ForEach(items){item in
                                 HStack(spacing:12){
                                     let error=AgentFailure(rawValue:item.code) != nil || item.code.contains("error") ||
-                                        ["writer_busy","wechat_expired","workspace_busy","assistant-check-failed","assistant-delivery-failed","assistant-stale"].contains(item.code)
+                                        isAssistantFailure(item.code) || ["writer_busy","wechat_expired","workspace_busy","assistant-stale","welcome_deferred","welcome_unavailable"].contains(item.code)
                                     Image(systemName:error ? "exclamationmark.circle":icon(item.code))
                                         .foregroundStyle(error ? .orange:channel.tint).frame(width:20)
                                     Text(item.text).fixedSize(horizontal:false,vertical:true)
@@ -525,7 +525,7 @@ struct ChannelActivity:View {
         case "ready","starting","wechat_connected":return "antenna.radiowaves.left.and.right"
         case "codex_retry":return "arrow.triangle.2.circlepath"
         case "result_recalled":return "arrow.uturn.backward.circle"
-        case "result_delivered","turn_completed","assistant-replied":return "checkmark.circle"
+        case "result_delivered","turn_completed","assistant-replied","welcome_submitted","welcome_resubmitted":return "checkmark.circle"
         case "assistant-pending":return "questionmark.bubble"
         case "owner_message":return "bubble.left"
         case "turn_start":return "play.circle"

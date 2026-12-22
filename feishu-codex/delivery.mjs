@@ -8,6 +8,22 @@ import {isOwnerPath,ordinaryComponent} from './local-path.mjs';
 // command or send a model's text through the slash-command router.
 const prefix='[[ALFILE:';
 const marker=/\[\[ALFILE:/i;
+const citationTag=/<\/?oai-mem-citation\b/i;
+const citationOpen='<oai-mem-citation>',citationClose='</oai-mem-citation>';
+
+// Codex may append one memory footer after the final file line. Never
+// remove tags from the body, concatenate fragments or interpret a proposal
+// inside metadata. Validate the token and uniqueness on the original text.
+function proposalLine(tail,codex){
+  const at=tail.search(citationTag);
+  if(at<0)return tail;
+  if(!codex||tail[at-1]!=='\n'||tail.length-at>65536||
+     !tail.startsWith(citationOpen,at)||!tail.endsWith(citationClose))return;
+  const metadata=tail.slice(at+citationOpen.length,-citationClose.length);
+  if(!metadata.trim()||citationTag.test(metadata))return;
+  return tail.slice(0,at).trimEnd();
+}
+
 export function publicPart(text){
   const at=text.search(marker);
   if(at>=0)return text.slice(0,at).trimEnd();
@@ -34,10 +50,12 @@ export function fileIntent(restricted,{codex=true}={}){
       const text=String(raw).trimEnd(), at=text.search(marker);
       if(at<0)return {text};
       const before=text.slice(0,at).trimEnd(),invalid={text:before,invalid:true};
-      const tail=text.slice(at);
-      if((at>0&&text[at-1]!=='\n')||!tail.startsWith(token+' ')||tail.length>6200||
-        /[\r\n]/.test(tail)||marker.test(tail.slice(prefix.length))||
-        (before.match(/^(?:```|~~~)/gm)?.length??0)%2!==0)return invalid;
+      if(citationTag.test(before))return {text:'',invalid:true};
+      if((at>0&&text[at-1]!=='\n')||!text.startsWith(token+' ',at)||
+        marker.test(text.slice(at+prefix.length))||
+        (before.match(/^[ \t]*(?:```|~~~)/gm)?.length??0)%2!==0)return invalid;
+      const tail=proposalLine(text.slice(at),codex);
+      if(!tail||tail.length>6200||/[\r\n]/.test(tail))return invalid;
       let paths;
       try{paths=JSON.parse(tail.slice(token.length+1))}catch{return invalid}
       if(codex&&Array.isArray(paths)&&!paths.length)return {text:before,localOnly:true};

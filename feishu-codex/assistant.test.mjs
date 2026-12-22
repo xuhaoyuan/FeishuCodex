@@ -183,6 +183,35 @@ test('busy before submission can retry once with revalidation, uncertain never r
   }
 });
 
+test('WeChat reports only the failing assistant stage, even if an RPC sends arbitrary details',async t=>{
+  const {create,logs,calls,replies}=fixture(t);
+  const {assistant,send,sent}=create('wechat');
+  for(const [stage,expect] of [
+    ['settings',/分工/],['scan',/会话列表/],['model',/会话分析/],
+    ['read',/目标会话/],['transfer',/确认这次转达/],['unknown',/核对/]
+  ]){
+    const code='assistant-'+stage+'-failed';
+    assistant.request=async()=>{throw Object.assign(Error('private rpc detail'),{code})};
+    const start=logs.length;
+    await send('/助理 会话');
+    assert.ok(logs.slice(start).includes(stage==='unknown'?'assistant-check-failed':code));
+    assert.match(sent.at(-1),expect);
+    assert.doesNotMatch(sent.at(-1),/private rpc detail|assistant-\w+-failed/);
+  }
+  assert.equal(calls.length+replies.length,0);
+});
+
+test('a local workspace failure is reported separately and cannot be replayed as a delegation',async t=>{
+  const {create,logs,calls,replies}=fixture(t);
+  const {assistant,send,sent}=create('wechat',{acquire(){throw Error('private path')}});
+  assistant.request=async()=>null;
+  await send('你好');
+  assert.equal(calls.length+replies.length,0);
+  assert.ok(logs.includes('turn_error')&&!logs.includes('assistant-check-failed'));
+  assert.match(sent.at(-1),/当前工作区/);
+  assert.doesNotMatch(sent.at(-1),/私人助理|private path/);
+});
+
 test('assistant routes summaries and unrelated tasks without changing the selected thread',async t=>{
   const {create,model,calls,replies}=fixture(t);
   const {bridge,sent,send}=create();
@@ -294,7 +323,7 @@ test('engine mismatch and owner-level members cannot activate a supplied assista
   const member=create('wechat',{member:{access:'owner',engine:'codex',scope:'member',since,check(){}}});
   assert.equal(member.bridge.assistant,undefined);
   await member.send('/助理');
-  assert.match(member.sent.at(-1),/仅支持主账号/);
+  assert.match(member.sent.at(-1),/此微信未启用私人助理/);
 });
 
 test('owner-level member registers with the shared exclusion store even without enabling an assistant',async t=>{
@@ -437,4 +466,66 @@ test('busy retry survives a workspace conflict and refuses a changed target',asy
   assert.equal(assistant.state.pending.length,0);
   assert.equal(attempts,1);
   assert.equal(replies.length,0);
+});
+
+for(const channel of ['wechat','feishu']){
+  test(channel+' foreground input takes priority over background analysis without consuming its question', {timeout:6000}, async t=>{
+    const {model,create,replies,calls,logs}=fixture(t);
+    const {bridge,sent,send}=create(channel);
+    const original=model.decide;
+    let analyzing;
+    const ready=new Promise(resolve=>{analyzing=resolve});
+    model.decide=({signal})=>new Promise((_,reject)=>{
+      analyzing();
+      signal.addEventListener('abort',()=>reject(signal.reason),{once:true});
+    });
+    const background=bridge.checkAssistant();
+    await ready;
+    await send('你好');
+    await background;
+    assert.deepEqual(calls.map(x=>x.text),['你好']);
+    assert.deepEqual(sent,['独立回复']);
+    assert.equal(replies.length,0);
+    assert.ok(!logs.includes('assistant-check-failed'));
+    model.decide=original;
+    await bridge.checkAssistant();
+    await bridge.checkAssistant();
+    assert.equal(replies.length,1);
+    assert.equal(bridge.id,'original');
+  });
+}
+
+test('a direct chat arriving during an irreversible background submission is retained even if notification fails', {timeout:6000},async t=>{
+  const {threads,create,replies,calls}=fixture(t);
+  const {bridge,receive,sent}=create('wechat');
+  const old=threads.reply;
+  let started,finish;
+  const ready=new Promise(r=>{started=r}),wait=new Promise(r=>{finish=r});
+  threads.reply=async q=>{started();await wait;return old(q)};
+  const send=bridge.transport.send;
+  bridge.transport.send=async text=>{
+    if(text.includes('已回复'))throw Error('no receipt');
+    return send(text);
+  };
+  const job=bridge.checkAssistant();
+  await ready;
+  await receive('你好');
+  assert.equal(calls.length,0);
+  finish();
+  await job;
+  assert.deepEqual(calls.map(q=>q.text),['你好']);
+  assert.equal(replies.length,1);
+  assert.deepEqual(sent,['独立回复']);
+});
+
+test('assistant chat waits out a short workspace lock and never runs concurrently',async t=>{
+  const {create,acquire,projects,calls}=fixture(t);
+  const {bridge,receive}=create('wechat');
+  const unlock=acquire(projects[0].cwd);
+  await receive('你好');
+  await delay(25);
+  assert.equal(calls.length,0);
+  unlock();
+  await bridge.job;
+  assert.equal(calls.length,1);
 });

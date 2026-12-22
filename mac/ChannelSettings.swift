@@ -33,6 +33,9 @@ struct ConversationModePicker: View {
     private var hint: String {
         if channel == .wechat ? m.wx.busy : m.busy { return "当前任务完成后可以切换模式。" }
         if active {
+            if channel == .wechat && engine == .codex {
+                return "默认跟进全部项目。可为本人的另一个微信开启助理，发 /分工 查看或调整分配。"
+            }
             let scope = engine == .antigravity ? "Antigravity CLI 会话（不含桌面版）" : "Codex 会话"
             if !m.online(channel) { return "连接后，助理会跟进所有工作区的 " + scope + "。" }
             if m.usesAssistant(.feishu) && m.usesAssistant(.wechat) && m.workerOnline && m.wx.online &&

@@ -96,6 +96,19 @@ enum WeChatMembers {
     // A failed revocation write cannot allow an old, broader settings.json to
     // restart the listener. Keep a separate, restrictive-only recovery flag.
     static func recoveryKey(_ id:UUID)->String {"wechat.member.paused."+id.uuidString}
+    // The routing workers cannot read UserDefaults. Put a restrictive marker
+    // outside the member directory in case writing its settings failed.
+    static func setRecovery(_ paused:Bool,id:UUID) {
+        let key=recoveryKey(id)
+        let marker=WeChatProfile.root.appendingPathComponent(key)
+        if paused {
+            UserDefaults.standard.set(true,forKey:key)
+            if safeDirectory(WeChatProfile.root) {try? write(true,marker)}
+        } else {
+            UserDefaults.standard.removeObject(forKey:key)
+            if safeDirectory(WeChatProfile.root) { _ = unlink(marker.path) }
+        }
+    }
     static func read(_ id:UUID)->WeChatProfile? {
         let url=location(id)
         guard safeDirectory(directory(id)),canonical(url.path),
@@ -103,11 +116,12 @@ enum WeChatMembers {
               validName(p.memberName ?? "") else {return nil}
         if UserDefaults.standard.bool(forKey:recoveryKey(id)) {
             p.enabled=false
+            p.clearPersonalCodex()
             p.memberAccess = .private
             p.projects=[workspace(id,name:p.memberWorkspaceName ?? defaultWorkspaceName(p.memberName ?? ""))]
             p.renewAccess()
         }
-        return p
+        return p.validAssistantGrant ? p : nil
     }
 
     enum BindingError:Error {
@@ -303,6 +317,33 @@ enum WeChatMembers {
             return self.projects
         }
     }
+    var primaryCodexAssistant: Bool {
+        wx.bound && wx.actual == .codex && wx.enabled && !wx.expired && usesAssistant(.wechat)
+    }
+    func canChangePersonalCodex(_ member: WeChatModel) -> Bool {
+        guard canSwitchMemberEngine(member), member.canChangePersonalCodex else { return false }
+        if member.profile?.usesAssistant == true { return true }
+        return primaryCodexAssistant && !wx.locked &&
+            !members.contains { $0 !== member && WeChatMembers.sameWorkspaceName($0.memberName,member.memberName) }
+    }
+    func choosePersonalCodex(_ enabled: Bool, for member: WeChatModel) {
+        guard canChangePersonalCodex(member), let current=member.profile,
+              current.usesAssistant != enabled else { return }
+        let primaryKey=wx.profile?.key
+        if enabled {
+            let text = """
+            仅在「\(member.memberName)」是你本人使用的微信时开启。它可查看并转达共享工作区中的 Codex 会话，按分工跟进新问题。助理可能自动回答普通问题，重要决定会送达负责的微信。跟进将使用你的 Codex 额度。
+
+            两个账号都有主账号权限，可能访问工作区以外的文件。项目分工只决定由谁跟进，不会缩小文件权限。收回主账号权限、切换智能体或重新绑定此微信会关闭它的私人助理。
+            """
+            guard confirm("确认这是我本人的微信并开启私人助理？",text,"确认并开启"),
+                  canChangePersonalCodex(member), wx.profile?.key == primaryKey,
+                  member.profile?.key == current.key, member.profile?.usesAssistant == false,
+                  member.profile?.memberAccessAt == current.memberAccessAt,
+                  member.profile?.memberEngineAt == current.memberEngineAt else { return }
+        }
+        member.changePersonalCodex(enabled, primaryKey:primaryKey)
+    }
     private func workspaceNameIssue(_ name:String,excluding:WeChatModel?=nil)->String? {
         let taken=WeChatMembers.weChatProjects(projects).map(\.name) +
             members.compactMap{$0 === excluding ? nil : $0.memberWorkspace?.name}
@@ -310,7 +351,8 @@ enum WeChatMembers {
     }
     fileprivate func memberNameIssue(_ name:String,workspace:String)->String? {
         guard WeChatMembers.validName(name) else {return "请输入 1 至 32 个字的成员称呼。"}
-        guard !members.contains(where:{$0.memberName.localizedCaseInsensitiveCompare(name) == .orderedSame}) else {
+        guard !WeChatMembers.sameWorkspaceName(name,"主微信") else {return "「主微信」是主账号的称呼，请换一个称呼。"}
+        guard !members.contains(where:{WeChatMembers.sameWorkspaceName($0.memberName,name)}) else {
             return "此成员称呼已使用，请换一个称呼。"
         }
         return workspaceNameIssue(workspace)
@@ -324,7 +366,7 @@ enum WeChatMembers {
     }
     func removeMember(_ member:WeChatModel) {
         guard members.contains(where:{$0===member}),!terminating,!isBindingWeChat,!member.locked,!member.busy else {return}
-        let detail=member.bound ? "将停止此成员的微信服务，删除本机绑定和钥匙串授权。专属工作区文件保留，不会分配给新成员。":"这位成员尚未绑定微信。"
+        let detail=member.bound ? "将停止此成员的微信服务，删除本机绑定和授权。专属工作区文件保留，不会分配给新成员。":"这位成员尚未绑定微信。"
         guard confirm("移除「"+member.memberName+"」？",detail,"移除成员") else {return}
         member.removeBinding { [weak self] in
             self?.members.removeAll{$0===member}
@@ -375,7 +417,7 @@ enum WeChatMembers {
                 case .failure(WeChatMembers.BindingError.wrongMember):
                     account?.issue=target == nil ? "请用原主账号扫码。更换主账号前请先断开，家人请使用添加成员。":"请用这位成员原来的微信扫码。其他微信请添加为新成员。"
                 case .failure:
-                    account?.issue="无法核对现有账号或保存授权，请检查登录钥匙串后重试。"
+                    account?.issue="无法核对现有账号或保存授权，请检查本机授权存储后重试。"
                 case .success:
                     guard let self,let account,!self.terminating,
                           self.canBind(account),

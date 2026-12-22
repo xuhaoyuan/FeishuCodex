@@ -26,6 +26,10 @@ function setup(t,{engine,channel,access,panels=true,review=true}){
   assert.equal(bridge.engineSwitchedText(),switched);
   assert.equal(messages.length+cards.length,0,'creating a welcome must not send it');
   assert.match(welcome,/已连接[\s\S]*试试发「.+」[\s\S]*\/状态[\s\S]*\/会话[\s\S]*\/帮助/);
+  if(wx&&engine==='codex'){
+    assert.match(welcome,/微信已连接/);
+    assert.doesNotMatch(welcome,/Codex 已连接/);
+  }
   assert.ok(welcome.length<250);
   assert.match(switched,new RegExp('已切换至 '+bridge.engineName+'，连接已就绪。'));
   assert.match(switched,/\/状态[\s\S]*\/帮助/);

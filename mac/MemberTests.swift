@@ -82,6 +82,8 @@ import SwiftUI
         precondition(primaryWire["engineNoticeID"] as? String==primarySwitch.engineNoticeID?.uuidString)
         let originalBody=try JSONSerialization.jsonObject(with:original.bootData(personal)) as! [String:Any]
         precondition(originalBody["welcome"]==nil)
+        precondition(originalBody["assistantProfileKey"] as? String == owner.key.uuidString)
+        precondition(originalBody["personalPrimaryKey"]==nil && originalBody["assistantName"]==nil)
         precondition(!original.usesAssistant && originalBody["assistantMode"]==nil && originalBody["assistantModeAt"]==nil)
         var assistant=original
         precondition(assistant.setAssistantMode(true) && assistant.usesAssistant)
@@ -98,6 +100,7 @@ import SwiftUI
         let agyGrant=assistant.assistantModeAt!
         precondition(agyGrant>grant)
         let agyAssistantWire=try JSONSerialization.jsonObject(with:assistant.bootData(personal)) as! [String:Any]
+        precondition(agyAssistantWire["assistantProfileKey"]==nil && agyAssistantWire["personalCodex"]==nil)
         precondition(agyAssistantWire["engine"] as? String == "antigravity" && agyAssistantWire["assistantMode"] as? Bool == true && agyAssistantWire["assistantModeAt"] as? Int64 == agyGrant)
         assistant.applyEngine(.codex,bin:owner.bin,node:owner.node,recordSwitch:true)
         let disabled=try JSONSerialization.jsonObject(with:assistant.bootData(personal)) as! [String:Any]
@@ -127,6 +130,9 @@ import SwiftUI
             precondition(payload["memberAccessAt"] as? Int64 == family.boundAt)
             precondition(payload["memberEngineAt"]==nil)
             precondition(payload["assistantMode"]==nil && payload["assistantModeAt"]==nil)
+            precondition(payload["personalCodex"]==nil && payload["personalPrimaryKey"]==nil)
+            precondition(payload["assistantProfileKey"]==nil && payload["assistantName"]==nil)
+            try personalAccount(loaded, login: family, primary: owner, work: work)
             for engine:Engine in [.codex,.antigravity] {
                 var forged=loaded
                 if engine == .antigravity { forged.applyEngine(.antigravity,bin:"/test/agy",node:owner.node,recordSwitch:false) }
@@ -237,6 +243,63 @@ import SwiftUI
         print("PASS · WeChat member isolation, scopes, names, identity checks, legacy settings, lifecycle and layout")
     }
 
+    private static func personalAccount(_ source: WeChatProfile, login: WeChatCredential,
+                                        primary: WeChatProfile, work: Project) throws {
+        var p=source
+        precondition(!p.setPersonalCodex(true,primaryKey:nil))
+        precondition(!p.setPersonalCodex(true,primaryKey:source.key))
+        guard source.memberAccess == .owner else {
+            precondition(!p.setPersonalCodex(true,primaryKey:primary.key))
+            p.personalCodex=true;p.personalPrimaryKey=primary.key
+            p.assistantMode=true;p.assistantModeAt=time()
+            precondition(!p.usesAssistant && (try? p.bootData(login))==nil)
+            return
+        }
+        p.memberName="主微信"
+        precondition(!p.setPersonalCodex(true,primaryKey:primary.key))
+        p.memberName=source.memberName
+        p.memberAccessAt=login.boundAt
+        precondition(p.setPersonalCodex(true,primaryKey:primary.key) && p.usesAssistant)
+        precondition(!p.setPersonalCodex(true,primaryKey:primary.key))
+        let stamp=p.assistantModeAt!
+        precondition(stamp>login.boundAt && p.memberAccessAt==login.boundAt)
+        let saved=try JSONDecoder().decode(WeChatProfile.self,from:JSONEncoder().encode(p))
+        let restored=WeChatModel(memberID:saved.memberID,memberName:saved.memberName!,restored:saved)
+        precondition(restored.profile?.usesAssistant==true && restored.canChangePersonalCodex)
+        precondition(restored.profile?.assistantModeAt==stamp && !restored.canChangeAssistant)
+        let wire=try JSONSerialization.jsonObject(with:saved.bootData(login)) as! [String:Any]
+        precondition(wire["personalCodex"] as? Bool==true && wire["assistantMode"] as? Bool==true)
+        precondition(wire["assistantProfileKey"] as? String==source.key.uuidString)
+        precondition(wire["personalPrimaryKey"] as? String==primary.key.uuidString)
+        precondition(wire["assistantName"] as? String==source.memberName && wire["memberName"]==nil)
+        precondition(wire["assistantModeAt"] as? Int64==stamp)
+        var invalid=saved;invalid.personalPrimaryKey=nil
+        precondition(!invalid.usesAssistant && (try? invalid.bootData(login))==nil)
+        invalid=saved;invalid.assistantModeAt=login.boundAt-1
+        precondition((try? invalid.bootData(login))==nil)
+        invalid=saved;invalid.engine = .antigravity
+        precondition(!invalid.usesAssistant && (try? invalid.bootData(login))==nil)
+        var report=Report()
+        report.engine = .antigravity;report.node=saved.node;report.nodeReady=true
+        report.agy="/test/agy";report.agyReady=true
+        let switched=saved.switchingMember(to:.antigravity,verified:report,available:[work])!
+        var downgraded=saved
+        downgraded.setProjects(saved.projects,access:.shared)
+        p.setProjects(Array(p.projects.prefix(1)),access:.owner)
+        precondition(p.usesAssistant && p.assistantModeAt==stamp)
+        let priorAccess=p.memberAccessAt
+        precondition(p.setPersonalCodex(false,primaryKey:nil))
+        precondition((p.memberEngineAt ?? 0)>stamp && p.memberAccessAt==priorAccess)
+        for item in [p,downgraded,switched] {
+            precondition(!item.usesAssistant && item.personalCodex==nil && item.personalPrimaryKey==nil)
+            let payload=try JSONSerialization.jsonObject(with:item.bootData(login)) as! [String:Any]
+            precondition(payload["assistantMode"]==nil && payload["assistantModeAt"]==nil)
+            precondition(payload["assistantName"]==nil && payload["assistantProfileKey"]==nil)
+        }
+        downgraded.setProjects(source.projects,access:.owner)
+        precondition(!downgraded.usesAssistant)
+    }
+
     private static func engineSelection(_ profile:WeChatProfile,login:WeChatCredential,work:Project,unshared:Project)throws {
         var p=profile
         p.memberAccessAt=login.boundAt+10
@@ -299,7 +362,7 @@ import SwiftUI
         precondition(setup.engine == nil && setup.prepare(in:model)==nil && !setup.issue.isEmpty)
         setup.select(.codex,in:model)
         wait { setup.ready }
-        for (name,title) in [("  ",""),(member.memberName,"测试"),("小雨","１２３"),
+        for (name,title) in [("  ",""),("主微信","测试"),(member.memberName,"测试"),("小雨","１２３"),
                              ("小雨",model.projects[0].name),("小雨",member.memberWorkspace!.name)] {
             setup.name=name;setup.workspaceName=title
             precondition(setup.prepare(in:model)==nil && !setup.issue.isEmpty)
