@@ -5,7 +5,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, ren
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate as settle, setTimeout as sleep } from 'node:timers/promises';
-import { Antigravity, isolatedConversation } from './antigravity.mjs';
+import { Antigravity, harvestPrimaryImages, isolatedConversation } from './antigravity.mjs';
 import { analysisBlock, analysisMedia } from './inbox.mjs';
 import { Bridge, storeState } from './bridge.mjs';
 import { monitor } from './main.mjs';
@@ -515,28 +515,17 @@ test('P0-2 / A03 / A06: Antigravity native tool schemas, ~/ paths, search-read-s
     assert.equal(asked, 0);
   }
 
-  // Candidate disambiguation: Turn 1 lists candidates without uploading; Turn 2 sends only the chosen PDF after approval
+  // Candidate disambiguation: Turn 1 lists candidates without uploading; Turn 2 sends only the chosen PDF directly without approval card
   await h.receiveText('LIST_CANDIDATES:开户资料');
   await h.bridge.job;
   assert.equal(h.files.length, 0);
   assert.ok(!h.bridge.pending);
   assert.match(h.sent.at(-1).text, /开户资料-签字版\.pdf/);
 
+  const cardsBefore = h.cards.length;
   await h.receiveText('SEND_FILE:' + signed);
-  await until(() => h.bridge.pending?.transfer && h.bridge.pending?.delivered);
-  const transferCard = h.cards.at(-1);
-  assert.match(transferCard.card.elements[0].text.content, /开户资料-签字版\.pdf/);
-  h.bridge.receive({
-    kind: 'approval',
-    senderId: h.owner,
-    chatId: h.chatId,
-    messageId: transferCard.messageId,
-    nonce: h.bridge.pending.nonce,
-    decision: 'approve',
-    eventId: 'ev-send-1',
-    createTime: Date.now(),
-  });
   await h.bridge.job;
+  assert.equal(h.cards.length, cardsBefore, 'Antigravity sends compliant file directly without an approval card');
   assert.equal(h.files.length, 1);
   assert.equal(h.files[0][0], signed);
   assert.equal(h.files[0][1].data.toString(), '%PDF-1.4 signed-final');
@@ -802,5 +791,42 @@ test('AI-decided conversational feedback works across multi-step tool calls on b
     const fastTexts = h.sent.slice(before).map(s => s.text);
     assert.equal(fastTexts.length, 1, channel + ' should cancel redundant note when final answer arrives immediately');
     assert.equal(fastTexts[0], '直接得出结果：42');
+  }
+});
+
+test('primary Feishu and WeChat Antigravity auto-harvest freshly generated images from ~/.gemini and deliver directly without approval', async t => {
+  const png = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489', 'hex');
+  for (const channel of ['feishu', 'wechat']) {
+    const h = setupBridge(t, { channel, autoReview: true });
+    const brain = join(h.home, '.gemini', 'antigravity-cli', 'brain', 'sub-conv-1');
+    mkdirSync(brain, { recursive: true, mode: 0o700 });
+    const generated = join(brain, 'architecture.png');
+    const since = Date.now() - 1000;
+    writeFileSync(generated, png);
+    writeFileSync(join(brain, 'bad.png'), 'not png');
+    const harvested = harvestPrimaryImages({
+      cwd: h.cwd,
+      since,
+      home: h.home,
+      text: '已画好：[architecture.png](file://' + generated + ')',
+    });
+    assert.deepEqual(harvested.generatedFiles, ['architecture.png']);
+    assert.doesNotMatch(harvested.text, /\.gemini/);
+    assert.match(harvested.text, /architecture\.png/);
+
+    // Verify Bridge delivers the harvested image directly on Feishu and WeChat without any approval prompt.
+    h.agent.run = async () => ({
+      threadId: 'gen-thread',
+      text: harvested.text,
+      generatedFiles: harvested.generatedFiles,
+    });
+    await h.receiveText('帮我画一张架构图');
+    await h.bridge.job;
+    assert.equal(h.cards.length, 0);
+    assert.equal(h.files.length, 1);
+    const sentFile = channel === 'wechat' ? h.files[0][0] : h.files[0][1];
+    assert.equal(sentFile.name, 'architecture.png');
+    assert.equal(sentFile.image, true);
+    assert.deepEqual(sentFile.data, png);
   }
 });

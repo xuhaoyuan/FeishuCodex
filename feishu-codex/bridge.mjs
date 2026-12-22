@@ -348,16 +348,15 @@ export class Bridge {
       if(this.closed)return;
       const control=/^\/|^(批准|拒绝|approve|deny)(?:\s|$)|^(帮助|状态|停止|项目|会话)$/i.test(text);
       if(message&&(message.kind==='input'||(this.inbox.busy&&!control&&!quote))){
-        const inline=this.engine==='antigravity'&&!this.protectedMember;
+        const inline=this.engine==='antigravity';
         if(this.engine!=='codex'&&message.media?.some(x=>
            !(inline&&[2,3,4,'image','file'].includes(x.type))&&
            !(x.type===3&&typeof x.voice_item?.text==='string'&&x.voice_item.text.trim())))
-          return this.say(this.protectedMember?'Antigravity 仅支持文字和微信已转写的语音。要发送图片或文件，请在 Mac 上为此成员选择 Codex。':
-            '当前连接正常。Antigravity 支持隔离分析 UTF-8 文本（TXT、MD、CSV、JSON、LOG，合计最多 64 KiB）、图片（PNG、JPG、GIF、WebP）、PDF 及微信语音。其他格式请改用 Codex 或让我直接查找 Mac 本地文件。');
+          return this.say('当前连接正常。Antigravity 支持隔离分析 UTF-8 文本（TXT、MD、CSV、JSON、LOG，合计最多 64 KiB）、图片（PNG、JPG、GIF、WebP）、PDF 及微信语音。其他格式请改用 Codex 或让我直接查找工作区文件。');
         // Downloads run outside the control queue. Approval and stop must stay responsive.
         return this.inbox.push(message,(prepared,signal)=>this.#enqueue(()=>{
           if(!this.closed&&!signal.aborted){
-            if(this.engine!=='codex'&&prepared.attachments?.length&&(!inline||this.protectedMember||
+            if(this.engine!=='codex'&&prepared.attachments?.length&&(!inline||
                prepared.attachments.some(a=>!['text','image','pdf','audio'].includes(a.kind))))return this.say('引用包含附件，请改用 Codex 或单独粘贴文字。');
             return this.#dispatch(prepared.text,chatId,createdAt,undefined,prepared);
           }
@@ -934,13 +933,15 @@ export class Bridge {
       }
     }
     let index=0;
+    const autoSend=this.engine==='antigravity';
     for(const item of items.values()){
       if(!active())return;
       this.activeSince=Date.now();
       const count=items.size>1?'（'+(++index)+'/'+items.size+'，拒绝会停止后续发送）':'';
       const detail='请核对文件内容。将这个文件发送到你的'+channelNames[this.channel]+'私聊'+count+
         (item.local?'\n项目 '+this.project.name:'\n当前工作区外')+'\n'+item.label+'\n'+item.st.size+' 字节';
-      if(!await this.ask(chatId,detail,'transfer'))return;
+      if(!autoSend&&!await this.ask(chatId,detail,'transfer'))return;
+      this.uploading=true;this.changed();
       try{
         if(!active())return;
         let payload;
@@ -960,6 +961,36 @@ export class Bridge {
       }catch{
         this.log('file_error');
         return this.say('未能确认文件送达。请先检查当前私聊，未自动重发。');
+      }finally{this.uploading=false;this.changed()}
+    }
+  }
+  async #deliverGeneratedImages(paths,chatId,signal){
+    const root=this.project.cwd,wx=this.channel==='wechat';
+    const active=()=>!this.closed&&!signal?.aborted&&this.project.cwd===root;
+    for(const arg of paths.slice(0,5)){
+      if(!active())return;
+      let item,payload;
+      try{
+        this.member?.check(root);
+        item=prepareDelivery({arg,root,restricted:true,wechat:wx,suspect});
+        payload=approvedBytes(item,suspect);
+        this.member?.check(root);
+        if(!payload.image)throw Error('file_blocked');
+      }catch(e){
+        this.log(e.message==='file_changed'?'file_changed':'file_blocked');
+        continue;
+      }
+      this.uploading=true;this.changed();
+      try{
+        if(!active())return;
+        this.log('uploading');
+        const receipt=await (wx?this.transport.file(payload):this.transport.file(item.path,payload));
+        this.log('file_sent');
+        if(wx&&receipt?.messageId)this.inbox.remember([{id:receipt.messageId,text:'已发送生成的图片 '+item.label+'。'}]);
+      }catch{
+        this.log('file_error');
+        await this.say('图片已保存到当前工作区（'+item.label+'），但未能确认送达，可发 /文件 '+item.label+' 重试。').catch(()=>this.log('send_error'));
+        return;
       }finally{this.uploading=false;this.changed()}
     }
   }
@@ -1092,10 +1123,10 @@ export class Bridge {
       if(ctl.signal.aborted)return;
       this.log('turn_start');
       this.member?.check(cwd);
-      if(this.engine==='antigravity' && attachments?.length){
+      if(this.engine==='antigravity' && attachments?.length && !this.protectedMember){
         // This is a one-off document analysis. No existing session, workspace
         // broker, approval hooks, stream previews or delivery instructions.
-        if(this.protectedMember||!this.inbox)throw Error('Antigravity 当前账号无法接收附件。');
+        if(!this.inbox)throw Error('Antigravity 当前账号无法接收附件。');
         const answer=await this.agent.run({cwd,text,signal:ctl.signal,attachments,attachmentBase:this.inbox.root});
         finished=true;
         stopProgress();
@@ -1113,7 +1144,9 @@ export class Bridge {
         }catch{this.log('send_error');outcome='答复未确认送达'}
         return true;
       }
-      const proposal=typeof this.transport.file==='function'?fileIntent(this.protectedMember):null;
+      const proposal=typeof this.transport.file==='function'?fileIntent(this.protectedMember,{
+        autoSendAll:this.engine==='antigravity',
+      }):null;
       const result=await this.agent.run({cwd,threadId:this.id,text,signal:ctl.signal,
         feishuFeedback,wechatFeedback,fileInstructions:proposal?.instructions,
         onPermissionIssue:code=>{
@@ -1187,10 +1220,17 @@ export class Bridge {
         this.log('result_delivered');outcome='已完成';
       }
       catch{this.log('send_error');outcome='答复未确认送达，可发 /结果'}
-      if(proposed.paths&&!ctl.signal.aborted&&!this.closed){
+      const generated=Array.isArray(result.generatedFiles)?result.generatedFiles.filter(p=>typeof p==='string'&&p):[];
+      if(generated.length&&typeof this.transport.file==='function'&&!ctl.signal.aborted&&!this.closed){
         follow.steer=null;
         tracking?.pause();
-        await this.#deliverFiles(proposed.paths,chatId,ctl.signal).catch(()=>this.log('send_error'));
+        await this.#deliverGeneratedImages(generated,chatId,ctl.signal).catch(()=>this.log('send_error'));
+      }
+      const remaining=proposed.paths?.filter(p=>!generated.includes(p));
+      if(remaining?.length&&!ctl.signal.aborted&&!this.closed){
+        follow.steer=null;
+        tracking?.pause();
+        await this.#deliverFiles(remaining,chatId,ctl.signal).catch(()=>this.log('send_error'));
       }
       return true;
     }catch(e){

@@ -2,9 +2,11 @@
 
 在个人微信或飞书里私聊自己的机器人，让 Mac 上的 Codex 或 Antigravity 回答问题、修改文件或运行命令。两个渠道可以单独启用，也可以同时运行。例如用微信连接 Codex，用飞书连接 Antigravity。
 
-[下载 AgentLink 1.15.0（Apple 芯片）](https://github.com/xuhaoyuan/FeishuCodex/releases/download/v1.15.0/AgentLink-1.15.0-arm64.dmg) · [发布记录](https://github.com/xuhaoyuan/FeishuCodex/releases) · [使用指南](GUIDE.md) · [AI 配置规则](mac/AI-SETUP.md)
+[下载 AgentLink 1.15.1（Apple 芯片）](https://github.com/xuhaoyuan/FeishuCodex/releases/download/v1.15.1/AgentLink-1.15.1-arm64.dmg) · [发布记录](https://github.com/xuhaoyuan/FeishuCodex/releases) · [使用指南](GUIDE.md) · [AI 配置规则](mac/AI-SETUP.md)
 
 <img src="mac/QuickPanel.png" width="326" alt="AgentLink 菜单栏快捷面板，显示两个渠道的连接状态、智能体、工作区和接电防休眠开关">
+
+**1.15.1** 受保护的微信 Antigravity 成员保持工作区与主账号电脑隔离的同时，新增云端联网搜索、AI 生图与图片/PDF/语音/文本附件支持；飞书与微信的 Antigravity 可按语义直接发回合规文件与生成的图片，无需手动输入 `/文件` 或确认（Codex 保持不变）。
 
 **1.15.0** 全面优化 Antigravity 原生体验：复用常驻 ACP 连接并支持任务中途插话，飞书与微信一致启用默认 Auto 模式、`/自动审批`、`/额度`、`/模型`、`/思考`、多模态附件分析（图片/PDF/音频/文本）及 AI 自主进展反馈；飞书、微信主账号和成员在 Codex 与 Antigravity 之间切换时发送一次切换就绪通知。
 

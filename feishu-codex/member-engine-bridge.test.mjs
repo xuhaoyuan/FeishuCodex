@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
-import {mkdirSync,mkdtempSync,realpathSync,rmSync,renameSync} from 'node:fs';
+import {mkdirSync,mkdtempSync,realpathSync,rmSync,renameSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setTimeout as wait} from 'node:timers/promises';
@@ -139,12 +139,13 @@ for(const access of ['shared','owner'])test(access+' members keep thread IDs, ap
   assert.match(await restored.send('old grant',quote('7')),/没找到这条引用/);
 });
 
-test('protected Antigravity never advertises or accepts CLI branch, host approvals, untranscribed media or Auto',async t=>{
+test('protected Antigravity never advertises or accepts CLI branch, host approvals or Auto, while supporting verified inline media',async t=>{
   const h=fixture(t)('member')('antigravity','private');
   const {bridge,send,agent,calls}=h;
   const help=await send('/帮助');
   assert.match(help,/Antigravity/);
-  assert.doesNotMatch(help,/Auto|\/分支|发截图/);
+  assert.doesNotMatch(help,/Auto|\/分支/);
+  assert.match(help,/截图|PDF/);
   assert.match(await send('/状态'),/Antigravity.*受保护/);
   assert.equal(h.health().antigravityReview,undefined);
   assert.equal(h.health().codexAutoReview,undefined);
@@ -153,10 +154,16 @@ test('protected Antigravity never advertises or accepts CLI branch, host approva
   assert.equal(h.reviewStore.read(),null);
   let forks=0,downloads=0;
   agent.fork=async()=>{forks++;return 'new'};
-  bridge.transport.download=async()=>{downloads++;return Buffer.from('input')};
-  for(const media of [{type:2},{type:4},{type:3,voice_item:{text:'  '}}])
-    assert.match(await send('',{kind:'input',media:[media]}),/Codex/);
-  assert.equal(downloads,0);
+  const png=Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489','hex');
+  bridge.transport.download=async()=>{downloads++;return png};
+  // Valid image attachment is downloaded, validated, and passed to protected MemberAgent.
+  await send('帮我看看这张图',{kind:'input',media:[{type:2,image_item:{}}]});
+  assert.equal(downloads,1);
+  assert.equal(calls.at(-1).attachments?.length,1);
+  assert.equal(calls.at(-1).attachments[0].kind,'image');
+  // Unsupported file extension (e.g. .zip) is rejected without downloading.
+  assert.match(await send('',{kind:'input',media:[{type:4,file_item:{file_name:'archive.zip'}}]}),/Antigravity|UTF-8/);
+  assert.equal(downloads,1);
   await send('',{kind:'input',media:[{type:3,voice_item:{text:'hello'}}]});
   assert.match(calls.at(-1).text,/微信语音转写\s+hello/);
   assert.match(await send('/分支'),/不支持/);
@@ -241,4 +248,21 @@ test('the Mac sees in-flight input immediately and a closed worker cannot overwr
   callbacks.onFork('late');
   assert.equal(await callbacks.onApproval({kind:'command',cwd:old.own.cwd,command:'unused'}),false);
   assert.deepEqual(current.store.read(),saved);
+});
+
+test('protected Antigravity member auto-delivers freshly generated images in workspace while blocking non-images or traversal',async t=>{
+  const h=fixture(t)('artist')('antigravity','private');
+  const uploaded=[];
+  h.bridge.transport.file=async payload=>{uploaded.push(payload);return {messageId:'img-1'}};
+  const png=Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489','hex');
+  writeFileSync(join(h.own.cwd,'art.png'),png);
+  writeFileSync(join(h.own.cwd,'note.txt'),'plain text');
+  h.agent.run=async request=>({threadId:'gen-1',text:'已为你生成图片 art.png。',
+    generatedFiles:['art.png','note.txt','../escape.png']});
+  const reply=await h.send('帮我画一张图');
+  assert.match(reply,/已为你生成图片/);
+  assert.equal(uploaded.length,1);
+  assert.equal(uploaded[0].name,'art.png');
+  assert.equal(uploaded[0].image,true);
+  assert.deepEqual(uploaded[0].data,png);
 });

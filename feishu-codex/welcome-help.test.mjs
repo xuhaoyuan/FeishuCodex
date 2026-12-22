@@ -95,7 +95,7 @@ for(const engine of ['codex','antigravity']){
       check(help);
       for(const text of [welcome,help]){
         assert.doesNotMatch(text,/飞书|卡片|\/(搜索|菜单|测试流式|流式)/);
-        assert.match(text,agy?(restricted?/已转写的语音/:/PDF|纯文本/):/截图或文件/);
+        assert.match(text,agy?/PDF|纯文本/:/截图或文件/);
         if(access)assert.match(text,({private:/专属工作区/,shared:/共享工作区/,owner:/主账号权限/})[access]);
       }
       for(const command of ['状态','停止','结果','项目','会话','分区','继续','新建','文件','清理附件','测试审批','反馈','进度'])
@@ -105,7 +105,7 @@ for(const engine of ['codex','antigravity']){
       assert.equal(help.includes('/切换'),access!=='private');
       assert.equal(help.includes('Auto'),agy&&!restricted);
       assert.match(help,/文字审批[\s\S]*引用审批消息/);
-      assert.equal(help.includes('64 KiB'),agy&&!restricted);
+      assert.equal(help.includes('64 KiB'),agy);
       assert.equal(help.includes('~/Downloads/'),!restricted);
       if(restricted)assert.match(help,/不能联网或越过目录/);
     });

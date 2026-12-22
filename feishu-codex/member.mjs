@@ -3,6 +3,7 @@ import {closeSync,constants,fstatSync,lstatSync,mkdirSync,openSync,readFileSync,
 import {basename,dirname,extname,join,resolve,sep} from 'node:path';
 import {homedir} from 'node:os';
 import {Rpc,execute,userInput} from './codex.mjs';
+import {analysisBlock,analysisMedia} from './inbox.mjs';
 import {memberCommand} from './member-command.mjs';
 
 const uuid=/^[0-9A-F]{8}-(?:[0-9A-F]{4}-){3}[0-9A-F]{12}$/;
@@ -160,13 +161,21 @@ export class MemberAgent {
     this.#active.set(stop,new Promise(resolve=>{finished=resolve}));
     try{
       if(agy){
-        if(attachments.length)throw Error('Antigravity 受保护成员目前只接收文字和语音转写。');
+        let dataBlock,mediaBlocks;
+        if(attachments.length){
+          dataBlock=analysisBlock(attachments);
+          mediaBlocks=analysisMedia(attachments);
+          if(!dataBlock&&!mediaBlocks?.length)
+            throw Error('Antigravity 受保护成员仅支持经过验证的文本、图片、PDF 或语音附件。');
+        }
         const {protectedTurn}=await import('./member-antigravity.mjs');
-        const answer=await protectedTurn({bin:this.bin,base:this.base,policy:this.policy,cwd,text,prior:prior?.turns,
-          signal:abort,onTool,wechatFeedback,fileInstructions});
+        const outcome=await protectedTurn({bin:this.bin,base:this.base,policy:this.policy,cwd,text,prior:prior?.turns,
+          dataBlock,mediaBlocks,signal:abort,onTool,wechatFeedback,fileInstructions});
         abort.throwIfAborted();
         onAnswerReady?.();
-        return this.#save(cwd,threadId,prior,text,answer,false);
+        const answer=typeof outcome==='string'?outcome:outcome.text;
+        const generatedFiles=Array.isArray(outcome?.generatedFiles)&&outcome.generatedFiles.length?outcome.generatedFiles:undefined;
+        return {...this.#save(cwd,threadId,prior,text,answer,Boolean(attachments.length)),...(generatedFiles?{generatedFiles}:{})};
       }
       const profile='al_member_'+randomUUID().replaceAll('-','');
       const env={PATH:process.env.PATH,LANG:'zh_CN.UTF-8',SHELL:'/bin/sh',HOME:this.dir,TMPDIR:this.dir,

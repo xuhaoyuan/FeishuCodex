@@ -1,11 +1,12 @@
 import { execFile, spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { lstatSync, realpathSync } from 'node:fs';
-import { dirname, isAbsolute, resolve, sep } from 'node:path';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { lstatSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, extname, isAbsolute, join, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { searchRow } from './session-search.mjs';
 import { isOwnerPath, ordinaryComponent } from './local-path.mjs';
-import { analysisBlock, analysisMedia } from './inbox.mjs';
+import { analysisBlock, analysisMedia, imageExtension } from './inbox.mjs';
 
 class AgentError extends Error {
   constructor(message) { super('Antigravity ' + message); }
@@ -366,9 +367,12 @@ class Connection {
   availableCommands = new Set();
   contextUsage = null;
   catalog = null;
-  constructor(bin, cwd, isolatedChild) {
+  constructor(bin, cwd, isolatedChild, isolatedOptions) {
     this.cwd = cwd;
     this.isolated = !!isolatedChild;
+    this.isolatedCloudTools = Boolean(this.isolated && isolatedOptions?.cloudTools === true);
+    this.allowedIsolatedTools = new Set();
+    this.imageSubagentAllowed = false;
     this.child = isolatedChild ?? spawn(bin, ['acp','--sandbox','--disable-telemetry'],
       {cwd, env:environment(), stdio:['pipe','pipe','ignore']});
     this.exited = new Promise(resolve => this.child.once('close',resolve));
@@ -429,12 +433,36 @@ class Connection {
       });
     } finally { clearTimeout(timer); this.pending.delete(id); }
   }
+  #allowIsolatedTool(u) {
+    if (!this.isolatedCloudTools || !validId(u?.toolCallId)) return false;
+    const {sessionUpdate,toolCallId,name,kind,args}=u;
+    if (name==='search_web' && (kind==null || kind==='search')) {
+      this.allowedIsolatedTools.add(toolCallId);
+      return true;
+    }
+    if (name==='invoke_subagent' && args?.TypeName==='image-generator' &&
+        (args.Workspace==null || args.Workspace==='inherit')) {
+      this.allowedIsolatedTools.add(toolCallId);
+      this.imageSubagentAllowed=true;
+      return true;
+    }
+    if (name==='send_message' && this.imageSubagentAllowed) {
+      this.allowedIsolatedTools.add(toolCallId);
+      return true;
+    }
+    if (sessionUpdate==='tool_call_update' && name==null && this.allowedIsolatedTools.has(toolCallId)) {
+      return true;
+    }
+    return false;
+  }
   receive({jsonrpc,id,method,params:p,result,error:rpcError}) {
     if (jsonrpc !== '2.0') return this.fail(error('本地 CLI 协议格式不兼容。'));
     if (method) {
-      // Protected ACP is text-only. A permission request cannot be approved
-      // by the member, even if a future client adds a new privileged method.
-      if (this.isolated && (id != null || ['tool_call','tool_call_update'].includes(p?.update?.sessionUpdate))) {
+      // Protected ACP never allows client RPCs or permission prompts. Only an
+      // explicit cloud-only tool whitelist (web search / image-generator) may
+      // run when enabled for a sandboxed member; attachment analysis stays tool-less.
+      const isToolUpdate=['tool_call','tool_call_update'].includes(p?.update?.sessionUpdate);
+      if (this.isolated && (id != null || (isToolUpdate && !this.#allowIsolatedTool(p?.update)))) {
         if (id != null) this.send(method==='session/request_permission'?{id,result:cancelled}:
           {id,error:{code:-32601,message:'Unsupported client method'}});
         return this.cancel(error('受保护模式禁止调用原生工具。本轮已停止。'));
@@ -537,6 +565,7 @@ class Connection {
       Promise.resolve().then(()=>progress('正在处理…')).catch(()=>{});
     }
     const turn=this.turn, toolId=u.toolCallId;
+    if (tool.name==='invoke_subagent' && tool.args?.TypeName==='image-generator') turn.usedImageGenerator=true;
     if (!turn.onStage && !turn.hints) return;
     if (tool.status==='completed' || tool.status==='failed' || tool.status==='cancelled' || restricted(tool)) {
       turn.finished.add(toolId);
@@ -550,7 +579,8 @@ class Connection {
     if (this.permission || turn.finished.has(toolId) || turn.active.has(toolId) ||
         !(u.status==='in_progress' || (u.status==null && u.sessionUpdate==='tool_call'))) return;
     flushFeedback(turn);
-    const name=stages.get(tool.kind);
+    const name=tool.name==='search_web'?'搜索网络':
+      (tool.name==='invoke_subagent'&&tool.args?.TypeName==='image-generator'?'生成图片':stages.get(tool.kind));
     if (!name || !turn.onStage) return;
     const stage={id:randomUUID(),name};
     turn.active.set(toolId,stage);
@@ -775,7 +805,7 @@ class Connection {
     done.promise.catch(()=>{});
     const turn=this.turn={sessionId,mode,onApproval,onPermissionIssue,onProgress,onAnswerDelta,hints,onStage,
       onSteerReady:steerCallback,wechat,text:'',active:new Map(),finished:new Set(),
-      promptId:null,steers:new Map(),done};
+      promptId:null,steers:new Map(),usedImageGenerator:false,startedAt:Date.now()-1000,done};
     const prompt=[{type:'text',text}];
     if (this.isolated && dataBlock) prompt.push({type:'text',text:dataBlock});
     if (this.isolated && Array.isArray(mediaBlocks) && mediaBlocks.length) {
@@ -834,7 +864,8 @@ class Connection {
         ? '任务已中断。' : '回复未完成，请在本机确认任务状态。');
       flushFeedback(turn);
       if (!turn.text.trim()) throw issueError(turn.issue || 'agy_empty_reply');
-      return {threadId:sessionId,text:turn.text.trim()};
+      return {threadId:sessionId,text:turn.text.trim(),
+        ...(turn.usedImageGenerator?{usedImageGenerator:true,startedAt:turn.startedAt}:{})};
     } catch (e) {
       clearAnswer(turn);
       throw e;
@@ -874,19 +905,93 @@ class Connection {
 
 // The protected transport can only use a child that has already been launched
 // inside the OS sandbox. It cannot load, search or fork any local CLI session.
-export async function isolatedConversation(child,cwd,signal,action){
+export async function isolatedConversation(child,cwd,signal,action,options={}){
   if(!child)throw error('成员隔离环境不可用。');
-  const rpc=new Connection(null,cwd,child);
+  const rpc=new Connection(null,cwd,child,options);
   const abort=()=>rpc.cancel();
   signal.addEventListener('abort',abort,{once:true});
   try{
     signal.throwIfAborted();
     await rpc.init();
-    return await action(async(text,hints,dataBlock,mediaBlocks)=>(await rpc.prompt({text,hints,dataBlock,mediaBlocks,wechat:true})).text);
+    return await action(async(text,hints,dataBlock,mediaBlocks)=>(await rpc.prompt({
+      text,hints,dataBlock,mediaBlocks,wechat:true,onStage:options.onTool,
+    })).text);
   }finally{
     signal.removeEventListener('abort',abort);
     await rpc.close();
   }
+}
+
+const genImageExts=new Set(['.png','.jpg','.jpeg','.webp','.gif']);
+const maxGenImageBytes=30*1024*1024;
+const escRegex=s=>s.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+
+function savePrimaryImage(cwd,rawName,ext,data){
+  const rawStem=basename(rawName,extname(rawName)).replace(/[^A-Za-z0-9._\u4e00-\u9fff-]/g,'_').replace(/^[._-]+/,'').slice(0,80);
+  const stem=rawStem||'generated-image';
+  for(let attempt=0;attempt<20;attempt++){
+    const suffix=attempt===0?'':(attempt<10?'-'+(attempt+1):'-'+randomBytes(3).toString('hex'));
+    const name=stem+suffix+ext;
+    try{
+      writeFileSync(join(cwd,name),data,{flag:'wx',mode:0o600});
+      return name;
+    }catch(e){
+      if(e.code!=='EEXIST')throw e;
+    }
+  }
+  const fallback='generated-'+randomBytes(4).toString('hex')+ext;
+  writeFileSync(join(cwd,fallback),data,{flag:'wx',mode:0o600});
+  return fallback;
+}
+
+// Harvest images freshly written by Antigravity's image-generator under ~/.gemini/*/brain
+// into the active workspace so both Feishu and WeChat can send them directly without
+// exposing hidden .gemini paths.
+export function harvestPrimaryImages({cwd,since,text,home=process.env.HOME||homedir()}){
+  const roots=[join(home,'.gemini','antigravity-cli','brain'),join(home,'.gemini','antigravity','brain')];
+  const candidates=[];
+  let visited=0;
+  function scan(dir,depth){
+    if(depth>4||visited>=400)return;
+    let names;
+    try{names=readdirSync(dir);}catch{return;}
+    for(const name of names){
+      if(++visited>400)return;
+      const full=join(dir,name);
+      let st;
+      try{st=lstatSync(full);}catch{continue;}
+      if(st.isSymbolicLink())continue;
+      if(st.isDirectory()){
+        // Skip unrelated older conversation directories at depth 0.
+        if(depth===0 && st.mtimeMs<since-60000)continue;
+        scan(full,depth+1);
+        continue;
+      }
+      if(!st.isFile()||st.nlink!==1||st.size<=0||st.size>maxGenImageBytes||st.mtimeMs<since)continue;
+      const ext=extname(name).toLowerCase();
+      if(!genImageExts.has(ext))continue;
+      let data;
+      try{data=readFileSync(full);}catch{continue;}
+      const detected=imageExtension(data);
+      if(!detected||detected!==(ext==='.jpeg'?'.jpg':ext))continue;
+      candidates.push({srcPath:full,name,ext:detected,data,mtimeMs:st.mtimeMs});
+    }
+  }
+  for(const root of roots)scan(root,0);
+  candidates.sort((a,b)=>a.mtimeMs-b.mtimeMs);
+  const picked=candidates.slice(-5), saved=[];
+  for(const item of picked){
+    const destName=savePrimaryImage(cwd,item.name,item.ext,item.data);
+    saved.push({srcPath:item.srcPath,name:destName});
+  }
+  let clean=String(text??'');
+  for(const {srcPath,name} of saved){
+    const esc=escRegex(srcPath);
+    clean=clean.replace(new RegExp('\\[[^\\]\\r\\n]*\\]\\(file://'+esc+'\\)','g'),name);
+    clean=clean.replaceAll('file://'+srcPath,name);
+    clean=clean.replaceAll(srcPath,name);
+  }
+  return {text:clean,generatedFiles:saved.map(x=>x.name)};
 }
 
 function dirIdentity(dir) {
@@ -1081,6 +1186,11 @@ export class Antigravity {
           }
         });
       keep=this.#parkWarm(rpc,realCwd,dirId,result.threadId,preferAuto);
+      if (result.usedImageGenerator) {
+        const harvested=harvestPrimaryImages({cwd:realCwd,since:result.startedAt,text:result.text});
+        return {threadId:result.threadId,text:harvested.text,
+          ...(harvested.generatedFiles.length?{generatedFiles:harvested.generatedFiles}:{})};
+      }
       return result;
     } catch (e) {
       if (activeSignal.aborted && activeSignal.reason?.name!=='TimeoutError')

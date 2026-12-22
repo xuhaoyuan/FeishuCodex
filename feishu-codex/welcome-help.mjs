@@ -2,10 +2,10 @@ import {shortcuts} from './lark-chat.mjs';
 
 // Never interpolate a workspace, account, thread, file or message into the
 // introduction. The transport decides when a new binding can receive it.
-function inputs({channel,engine,inbox,protectedMember}){
+function inputs({channel,engine,inbox}){
   if(channel==='wechat')return engine==='codex'
     ?'可以发文字、语音、截图或文件。'
-    :protectedMember?'可以发文字或微信已转写的语音，保护模式不接收附件。':'可以发文字、语音、截图、PDF 或纯文本附件。';
+    :'可以发文字、语音、截图、PDF 或纯文本附件。';
   return !inbox?'请发文字提问。':engine==='codex'?'可以发文字、截图或文件。':'可以发文字、截图、PDF 或纯文本附件。';
 }
 
@@ -83,13 +83,15 @@ export function helpText(route){
       agy&&!protectedMember&&'/分支　从当前对话另开分支，需本机版本支持',
       agy&&!protectedMember&&'这里的会话不包含 Antigravity 桌面版和编辑器中的聊天。'),
     section('【文件与审批】',
-      agy&&!protectedMember&&inbox&&'可发 UTF-8 文本（txt、md、csv、json、log，合计最多 64 KiB）、截图（单张最多 4 MiB）、PDF（最多 8 MiB）'+(wechat?'或语音':'')+'给我临时分析，不调用电脑工具，追问请重新附文件。',
-      '直接说「把报告发给我」，也可发 /文件 报告.pdf。每轮最多 5 个，单个最多 30 MB，发送前逐个确认。',
+      agy&&inbox&&'可发 UTF-8 文本（txt、md、csv、json、log，合计最多 64 KiB）、截图（单张最多 4 MiB）、PDF（最多 8 MiB）'+(wechat?'或语音':'')+(protectedMember?'给我处理。':'给我临时分析，不调用电脑工具，追问请重新附文件。'),
+      agy
+        ?'直接说「把报告发给我」或「画一张图发给我」，合规的文件和图片会直接发给你（每轮最多 5 个，单个最多 30 MB），无需手动输入 /文件 或确认。'
+        :'直接说「把报告发给我」，也可发 /文件 报告.pdf。每轮最多 5 个，单个最多 30 MB，发送前逐个确认。',
       protectedMember?'取回文件只能用当前工作区的相对路径。':'可以请我在桌面、下载或文稿中查找文件。工作区外使用完整路径，如 ~/Downloads/report.pdf。',
       !protectedMember&&!agy&&'标为「仅本轮允许」的读取授权，本轮可多次读取列出的文件或目录。',
       wechat?'支持日志、图片、文档和构建包等。':'支持日志、图片、PDF、Office 文档、MP4 和构建包等。',
       inbox&&'/清理附件　清除本机临时附件和引用缓存，保留项目文件',
-      protectedMember?'成员可在当前目录读写、删除文件。任务命令不能联网或越过目录，只有 Mac 管理者能更改权限。':
+      protectedMember?'成员可在当前目录读写、删除文件。'+(agy?'支持联网搜索和生成图片，':'')+'任务命令不能联网或越过目录，只有 Mac 管理者能更改权限。':
         agy?'普通编辑可能直接执行，请先核对工作区。':'按需审批。允许范围内可直接执行命令、修改或删除工作区文件。',
       (wechat||agy)&&reviewStore&&!protectedMember&&('/自动审批　查看设置，加「开启」或「关闭」可切换。'+
         (agy?'默认优先使用 Auto，仍可能需要确认。':'仅对本账号的当前智能体生效。')),

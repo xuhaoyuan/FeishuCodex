@@ -40,7 +40,7 @@ struct EnginePicker: View {
 extension Engine {
     var memberHint: String {
         let login = "共用这台 Mac 的 " + title + " 登录和额度。"
-        return login + (self == .antigravity ? "支持文字和语音转写，受保护成员不接收附件。" : "")
+        return login + (self == .antigravity ? "支持联网搜索、生图，以及文字、语音、截图、PDF 和纯文本附件。" : "")
     }
 }
 

@@ -36,7 +36,7 @@ async function harness(t,{groupMs=500,engine='codex',member}={}){
   const agent={
     run(args){
       const {promise,resolve,reject}=Promise.withResolvers();
-      tasks.push({...args,finish:(text='完成')=>resolve(engine==='antigravity'&&args.attachments?.length
+      tasks.push({...args,finish:(text='完成')=>resolve(engine==='antigravity'&&args.attachments?.length&&(!member||member.access==='owner')
         ?{ephemeral:true,text}:{threadId:args.threadId||'local-thread',text})});
       args.signal.addEventListener('abort',()=>reject(args.signal.reason),{once:true});
       return promise;
@@ -159,18 +159,33 @@ test('WeChat owner and explicitly elevated member receive up to 64 KiB of UTF-8 
   }
 });
 
-test('protected WeChat members still cannot download attachments for Antigravity',async t=>{
+test('protected WeChat members can send verified text and image attachments to Antigravity while blocking unsupported files',async t=>{
   const engine='antigravity';
   for(const access of ['private','shared']){
-    const h=await harness(t,{engine,member:{access,engine,since:1,scope:'test',check(){}}});
-    await h.page([h.file('notes.txt',Buffer.from('data')),text('总结')],image('one'),{type:3,voice_item:{}});
+    const h=await harness(t,{engine,groupMs:10,member:{access,engine,since:1,scope:'test',check(){}}});
+    await h.page([h.file('notes.txt',Buffer.from('data')),text('总结')]);
     await h.settled();
-    assert.equal(h.tasks.length+h.downloads.length,0);
-    assert.equal(h.answers.length,3);
+    assert.equal(h.tasks.length,1);
+    assert.deepEqual(h.tasks[0].attachments.map(a=>a.kind),['text']);
+    assert.equal(h.tasks[0].attachmentBase,undefined);
+    h.tasks[0].finish('文本已处理');
+    await h.settled();
+    await h.page(image('one'));
+    await h.settled();
+    assert.equal(h.tasks.length,2);
+    assert.deepEqual(h.tasks[1].attachments.map(a=>a.kind),['image']);
+    assert.equal(h.tasks[1].attachmentBase,undefined);
+    h.tasks[1].finish('图片已处理');
+    await h.settled();
+    assert.equal(h.downloads.length,2);
+    await h.page([h.file('archive.zip',Buffer.from('PK\x03\x04')),text('zip')]);
+    await h.settled();
+    assert.equal(h.tasks.length,2);
+    assert.equal(h.downloads.length,2);
     await h.page(voice('已转写成文字'));
     await h.settled();
-    assert.match(h.tasks[0].text,/已转写成文字/);
-    assert.equal(h.tasks[0].attachmentBase,undefined);
+    assert.match(h.tasks[2].text,/已转写成文字/);
+    assert.equal(h.tasks[2].attachmentBase,undefined);
     await h.finish();
   }
 });

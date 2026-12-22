@@ -6,7 +6,7 @@ import {copyFileSync,existsSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {isolatedConversation,Antigravity} from './antigravity.mjs';
-import {broker,protectedLaunch} from './member-antigravity.mjs';
+import {broker,harvestGeneratedImages,protectedLaunch} from './member-antigravity.mjs';
 import {MemberAgent,memberPolicy} from './member.mjs';
 import {bindAgent} from './main.mjs';
 
@@ -32,7 +32,7 @@ test('both member grants bind a protected adapter, only an explicit owner gets n
     assert.equal(member.engine,'antigravity');
     if(mode!=='owner'){
       assert.equal(agent.fork,undefined);
-      await assert.rejects(agent.run({cwd,text:'test',attachments:[{}]}),/语音转写/);
+      await assert.rejects(agent.run({cwd,text:'test',attachments:[{}]}),/经过验证.*附件/);
       await assert.rejects(agent.run({cwd,text:'test'}),/成员工作区保护/);
       assert.deepEqual(await agent.list(cwd),[]);
     }
@@ -173,4 +173,91 @@ test('the isolated ACP peer accepts text, blocks tools, permission requests, cli
     if(mode==='ok')assert.equal(await run,'only text');
     else await assert.rejects(run,/禁止调用原生工具|权限模式变化/,mode);
   }
+});
+
+async function cloudPeer(scenario){
+  const {createInterface}=await import('node:readline');
+  function send(msg){console.log(JSON.stringify({jsonrpc:'2.0',...msg}))}
+  for await(const line of createInterface({input:process.stdin})){
+    const {id,method}=JSON.parse(line);
+    if(method==='initialize')send({id,result:{protocolVersion:1}});
+    else if(method==='session/new')send({id,result:{sessionId:'iso',modes:{currentModeId:'default'}}});
+    else if(method==='session/set_mode')send({id,result:{}});
+    else if(method==='session/prompt'){
+      const u=update=>send({method:'session/update',params:{sessionId:'iso',update}});
+      if(scenario==='allowed'){
+        u({sessionUpdate:'tool_call',toolCallId:'sw1',name:'search_web',kind:'search',status:'in_progress',args:{query:'stock'}});
+        u({sessionUpdate:'tool_call_update',toolCallId:'sw1',status:'completed'});
+        u({sessionUpdate:'tool_call',toolCallId:'ig1',name:'invoke_subagent',kind:'other',status:'in_progress',
+          args:{TypeName:'image-generator',Role:'Artist',Prompt:'cat'}});
+        u({sessionUpdate:'tool_call_update',toolCallId:'ig1',status:'completed'});
+        u({sessionUpdate:'tool_call',toolCallId:'sm1',name:'send_message',kind:'other',status:'in_progress',
+          args:{Recipient:'conv-1',Message:'retry'}});
+        u({sessionUpdate:'tool_call_update',toolCallId:'sm1',status:'completed'});
+      }else if(scenario==='search_only'){
+        u({sessionUpdate:'tool_call',toolCallId:'sw1',name:'search_web',kind:'search',status:'in_progress',args:{query:'stock'}});
+      }else if(scenario==='read_file'){
+        u({sessionUpdate:'tool_call',toolCallId:'rf1',name:'read_file',kind:'read',status:'in_progress',args:{Path:'/etc/passwd'}});
+      }else if(scenario==='run_command'){
+        u({sessionUpdate:'tool_call',toolCallId:'rc1',name:'run_command',kind:'execute',status:'in_progress',args:{CommandLine:'ls'}});
+      }else if(scenario==='browser_subagent'){
+        u({sessionUpdate:'tool_call',toolCallId:'br1',name:'invoke_subagent',kind:'other',status:'in_progress',args:{TypeName:'browser',Role:'Web',Prompt:'open'}});
+      }else if(scenario==='branch_image'){
+        u({sessionUpdate:'tool_call',toolCallId:'bi1',name:'invoke_subagent',kind:'other',status:'in_progress',
+          args:{TypeName:'image-generator',Workspace:'branch',Role:'Artist',Prompt:'cat'}});
+      }else if(scenario==='uninvited_send_message'){
+        u({sessionUpdate:'tool_call',toolCallId:'sm0',name:'send_message',kind:'other',status:'in_progress',args:{Recipient:'x',Message:'hi'}});
+      }else if(scenario==='permission'){
+        send({id:'p1',method:'session/request_permission',params:{sessionId:'iso'}});
+      }
+      u({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'cloud ok'}});
+      send({id,result:{stopReason:'end_turn'}});
+    }else if(method==='session/cancel')return;
+    else process.exit(8);
+  }
+}
+
+test('protected member cloud whitelist permits only search_web and image-generator, keeping all local/host tools blocked',async t=>{
+  const {cwd}=fixture(t);
+  const runScenario=(scenario,opts)=>{
+    const child=spawn(process.execPath,['--input-type=module','-e','await ('+cloudPeer.toString()+')('+JSON.stringify(scenario)+')'],
+      {cwd,stdio:['pipe','pipe','ignore']});
+    return isolatedConversation(child,cwd,AbortSignal.timeout(6000),ask=>ask('hello'),opts);
+  };
+  // Attachment analysis (cloudTools=false) must STILL block search_web.
+  await assert.rejects(runScenario('search_only'),/禁止调用原生工具/);
+  // Protected member (cloudTools=true) allows search_web + image-generator + follow-up send_message.
+  const stages=[];
+  assert.equal(await runScenario('allowed',{cloudTools:true,onTool:e=>stages.push(e)}),'cloud ok');
+  assert.ok(stages.some(e=>e.name==='搜索网络'&&e.phase==='start'));
+  assert.ok(stages.some(e=>e.name==='生成图片'&&e.phase==='start'));
+  // Every host/local/unapproved tool or permission request remains blocked even with cloudTools=true.
+  for(const blocked of ['read_file','run_command','browser_subagent','branch_image','uninvited_send_message','permission']){
+    await assert.rejects(runScenario(blocked,{cloudTools:true}),/禁止调用原生工具/,blocked);
+  }
+});
+
+test('harvestGeneratedImages validates image bytes, rejects symlinks/fakes, preserves existing files and scrubs scratch paths',t=>{
+  const f=fixture(t);
+  const scratch=join(f.root,'agy-scratch'), brain=join(scratch,'gemini','antigravity-cli','brain','conv-1');
+  mkdirSync(brain,{recursive:true,mode:0o700});
+  const png=Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489','hex');
+  const jpg=Buffer.from('ffd8ffe000104a46494600010100000100010000ffd9','hex');
+  const validPng=join(brain,'cat.png'), validJpg=join(brain,'star.jpeg');
+  writeFileSync(validPng,png);
+  writeFileSync(validJpg,jpg);
+  writeFileSync(join(brain,'fake.png'),'not a png');
+  writeFileSync(join(f.other,'secret.png'),png);
+  symlinkSync(join(f.other,'secret.png'),join(brain,'link.png'));
+  writeFileSync(join(f.cwd,'cat.png'),'existing user file');
+  const raw='画好了：[cat.png](file://'+validPng+') 和 '+validJpg+'（临时目录 '+scratch+'/extra）';
+  const result=harvestGeneratedImages({root:scratch,cwd:f.cwd,policy:f.policy,text:raw});
+  assert.deepEqual(result.generatedFiles,['cat-2.png','star.jpg']);
+  assert.equal(readFileSync(join(f.cwd,'cat.png'),'utf8'),'existing user file');
+  assert.deepEqual(readFileSync(join(f.cwd,'cat-2.png')),png);
+  assert.deepEqual(readFileSync(join(f.cwd,'star.jpg')),jpg);
+  assert.ok(!existsSync(join(f.cwd,'fake.png'))&&!existsSync(join(f.cwd,'link.png')));
+  assert.doesNotMatch(result.text,new RegExp(scratch.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')));
+  assert.match(result.text,/cat-2\.png/);
+  assert.match(result.text,/star\.jpg/);
 });
