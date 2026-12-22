@@ -78,23 +78,20 @@ async function setup(t){
 
 for(const [name,data,image] of [['log 说明.log',Buffer.from('测试日志'),false],['screen.png',png,true],
   ['test-release.apk',Buffer.from('PK\x03\x04demo'),false]]){
-  test('approved outbound '+name+' uses the original reply context and uploads the selected bytes once',async t=>{
+  test('direct outbound '+name+' uses the original reply context and uploads the selected bytes once',async t=>{
     const h=await setup(t);
     mkdirSync(join(h.cwd,'build'));
     writeFileSync(join(h.cwd,'build',name),data);
     await h.send('/文件 build/'+name);
-    await until(()=>h.bridge.pending?.delivered);
-    assert.match(h.messages[0].item_list[0].text_item.text,/文件发送审批/);
-    assert.equal(h.uploads.length,0);
-    await h.send('批准','1001');
+    assert.ok(!h.bridge.pending);
     await h.bridge.job;
     assert.equal(h.api.length,1);
     assert.equal(h.api[0].media_type,image?1:3);
     assert.equal(h.api[0].to_user_id,'me@im.wechat');
     assert.equal(h.uploads.length,1);
     assert.equal(h.uploads[0].headers.Authorization,undefined);
-    assert.equal(h.messages.length,2);
-    const m=h.messages[1],item=m.item_list[0];
+    assert.equal(h.messages.length,1);
+    const m=h.messages[0],item=m.item_list[0];
     assert.equal(item.type,image?2:4);
     assert.equal(m.context_token,'context1');
     assert.equal(m.to_user_id,'me@im.wechat');
@@ -119,15 +116,13 @@ test('paths outside project, hidden files, symlinks and hardlinks never produce 
   }
   assert.equal(h.api.length,0);
 });
-test('denial, file change and likely secrets prevent uploads before any ticket request',async t=>{
+test('likely secrets and approval codes prevent uploads before any ticket request',async t=>{
   const h=await setup(t);
   const file=join(h.cwd,'test.log');
-  for(const text of ['deny','change','auth_token=private','{"sessionid": "test"}','批准 01234567']){
+  for(const text of ['auth_token=private','{"sessionid": "test"}','批准 01234567']){
     writeFileSync(file,text);
     await h.send('/文件 test.log');
-    await until(()=>h.bridge.pending?.delivered);
-    if(text==='change')writeFileSync(file,'changed bytes');
-    await h.send((text==='deny'?'拒绝 ':'批准 ')+h.bridge.pending.code);
+    assert.ok(!h.bridge.pending);
     await h.bridge.job;
     assert.equal(h.api.length,0);
     assert.equal(h.bridge.activity,'idle');

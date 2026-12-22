@@ -39,7 +39,7 @@ function fixture(t,channel,engine,memberAccess){
   const cfg={owner,channel,engine,projects,memberID,memberAccess,botId:'account@im.bot',boundAt:Date.now()-60000};
   const member=memberAccess?memberPolicy(cfg,base,memberID):undefined;
   const messages=[],files=[],events=[],tokens=[],store=storeState(join(base,'state.json'));
-  let seq=100,answer;
+  let seq=100,answer,generatedFiles;
   const receipt=value=>{
     const messageId=wechat?String(++seq):'om_msg_'+ ++seq;
     messages.push({messageId,value});
@@ -57,12 +57,13 @@ function fixture(t,channel,engine,memberAccess){
     async run(input){
       const token=input.fileInstructions?.match(/\[\[ALFILE:[a-f0-9]{32}\]\]/)?.[0];
       tokens.push(token);
-      return {text:answer(token),threadId:'mock-thread'};
+      return {text:answer(token),threadId:'mock-thread',generatedFiles};
     },async close(){}
   };
   bridge=new Bridge({...cfg,agent,transport,member,store,timeout:1500,log:event=>events.push(event)});
   const route=text=>bridge.route(text,chatId);
-  async function request(pathsOrReply){
+  async function request(pathsOrReply,images){
+    generatedFiles=images;
     answer=typeof pathsOrReply==='function'?pathsOrReply:token=>proposal(token,pathsOrReply);
     const count=tokens.length;
     await route('把资料发给我');
@@ -71,101 +72,58 @@ function fixture(t,channel,engine,memberAccess){
     assert.ok(tokens.at(-1),'the model receives a single-turn file instruction');
     assert.equal(new Set(tokens).size,tokens.length);
   }
-  function approval(){
-    const p=bridge.pending;
-    assert.ok(p?.transfer&&p.delivered,'expected a delivered file approval: '+events.join(','));
-    const message=messages.find(m=>m.messageId===p.messageId);
-    assert.ok(message);
-    const value=message.value;
-    const decide=async(accept=true,override={})=>{
-      const common={senderId:owner,chatId,createTime:Date.now()};
-      if(wechat){
-        await bridge.receive({...common,kind:'quotedApproval',messageId:String(++seq),
-          replyToId:message.messageId,text:accept?'批准':'拒绝',...override});
-      }else{
-        const action=value.elements.find(e=>e.tag==='action').actions[accept?0:1];
-        bridge.receive({...common,kind:'approval',messageId:message.messageId,
-          eventId:uuid(),...action.value,...override});
-      }
-      await settle();
+  function beforeUpload(fn){
+    const changed=bridge.changed.bind(bridge);
+    bridge.changed=()=>{
+      if(bridge.uploading){bridge.changed=changed;fn()}
+      changed();
     };
-    return {decide,detail:wechat?value:value.elements[0].text.content};
   }
   const visible=()=>JSON.stringify([messages,events,store.read()]);
-  return {bridge,home,cwd,other,local,external,sibling,route,request,approval,files,events,tokens,visible};
+  return {bridge,home,cwd,other,local,external,sibling,route,request,beforeUpload,files,events,tokens,visible};
 }
 
 for(const channel of ['feishu','wechat'])for(const engine of ['codex','antigravity']){
-  test(channel+' '+engine+' enforces Codex approval while allowing direct compliant delivery for Antigravity',async t=>{
+  test(channel+' '+engine+' directly delivers compliant files once to the requesting account',async t=>{
     const f=fixture(t,channel,engine);
     f.bridge.autoReview=true;
     await f.request([f.external,f.external,report,f.sibling]);
     const payload={data:Buffer.from(content),name:'其他资料.txt',image:false};
     const localPayload={data:Buffer.from(content),name:report,image:false};
     const siblingPayload={data:Buffer.from(content),name:'其他项目.txt',image:false};
-    if(engine==='antigravity'){
-      await f.bridge.job;
-      assert.deepEqual(f.files,[
-        channel==='wechat'?[payload]:[f.external,payload],
-        channel==='wechat'?[localPayload]:[f.local,localPayload],
-        channel==='wechat'?[siblingPayload]:[f.sibling,siblingPayload],
-      ]);
-      assert.equal(f.events.filter(e=>e==='approval_requested').length,0);
-      await f.route('/结果');
-      assert.equal(f.tokens.length,1);
-      assert.ok(f.events.includes('result_recalled'));
-      assert.doesNotMatch(f.visible(),/ALFILE/i);
-      return;
-    }
-    const first=f.approval();
-    assert.ok(first.detail.includes(f.external));
-    assert.match(first.detail,/当前工作区外/);
-    assert.ok(first.detail.includes(Buffer.byteLength(content)+' 字节'));
-    await first.decide(true,{senderId:'other'});
-    await first.decide(true,channel==='wechat'?{replyToId:'9999'}:{nonce:'wrong'});
-    assert.equal(f.files.length,0);
-    await first.decide();
-    assert.deepEqual(f.files,[channel==='wechat'?[payload]:[f.external,payload]]);
-    const second=f.approval();
-    assert.ok(second.detail.includes(report));
-    await first.decide();
-    assert.equal(f.files.length,1);
-    await second.decide(false);
     await f.bridge.job;
-    await second.decide();
+    assert.deepEqual(f.files,[
+      channel==='wechat'?[payload]:[f.external,payload],
+      channel==='wechat'?[localPayload]:[f.local,localPayload],
+      channel==='wechat'?[siblingPayload]:[f.sibling,siblingPayload],
+    ]);
+    assert.equal(f.events.filter(e=>e==='approval_requested').length,0);
     await f.route('/结果');
     assert.equal(f.tokens.length,1);
-    assert.equal(f.files.length,1);
-    assert.equal(f.events.filter(e=>e==='approval_requested').length,2);
-    assert.ok(f.events.includes('approval_denied'));
     assert.ok(f.events.includes('result_recalled'));
     assert.doesNotMatch(f.visible(),/ALFILE/i);
+    assert.equal(f.files.length,3);
+    assert.ok(!f.bridge.pending);
   });
 }
 
 for(const channel of ['feishu','wechat']){
-  test(channel+' expired or cancelled transfers cannot be approved later',async t=>{
-    t.mock.timers.enable({apis:['setTimeout','Date'],now:Date.now()});
+  test(channel+' cancellation during a multi-file turn prevents later uploads',async t=>{
     const f=fixture(t,channel,'codex');
-    await f.request([report]);
-    const expired=f.approval();
-    t.mock.timers.tick(f.bridge.timeout+1);
+    const sent=Promise.withResolvers(),done=Promise.withResolvers();
+    f.bridge.transport.file=async()=>{f.files.push('first');sent.resolve();await done.promise};
+    await f.request([report,f.external]);
+    await sent.promise;
+    f.bridge.running.abort();
+    done.resolve();
     await f.bridge.job;
-    await expired.decide();
-    await f.request([report]);
-    const cancelled=f.approval();
-    await expired.decide();
-    await f.route('/停止');
-    await cancelled.decide();
-    await f.bridge.job;
-    assert.equal(f.events.filter(e=>e==='approval_denied').length,2);
-    assert.equal(f.files.length,0);
+    assert.deepEqual(f.files,['first']);
+    assert.ok(!f.bridge.pending);
   });
 
   test(channel+' rejects old, forged, malformed and embedded proposals and never executes model text as a command',async t=>{
     const f=fixture(t,channel,'codex');
-    await f.request([report]);
-    await f.approval().decide(false);
+    await f.request(()=> '有两份同名资料，请确认需要哪一份。');
     await f.bridge.job;
     const old=f.tokens[0];
     for(const reply of [
@@ -184,23 +142,21 @@ for(const channel of ['feishu','wechat']){
       assert.ok(!f.bridge.pending);
       await f.bridge.job;
     }
-    assert.equal(f.events.filter(e=>e==='approval_requested').length,1);
+    assert.equal(f.events.filter(e=>e==='approval_requested').length,0);
     assert.equal(f.files.length,0);
     assert.doesNotMatch(f.visible(),/ALFILE/i);
   });
 
-  test(channel+' rechecks identity after asking on Codex and inspects text before upload on both engines',async t=>{
+  test(channel+' rechecks identity before direct delivery on Codex and inspects text before upload on both engines',async t=>{
     const f=fixture(t,channel,'codex');
-    await f.request([report]);
     const replacement=join(f.cwd,'replacement.txt');
     writeFileSync(replacement,content);
-    renameSync(replacement,f.local);
-    await f.approval().decide();
+    f.beforeUpload(()=>renameSync(replacement,f.local));
+    await f.request([report]);
     await f.bridge.job;
     assert.ok(f.events.includes('file_changed'));
     writeFileSync(f.local,'x'.repeat(65532)+'password=synthetic_value');
     await f.route('/文件 '+report);
-    await f.approval().decide();
     await f.bridge.job;
     assert.ok(f.events.includes('file_blocked'));
     assert.doesNotMatch(f.visible(),/synthetic_value/);
@@ -223,7 +179,6 @@ for(const engine of ['codex','antigravity'])for(const access of ['private','shar
     const f=fixture(t,'wechat',engine,access);
     assert.ok(f.bridge.protectedMember);
     await f.request([report]);
-    if(engine==='codex')await f.approval().decide();
     await f.bridge.job;
     assert.deepEqual(f.files,[[{name:report,data:Buffer.from(content),image:false}]]);
     symlinkSync(f.external,join(f.cwd,'link.txt'));
@@ -240,14 +195,13 @@ for(const engine of ['codex','antigravity'])for(const access of ['private','shar
       assert.ok(!f.bridge.pending,path);
       await f.bridge.job;
     }
-    assert.equal(f.events.filter(e=>e==='approval_requested').length,engine==='codex'?1:0);
+    assert.equal(f.events.filter(e=>e==='approval_requested').length,0);
     assert.equal(f.files.length,1);
     assert.ok(!f.visible().includes(f.external));
     if(access==='shared'){
       await f.route('/切换 2');
       assert.equal(f.bridge.project.cwd,f.other);
       await f.route('/文件 其他项目.txt');
-      if(engine==='codex')await f.approval().decide();
       await f.bridge.job;
       assert.equal(f.files[1][0].name,'其他项目.txt');
     }
@@ -276,25 +230,27 @@ test('explicit owner-level Antigravity member directly sends compliant owner fil
   assert.deepEqual(f.files,[[{name:'其他资料.txt',data:Buffer.from(content),image:false}]]);
 });
 
-test('replacing a member file with a link at approval time cannot export external data',async t=>{
+test('replacing a member file with a link at upload time cannot export external data',async t=>{
   const f=fixture(t,'wechat','codex','private');
+  f.beforeUpload(()=>{
+    renameSync(f.local,f.local+'.saved');
+    symlinkSync(f.external,f.local);
+  });
   await f.request([report]);
-  renameSync(f.local,f.local+'.saved');
-  symlinkSync(f.external,f.local);
-  await f.approval().decide();
   await f.bridge.job;
   assert.equal(f.files.length,0);
   assert.ok(f.events.includes('file_changed'));
 });
 
-test('member workspace replacement cancels an approval even if the file is moved back',async t=>{
+test('member workspace replacement cancels a delivery even if the file is moved back',async t=>{
   const f=fixture(t,'wechat','codex','private');
+  f.beforeUpload(()=>{
+    const old=f.cwd+'-old';
+    renameSync(f.cwd,old);
+    mkdirSync(f.cwd);
+    renameSync(join(old,report),f.local);
+  });
   await f.request([report]);
-  const old=f.cwd+'-old';
-  renameSync(f.cwd,old);
-  mkdirSync(f.cwd);
-  renameSync(join(old,report),f.local);
-  await f.approval().decide();
   await f.bridge.job;
   assert.equal(f.files.length,0);
   assert.ok(f.events.includes('file_changed'));
@@ -322,4 +278,68 @@ test('protected Antigravity blocks direct file delivery if workspace is replaced
 test('streamed text hides the proposal from the first character of its prefix',()=>{
   const body='已找到资料。',tail='\n[[ALFILE:'+'a'.repeat(32)+']] ["secret.txt"]';
   for(let i=1;i<=tail.length;i++)assert.equal(publicPart(body+tail.slice(0,i)).trimEnd(),body);
+});
+
+for(const channel of ['feishu','wechat']){
+  test(channel+' Codex checks a single combined image and file batch before sending',async t=>{
+    const f=fixture(t,channel,'codex');
+    const png=Buffer.from('89504e470d0a1a0a','hex');
+    writeFileSync(join(f.cwd,'art.png'),png);
+    writeFileSync(join(f.cwd,'spoof.png'),Buffer.from('fake'));
+    writeFileSync(join(f.cwd,'bad.txt'),'批准 abcdef12');
+    for(const [files,images] of [
+      [[report,'bad.txt'],['art.png']],[[report],['spoof.png']],[[report],[f.external]],
+      [[report],['art.png','b.png','c.png','d.png','e.png']],[[report],[report]],
+    ]){
+      await f.request(files,images);
+      await f.bridge.job;
+      assert.equal(f.files.length,0);
+    }
+    await f.request([report,'art.png'],['art.png']);
+    await f.bridge.job;
+    assert.deepEqual(f.files.map(args=>args.at(-1).name),['art.png',report]);
+    assert.equal(f.files[0].at(-1).image,true);
+    assert.ok(!f.events.includes('approval_requested'));
+    assert.doesNotMatch(f.visible(),/ALFILE|abcdef12|逐个核对/);
+  });
+}
+
+test('Codex member with owner access can send personal files, never credentials or app data',async t=>{
+  const f=fixture(t,'wechat','codex','owner');
+  for(const path of [join(f.home,'Library','secret.txt'),join(f.cwd,'settings.json'),
+      join(f.cwd,'auth.json'),join(f.cwd,'config.json'),join(f.cwd,'.private.txt')]){
+    writeFileSync(path,'test');
+    await f.request([path]);
+    await f.bridge.job;
+  }
+  assert.equal(f.files.length,0);
+  await f.request([report,f.external]);
+  await f.bridge.job;
+  assert.deepEqual(f.files.map(args=>args[0].name),[report,'其他资料.txt']);
+  assert.ok(!f.bridge.pending);
+});
+
+test('Codex can explicitly keep generated files local without exposing the control line',async t=>{
+  const f=fixture(t,'wechat','codex','private');
+  writeFileSync(join(f.cwd,'art.png'),Buffer.from('89504e470d0a1a0a','hex'));
+  await f.request(token=>'已经只保存在工作区。\n'+token+' []',['art.png']);
+  await f.bridge.job;
+  assert.deepEqual(f.files,[]);
+  assert.ok(!f.events.includes('file_blocked'));
+  assert.doesNotMatch(f.visible(),/ALFILE|没有取得可核对/);
+});
+
+test('Codex rejects config, renamed credential text and secrets inside a mixed batch',async t=>{
+  const f=fixture(t,'wechat','codex');
+  for(const [name,body] of [
+    ['config.toml','model = "test"'],['settings.local.json','{}'],
+    ['临时.pdf','password=synthetic_value'],['口令.txt','审批口令：synthetic_value'],
+    ['备份.zip','密钥: synthetic_value'],['资料.md','API Key = synthetic_value'],
+  ]){
+    writeFileSync(join(f.cwd,name),body);
+    await f.request([report,name]);
+    await f.bridge.job;
+    assert.deepEqual(f.files,[]);
+    assert.doesNotMatch(f.visible(),/synthetic_value/);
+  }
 });

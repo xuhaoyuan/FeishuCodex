@@ -1,7 +1,8 @@
 import {randomUUID} from 'node:crypto';
 import {setTimeout as wait} from 'node:timers/promises';
 
-const names=new Set(['构建','测试','检查文件','运行命令','修改文件','查询资料','查看图片','整理上下文']);
+const names=new Set(['构建','测试','检查文件','运行命令','修改文件','查询资料','搜索网络','生成图片','查看图片','整理上下文']);
+export const isToolStage=name=>names.has(name);
 const statuses=new Set(['completed','failed','blocked','unknown']);
 
 // At most one visible step at a time. No general command, path or tool output
@@ -31,7 +32,7 @@ export function taskProgress(transport,log,{delay=12000,interval=8000}={}){
       if(pending?.id===id)finish(status);
       return;
     }
-    if(phase!=='start'||!names.has(name)||pending||Date.now()<next||count>=6)return;
+    if(phase!=='start'||!isToolStage(name)||pending||Date.now()<next||count>=6)return;
     const step=pending={id,info:{tool_name:name,tool_call_id:randomUUID()}};
     step.timer=setTimeout(()=>{
       if(pending!==step||closed||failed)return;

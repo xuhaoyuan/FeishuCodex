@@ -168,7 +168,7 @@ struct FeishuAccountPane: View {
                 }
                 if showGuide {
                     Divider()
-                    Text("在机器人私聊中发 /帮助 查看用法，发 /会话 选择历史对话。也可以直接说「把报告发给我」，核对文件后逐个批准发送。")
+                    Text("在机器人私聊中发 /帮助 查看用法，发 /会话 选择历史对话。也可以直接说「把报告发给我」，通过检查的文件会直接发到当前私聊。")
                     Text(m.activeEngine.connectionHint)
                     if m.activeEngine == .antigravity {
                         Text("默认优先使用 Auto 自动审批，发 /自动审批 关闭 可切回默认审批。支持 /额度 查看配额、/模型 切换模型，以及临时隔离分析纯文本、截图和 PDF（不调用电脑工具，追问请重新附文件）。")

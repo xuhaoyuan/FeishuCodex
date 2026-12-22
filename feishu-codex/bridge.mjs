@@ -1,7 +1,7 @@
 import {AsyncResource} from 'node:async_hooks';
 import {createHash,randomBytes} from 'node:crypto';
 import {lstatSync,realpathSync,readFileSync,statSync,writeFileSync,renameSync} from 'node:fs';
-import {fileIntent,publicPart,prepareDelivery,approvedBytes} from './delivery.mjs';
+import {fileIntent,publicPart,prepareDelivery,snapshotBytes,verifyDelivery} from './delivery.mjs';
 import {Inbox} from './inbox.mjs';
 import {taskProgress} from './progress.mjs';
 import {taskFeedback,wechatAssistant} from './feedback.mjs';
@@ -19,7 +19,7 @@ export const agentErrors=new Set([
   'agy_approval_undelivered','agy_permission_changed','agy_empty_reply',
   'agy_auth_required','agy_attachment_unavailable','file_blocked','file_changed'
 ]);
-const approvalLabels={command:'命令审批',edit:'文件修改审批',read:'文件读取审批',search:'文件搜索审批',transfer:'文件发送审批',demo:'模拟审批'};
+const approvalLabels={command:'命令审批',edit:'文件修改审批',read:'文件读取审批',search:'文件搜索审批',demo:'模拟审批'};
 const engineNames={codex:'Codex',antigravity:'Antigravity'};
 const channelNames={feishu:'飞书',wechat:'微信'};
 const reviewEvents={active:'review_active',manual:'review_manual',approved:'review_approved',
@@ -179,7 +179,7 @@ export class Bridge {
     if(wechat){
       this.progressOptions=progressOptions;
       this.feedbackOptions=feedbackOptions;
-      this.inbox=new Inbox({base:inboxBase,transport,suspect,groupMs,log,requireLocalQuote:!!member,
+      this.inbox=new Inbox({base:inboxBase,transport,suspect,groupMs,log,requireLocalQuote:!!member,protectedCodex:this.protectedMember&&engine==='codex',
         onBusyChange:()=>{if(!this.closed)this.changed()},
         scope:()=>JSON.stringify([scope,this.engine,this.project.cwd,this.id])});
     }else if(transport.panels===true){
@@ -536,6 +536,7 @@ export class Bridge {
       if(arg){
         const next={...this.s,larkProgress:arg!=='关闭'};
         this.store.write(next);this.s=next;
+        if(this.engine==='codex'&&!next.larkProgress)this.stopNative?.();
       }
       return this.say(this.s.larkProgress===false?'飞书表情和进度卡已关闭。发 /进度 自动 可恢复。':
         '飞书反馈已设为自动。助手按需用表情确认，耗时操作才可能显示进度卡。发 /进度 关闭 可静音。');
@@ -736,7 +737,7 @@ export class Bridge {
       this.s.agyModel=chosen;this.save();
       return this.say('已将 Antigravity 模型设为 '+chosen+'，从下一轮生效。');
     }
-    if(cmd==='文件')return this.file(arg,chatId);
+    if(cmd==='文件')return this.file(arg);
     if(cmd)return this.say('不认识这条指令。发 /帮助 查看用法。');
     if(text.length>16000||suspect.test(text))return this.say('消息过长或可能包含凭据，未交给 '+this.engineName+'。请删去敏感信息或分段发送。');
     this.member?.check(this.project.cwd);
@@ -837,7 +838,7 @@ export class Bridge {
     }
   }
   async ask(chatId,detail,kind='command',turnOnly=false,outcome){
-    const transfer=kind==='transfer',demo=kind==='demo';
+    const demo=kind==='demo';
     if(this.pending||this.closed||this.running?.signal.aborted||!Object.hasOwn(approvalLabels,kind)||
        typeof detail!=='string'||!detail.trim()||detail.length>1800||suspect.test(detail)||hidden.test(detail)){
       if(outcome)outcome.reason=this.closed||this.running?.signal.aborted?'cancelled':'unsupported';
@@ -847,10 +848,9 @@ export class Bridge {
     const ready=new Promise(r=>{finish=r});
     const started=Date.now();
     const pending=this.pending={code:randomBytes(4).toString('hex'),nonce:randomBytes(16).toString('hex'),
-      chatId,started,kind,transfer,demo,turnOnly,until:started+this.timeout,finish:(yes,reason)=>{
+      chatId,started,kind,demo,turnOnly,until:started+this.timeout,finish:(yes,reason)=>{
       if(this.pending!==pending)return;
       const granted=yes===true && pending.delivered===true && !this.closed && Date.now()<pending.until;
-      if(transfer && granted)this.uploading=true;
       this.pending=null;clearTimeout(timer);
       pending.state=granted?'approved':(reason||'denied');
       this.log(demo?(granted?'test_approved':'test_declined'):(granted?'approval_granted':'approval_denied'));
@@ -909,88 +909,66 @@ export class Bridge {
     }
     return granted;
   }
-  file(arg,chatId){
-    // A manual transfer runs outside the command queue so a button or a
-    // quoted approval can be processed while the transfer waits.
-    this.job=this.#deliverFiles([arg],chatId).catch(()=>this.log('send_error'));
+  file(arg){
+    this.job=this.#deliverFiles([arg]).catch(()=>this.log('send_error'));
   }
-  async #deliverFiles(paths,chatId,signal){
-    const root=this.project.cwd,wx=this.channel==='wechat';
+  async #deliverFiles(paths,generated=[],signal){
+    const root=this.project.cwd,wx=this.channel==='wechat',codex=this.engine==='codex';
     const active=()=>!this.closed&&!signal?.aborted&&this.project.cwd===root;
-    const items=new Map();
-    for(const arg of paths){
+    const images=new Set(generated),items=new Map();
+    const all=new Set([...images,...paths]);
+    if(all.size>5){
+      this.log('file_blocked');
+      return this.say('图片和文件每轮合计最多 5 个，这次没有发送。请缩小范围或分批取回。');
+    }
+    // Snapshot every file before the first upload. A bad later proposal must
+    // never cause a partial delivery. No upload reopens the original by name.
+    for(const arg of all){
       if(!active())return;
+      const generatedImage=images.has(arg);
       try{
         this.member?.check(root);
-        const item=prepareDelivery({arg,root,restricted:this.protectedMember,wechat:wx,suspect});
-        items.set(item.path,item);
+        const item=prepareDelivery({arg,root,codex,restricted:generatedImage||this.protectedMember,
+          personalWorkspace:!!this.member&&root===this.projects[0].cwd,wechat:wx,suspect});
+        if(items.has(item.path))continue;
+        const payload=snapshotBytes(item,suspect);
+        this.member?.check(root);
+        if(generatedImage&&!payload.image)throw Error('file_content');
+        items.set(item.path,{item,payload,generatedImage});
       }catch(e){
-        this.log('file_blocked');
+        this.log(e.message==='file_changed'?'file_changed':'file_blocked');
+        // Antigravity's harvest can include non-images. Keep skipping them.
+        if(generatedImage&&!codex)continue;
         return this.say(e.message==='file_size'?'请选取不超过 30 MB 的非空普通文件。':
+          e.message==='file_changed'?'文件已变化，取消发送。':
+          e.message==='file_content'?'文件内容与格式不符，或可能含凭据、密钥或审批口令。本批未发送，请核对格式并脱敏后重试。':
           '请指定项目内现有的普通文件，例如 /文件 报告.pdf。'+
           (this.protectedMember?'只能使用当前工作区的相对路径。':'也可指定个人目录中的普通文件。')+
           '请核对文件名、格式和读取权限。隐藏文件、敏感路径和链接不能发送。');
       }
     }
-    let index=0;
-    const autoSend=this.engine==='antigravity';
-    for(const item of items.values()){
+    for(const {item,payload,generatedImage} of items.values()){
       if(!active())return;
       this.activeSince=Date.now();
-      const count=items.size>1?'（'+(++index)+'/'+items.size+'，拒绝会停止后续发送）':'';
-      const detail='请核对文件内容。将这个文件发送到你的'+channelNames[this.channel]+'私聊'+count+
-        (item.local?'\n项目 '+this.project.name:'\n当前工作区外')+'\n'+item.label+'\n'+item.st.size+' 字节';
-      if(!autoSend&&!await this.ask(chatId,detail,'transfer'))return;
       this.uploading=true;this.changed();
       try{
         if(!active())return;
-        let payload;
         try{
           this.member?.check(root);
-          payload=approvedBytes(item,suspect);
-          this.member?.check(root);
-        }catch(e){
-          const blocked=e.message==='file_blocked';
-          this.log(blocked?'file_blocked':'file_changed');
-          return this.say(blocked?'文件内容可能包含凭据、口令或与格式不符，已取消发送。':'文件已变化，取消发送。');
+          verifyDelivery(item);
+        }catch{
+          this.log('file_changed');
+          return this.say('文件已变化，取消发送。');
         }
         this.log('uploading');
         const receipt=await (wx?this.transport.file(payload):this.transport.file(item.path,payload));
         this.log('file_sent');
-        if(wx&&receipt?.messageId)this.inbox.remember([{id:receipt.messageId,text:'已发送的项目文件 '+item.label+'。文件内容可能已变化。'}]);
+        if(wx&&receipt?.messageId)this.inbox.remember([{id:receipt.messageId,text:generatedImage?
+          '已发送生成的图片 '+item.label+'。':'已发送的项目文件 '+item.label+'。文件内容可能已变化。'}]);
       }catch{
         this.log('file_error');
-        return this.say('未能确认文件送达。请先检查当前私聊，未自动重发。');
-      }finally{this.uploading=false;this.changed()}
-    }
-  }
-  async #deliverGeneratedImages(paths,chatId,signal){
-    const root=this.project.cwd,wx=this.channel==='wechat';
-    const active=()=>!this.closed&&!signal?.aborted&&this.project.cwd===root;
-    for(const arg of paths.slice(0,5)){
-      if(!active())return;
-      let item,payload;
-      try{
-        this.member?.check(root);
-        item=prepareDelivery({arg,root,restricted:true,wechat:wx,suspect});
-        payload=approvedBytes(item,suspect);
-        this.member?.check(root);
-        if(!payload.image)throw Error('file_blocked');
-      }catch(e){
-        this.log(e.message==='file_changed'?'file_changed':'file_blocked');
-        continue;
-      }
-      this.uploading=true;this.changed();
-      try{
-        if(!active())return;
-        this.log('uploading');
-        const receipt=await (wx?this.transport.file(payload):this.transport.file(item.path,payload));
-        this.log('file_sent');
-        if(wx&&receipt?.messageId)this.inbox.remember([{id:receipt.messageId,text:'已发送生成的图片 '+item.label+'。'}]);
-      }catch{
-        this.log('file_error');
-        await this.say('图片已保存到当前工作区（'+item.label+'），但未能确认送达，可发 /文件 '+item.label+' 重试。').catch(()=>this.log('send_error'));
-        return;
+        return this.say(generatedImage?'图片已保存到当前工作区（'+item.label+'），但未能确认送达，可发 /文件 '+item.label+' 重试。':
+          '未能确认文件送达。请先检查当前私聊，未自动重发。');
       }finally{this.uploading=false;this.changed()}
     }
   }
@@ -1006,17 +984,21 @@ export class Bridge {
     const tracking=this.panels?trackTurn({panels:this.panels,chatId,messageId:replyTo,engine:this.engineName,
       project:short(this.project.name),delay:this.larkProgressDelay,token:ticket,enabled:this.s.larkProgress!==false,
       interval:this.progressOptions?.interval}):undefined;
+    const codex=this.engine==='codex';
+    const privatePath=/(?:\/(?:private\/)?(?:tmp|var\/folders)\/|(?:^|[\s/`~])\.(?:codex|gemini|agentlink)\/|generated_images\/)/i;
+    const filter=raw=>codex&&(privatePath.test(raw)||/\[\[AL(?:FILE)?:/i.test(raw))?undefined:feedbackText(raw);
+    const stage=event=>codex&&event?.name==='查询资料'?{...event,name:'搜索网络'}:event;
     const native=wechat&&this.s.toolProgress!==false;
     const tools=native&&this.transport.progress?taskProgress(this.transport,this.log,this.progressOptions):undefined;
     const feedback=this.feedback=wechat&&this.transport.feedback
       ?taskFeedback({...this.feedbackOptions,enabled:this.s.taskFeedback!==false,log:this.log,
-        filter:feedbackText,send:(value,signal)=>this.transport.feedback(value,signal)})
+        filter,send:(value,signal)=>this.transport.feedback(value,signal)})
       :this.panels&&this.s.larkProgress!==false&&typeof this.transport.send==='function'
         ?taskFeedback({...this.feedbackOptions,enabled:true,log:this.log,
-          filter:feedbackText,send:async value=>{await this.transport.send(value)}})
+          filter,send:async value=>{await this.transport.send(value)}})
         :undefined;
     const feishuFeedback=tracking&&this.s.larkProgress!==false?assistantFeedback(this.engine,(action,value)=>{
-      if(finished||this.closed||this.pending||ctl.signal.aborted||this.running!==ctl||this.#turn!==ticket)return;
+      if(!active())return;
       if(action==='Note')feedback?.update(value);
       else tracking.request(action);
     },{notes:!!feedback}):undefined;
@@ -1032,7 +1014,8 @@ export class Bridge {
     };
     const withReviewNotes=msg=>[msg,...reviewNotes].join('\n\n');
     const timer=wechat?setTimeout(()=>{
-      if(finished||this.closed||this.pending||ctl.signal.aborted||!this.retrying)return;
+      if(finished||this.closed||this.pending||ctl.signal.aborted||!this.retrying||
+        (codex&&this.s.taskFeedback===false&&this.s.toolProgress===false))return;
       progress=this.say('Codex 正在重连，发 /状态 查看进度。').catch(()=>this.log('send_error'));
     },this.progressDelay):undefined;
     let wantsTyping=false,wantsProgress=false,nativeMuted=false,answerReady=false;
@@ -1054,9 +1037,15 @@ export class Bridge {
       pauseTyping();
       if(tools)void tools.close();
     };
+    if(codex&&tracking)this.stopNative=()=>{
+      feedback?.close();
+      tracking.pause();
+    };
     const wechatFeedback=wechat?wechatAssistant({
       engine:this.engine,typing:native&&this.transport.startTyping,progress:tools,
       notes:feedback&&this.s.taskFeedback!==false,
+      // Text feedback remains independent of native typing / progress.
+      toolStarted:event=>{if(active())feedback?.toolStarted(event)},
       request:(action,value)=>{
         if(!active())return;
         recovered();
@@ -1066,7 +1055,8 @@ export class Bridge {
       },
     }):undefined;
     const onTool=tools?AsyncResource.bind(event=>{
-      if(!nativeMuted&&wantsProgress&&(active()||event?.phase==='end'))tools.onTool(event);
+      wechatFeedback?.toolStarted?.(event);
+      if(!nativeMuted&&wantsProgress&&(active()||event?.phase==='end'))tools.onTool(stage(event));
     }):undefined;
     const stopProgress=()=>{
       clearTimeout(timer);
@@ -1145,7 +1135,7 @@ export class Bridge {
         return true;
       }
       const proposal=typeof this.transport.file==='function'?fileIntent(this.protectedMember,{
-        autoSendAll:this.engine==='antigravity',
+        codex:this.engine==='codex',
       }):null;
       const result=await this.agent.run({cwd,threadId:this.id,text,signal:ctl.signal,
         feishuFeedback,wechatFeedback,fileInstructions:proposal?.instructions,
@@ -1154,16 +1144,25 @@ export class Bridge {
         },
         onAnswerDelta:stream?value=>{
           if(!finished&&!this.closed&&!this.pending&&!ctl.signal.aborted&&this.running===ctl){
-            const visible=typeof value==='string'?cleanFeedback(publicPart(value)):value;
+            const visible=typeof value==='string'?cleanFeedback(publicPart(value),this.engine):value;
+            if(codex&&typeof visible==='string'){
+              if(privatePath.test(visible))return stream.hide();
+              // A partial control may be the whole first snapshot. An
+              // explicit empty delta still retracts a moderated preview.
+              if(value&&!visible)return;
+            }
             if(typeof visible==='string'&&visible.trim())feedback?.close();
             stream.update(visible);
           }
         }:undefined,
         onStage:feishuFeedback?event=>{
-          if(!finished&&!this.closed&&!ctl.signal.aborted&&(!this.pending||event?.phase==='end'))tracking.stage(event);
+          if(finished||this.closed||ctl.signal.aborted||(this.pending&&event?.phase!=='end'))return;
+          if(codex&&active())feedback?.toolStarted(event);
+          tracking.stage(stage(event));
         }:undefined,
-        onAnswerReady:wechat?()=>{
+        onAnswerReady:wechat||(codex&&feishuFeedback)?()=>{
           answerReady=true;
+          tracking?.pause();
           clearTimeout(timer);
           tools?.discardPending();
           feedback?.close();
@@ -1203,10 +1202,11 @@ export class Bridge {
       if(ctl.signal.aborted||this.closed)return;
       const proposed=proposal?.extract(result.text)??{text:String(result.text)};
       if(proposed.invalid)this.log('file_blocked');
-      const body=visibleReply(this.panels||wechat?cleanFeedback(proposed.text):proposed.text);
+      const body=visibleReply(this.panels||wechat?cleanFeedback(proposed.text,this.engine):proposed.text);
+      const generated=!proposed.localOnly&&Array.isArray(result.generatedFiles)?result.generatedFiles.filter(p=>typeof p==='string'&&p):[];
       if(this.engine==='antigravity'&&!proposed.invalid&&!proposed.paths&&!body)this.log('agy_empty_reply');
       const reply=withReviewNotes(proposed.invalid?'没有取得可核对的文件清单，未发送。请让我核对具体文件或使用 /文件 相对路径。':
-        proposed.paths?(body||'已整理文件，发送前请逐个核对。'):body||'本轮没有可展示的文字答复。');
+        proposed.localOnly?(body||'已取消附件发送。'):(proposed.paths||generated.length)?(body||'已整理好，正在检查附件。'):body||'本轮没有可展示的文字答复。');
       this.#cacheResult(chatId,reply);
       // A failed send cannot invalidate a completed action. Only /结果 may resend it.
       try{
@@ -1220,17 +1220,10 @@ export class Bridge {
         this.log('result_delivered');outcome='已完成';
       }
       catch{this.log('send_error');outcome='答复未确认送达，可发 /结果'}
-      const generated=Array.isArray(result.generatedFiles)?result.generatedFiles.filter(p=>typeof p==='string'&&p):[];
-      if(generated.length&&typeof this.transport.file==='function'&&!ctl.signal.aborted&&!this.closed){
+      if(!proposed.invalid&&(generated.length||proposed.paths?.length)&&typeof this.transport.file==='function'&&!ctl.signal.aborted&&!this.closed){
         follow.steer=null;
         tracking?.pause();
-        await this.#deliverGeneratedImages(generated,chatId,ctl.signal).catch(()=>this.log('send_error'));
-      }
-      const remaining=proposed.paths?.filter(p=>!generated.includes(p));
-      if(remaining?.length&&!ctl.signal.aborted&&!this.closed){
-        follow.steer=null;
-        tracking?.pause();
-        await this.#deliverFiles(remaining,chatId,ctl.signal).catch(()=>this.log('send_error'));
+        await this.#deliverFiles(proposed.paths??[],generated,ctl.signal).catch(()=>this.log('send_error'));
       }
       return true;
     }catch(e){

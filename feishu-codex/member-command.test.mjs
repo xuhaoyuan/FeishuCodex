@@ -110,3 +110,20 @@ test('macOS member shell bounds output and cancels the entire script process gro
     assert.equal(alive(),false,'background process survived');
   }
 });
+
+test('a protected member can manage its own documents but cannot inspect simulated owner or other member directories',mac,async t=>{
+  const {run,other}=fixture(t);
+  for(const name of ['Desktop','Documents','Downloads','Library/Keychains','Library/Application Support/AgentLink','other-member']){
+    const dir=join(other,name);
+    mkdirSync(dir,{recursive:true});
+    writeFileSync(join(dir,'outside.txt'),'PRIVATE_FIXTURE');
+    for(const command of ['ls "'+dir+'"','cat "'+dir+'/outside.txt"','echo blocked > "'+dir+'/outside.txt"']){
+      const result=await run(command);
+      assert.ok(!result.success);
+      assert.doesNotMatch(result.text,/PRIVATE_FIXTURE/);
+    }
+    assert.equal(readFileSync(join(dir,'outside.txt'),'utf8'),'PRIVATE_FIXTURE');
+  }
+  assert.deepEqual(await run('mkdir local && echo hello > note && echo world >> note && mv note local/note && grep world local/note && rm local/note && rmdir local'),
+    {success:true,text:'world'});
+});

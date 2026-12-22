@@ -266,3 +266,60 @@ test('protected Antigravity member auto-delivers freshly generated images in wor
   assert.equal(uploaded[0].image,true);
   assert.deepEqual(uploaded[0].data,png);
 });
+
+for(const access of ['private','shared']){
+  test('protected Codex '+access+' accepts verified attachments and rechecks local quotes',async t=>{
+    const h=fixture(t)('family')('codex',access);
+    const wav={type:3,voice_item:{encode_type:1,sample_rate:24000,bits_per_sample:16}};
+    const file=name=>({type:4,file_item:{file_name:name}});
+    let data,downloads=0;
+    h.bridge.transport.download=async()=>{downloads++;return data};
+    const submit=(item,id)=>h.send('说明内容',{kind:'input',media:[item],messageId:String(id)});
+    let n=800;
+    for(const [item,bytes,kind] of [
+      [{type:2},Buffer.from('89504e470d0a1a0a','hex'),'image'],
+      [file('测试.JPG'),Buffer.from('ffd8ffe0','hex'),'image'],
+      [file('测试.gif'),Buffer.from('GIF89a'),'image'],
+      [file('测试.webp'),Buffer.from('RIFF0000WEBP'),'image'],
+      [file('测试.pdf'),Buffer.from('%PDF-1.7\n'),'file'],
+      ...['txt','md','csv','json','log'].map(ext=>[file('日记.'+ext),Buffer.from('测试数据'),'file']),
+      [wav,Buffer.alloc(48000),'audio'],
+    ]){
+      data=bytes;
+      const count=h.calls.length;
+      await submit(item,++n);
+      assert.equal(h.calls.length,count+1);
+      assert.equal(h.calls.at(-1).attachments[0].kind,kind);
+      await h.send('再解释一次',quote(String(n)));
+      assert.equal(h.calls.at(-1).attachments[0].quoted,true);
+      assert.equal(h.calls.length,count+2);
+    }
+    const before=downloads;
+    await submit({type:3,voice_item:{text:'解释这个表格'}},++n);
+    assert.match(h.calls.at(-1).text,/微信语音转写/);
+    const count=h.calls.length;
+    for(const name of ['unknown.exe','archive.zip','build.apk','blocked.py','doc.docx','movie.mp4']){
+      assert.match(await submit(file(name),++n),/受保护的工作区/);
+    }
+    assert.equal(downloads,before);
+    for(const [name,bytes] of [
+      ['fake.png','not an image'],['test.jpg','GIF87a'],['report.pdf','<html>'],
+      ['bad.txt',Buffer.from([255,254])],['test.md','\x00'],['note.csv','password=synthetic_value'],
+      ['test.log','批准 abcd1234'],['large.pdf',Buffer.alloc(8*1024*1024+1)],
+    ]){
+      data=Buffer.from(bytes);
+      const reply=await submit(file(name),++n);
+      assert.ok(reply);
+      assert.doesNotMatch(reply,/synthetic_value|abcd1234/);
+    }
+    assert.equal(h.calls.length,count);
+    assert.ok(!h.bridge.pending);
+  });
+}
+
+test('Codex protection does not reduce full-access member attachment formats',async t=>{
+  const h=fixture(t)('owner')('codex','owner');
+  h.bridge.transport.download=async()=>Buffer.from('PK\x03\x04');
+  await h.send('看看内容',{kind:'input',media:[{type:4,file_item:{file_name:'test.zip'}}]});
+  assert.equal(h.calls.at(-1).attachments[0].name,'test.zip');
+});

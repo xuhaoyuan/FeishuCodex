@@ -1,3 +1,4 @@
+import {isToolStage} from './progress.mjs';
 import {AsyncResource} from 'node:async_hooks';
 import {createHash,randomBytes} from 'node:crypto';
 
@@ -51,6 +52,14 @@ export function taskFeedback({send,filter,log,enabled=true,settle=500,spacing=30
       pending=text;
       schedule();
     },
+    // A verified tool boundary can release a note the assistant already
+    // supplied. It never creates a note or bypasses the inter-note cooldown.
+    toolStarted(event){
+      if(!active()||!pending||inFlight||Date.now()<next||event?.phase!=='start'||
+         typeof event.id!=='string'||!event.id||!isToolStage(event.name))return;
+      clearTimeout(timer);
+      void flush();
+    },
     enable(value){enabled=value;if(!value)discard()},
     pause(){paused=true;discard()},
     resume(){paused=false},
@@ -60,7 +69,7 @@ export function taskFeedback({send,filter,log,enabled=true,settle=500,spacing=30
 
 // Accept only this turn's explicitly chosen, channel-local presentation hints.
 // A note is public prose. It never goes through the command or approval router.
-export function wechatAssistant({engine,typing,progress,notes,request}){
+export function wechatAssistant({engine,typing,progress,notes,request,toolStarted}){
   if(!typing&&!progress&&!notes)return;
   const acp=engine==='antigravity';
   const prefix='[[AL:'+randomBytes(4).toString('hex')+':';
@@ -77,7 +86,9 @@ export function wechatAssistant({engine,typing,progress,notes,request}){
   const instructions=[
     'AgentLink 微信私聊界面说明（仅限本轮）。请像真实、贴心的私人助理一样自然交流，由你根据语境自行判断要不要先打个招呼或同步进展。',
     '默认直接回答。直接能回答的闲聊、简单问答或澄清，直接给出答复即可，不必发信号。',
-    '需要查天气、搜资料、找文件、跑命令或处理多步骤事务时，如果让对方干等会显得没回应，可在调用工具前用 Note 顺口告知一句（按需配合 Typing 或 Progress）；多步骤推进到关键节点时也可简短同步一句，但注意克制不刷屏。每项信号单独一行。',
+    acp?'需要查天气、搜资料、找文件、跑命令或处理多步骤事务时，如果让对方干等会显得没回应，可在调用工具前用 Note 顺口告知一句（按需配合 Typing 或 Progress）；多步骤推进到关键节点时也可简短同步一句，但注意克制不刷屏。每项信号单独一行。':
+      '查资料、找文件、画图或运行命令等可能让对方等待时，可在调用工具前按需选择以下信号。'+
+      (notes?'用 Note 自然说一句你准备做什么，后续只在有新进展的关键节点简短同步。':'')+'每项信号单独一行，避免重复打扰。',
     ...available,
     acp?'选用时在调用工具前的段首逐行输出完整信号，每行以换行符结束，之后照常完成任务并给出实际答复。':
       '仅用单独的公开 commentary 消息发送选中的信号，最终答案中不得出现信号。',
@@ -143,5 +154,5 @@ export function wechatAssistant({engine,typing,progress,notes,request}){
   }
   function rearm(){if(acp&&!pending)leading=true}
   function discard(){pending='';leading=false}
-  return {instructions,commentary,chunk,flush,rearm,discard};
+  return {instructions,commentary,chunk,flush,rearm,discard,...(!acp&&notes&&toolStarted?{toolStarted}:{})};
 }

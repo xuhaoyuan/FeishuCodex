@@ -1,4 +1,5 @@
 import {randomBytes} from 'node:crypto';
+import {isToolStage} from './progress.mjs';
 import {panelCard} from './lark-cards.mjs';
 import {formatPost,splitReply} from './lark-format.mjs';
 
@@ -122,7 +123,6 @@ export async function deliver(transport,text,replyTo,record){
   }
 }
 
-const steps=new Set(['构建','测试','检查文件','运行命令','修改文件','查询资料','查看图片','整理上下文']);
 const elapsed=ms=>ms<60000?Math.max(1,Math.floor(ms/1000))+' 秒':Math.floor(ms/60000)+' 分 '+Math.floor(ms%60000/1000)+' 秒';
 
 // No timer runs just because a message arrived. The assistant has to ask
@@ -183,6 +183,7 @@ export function trackTurn({panels,chatId,messageId,engine,project,delay=12000,to
     }
   }
   function schedule(){
+    if(paused&&!done)return;
     dirty=true;
     if(!id||sending)return;
     clearTimeout(timer);
@@ -200,7 +201,7 @@ export function trackTurn({panels,chatId,messageId,engine,project,delay=12000,to
       }
     },
     stage(event){
-      if(done||paused||!enabled||!event?.id||!steps.has(event.name))return;
+      if(done||paused||!enabled||!event?.id||!isToolStage(event.name))return;
       if(event.phase==='start')active.set(event.id,event.name);
       else if(event.phase==='end')active.delete(event.id);
       else return;

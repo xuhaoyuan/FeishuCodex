@@ -1,3 +1,4 @@
+import {isUtf8} from 'node:buffer';
 import {AsyncResource} from 'node:async_hooks';
 import {createHash,randomUUID} from 'node:crypto';
 import {join,extname} from 'node:path';
@@ -12,6 +13,7 @@ const controlled=s=>/^\/|^(批准|拒绝|approve|deny)(?:\s|$)|^(帮助|状态|�
 const approval=s=>/(?:批准|拒绝|approve|deny)\s+[0-9a-f]{8}\b|审批 · 等待确认/i.test(s);
 const sensitive=(s,suspect)=>suspect.test(s)||approval(s)||
   /\b(?:(?:auth|refresh|access|session|id|bot)?[_-]?token|session[_-]?id|set-cookie|passwd|client[_-]?secret|api[_-]?key|password)\s*["']?\s*[:=]\s*\S/i.test(s);
+const credentialLabel=s=>/(?:密码|密钥|令牌|审批口令|访问口令|api\s+key)\s*["']?\s*[:：=]\s*\S/i.test(s);
 const archiveName=/^[0-9a-f-]{36}\.[a-z0-9]{1,12}$/;
 const textExt=new Set(['.txt','.log','.json','.jsonl','.xml','.csv','.md','.yaml','.yml','.ips','.crash','.html','.js','.ts','.dart','.kt','.java','.swift','.py','.css','.properties','.plist','.diff','.patch','.sql','.toml']);
 const binaryExt=new Set(['.pdf','.apk','.ipa','.aab','.aar','.zip','.docx','.pptx','.xlsx','.doc','.xls','.ppt','.dmg','.jar','.apks','.xapk']);
@@ -20,6 +22,7 @@ const inlineImageTypes=new Set(['.png','.jpg','.jpeg','.gif','.webp']);
 const inlineLimit=64*1024;
 const inlineMediaLimit=8*1024*1024;
 const inlineImageLimit=4*1024*1024;
+const memberHelp='受保护的工作区支持 PNG、JPG、GIF、WebP 图片、PDF（每批最多 8 MiB）、微信语音和 UTF-8 纯文本（TXT、MD、CSV、JSON、LOG）。请转换格式或分批重发。';
 const inlineHelp='当前连接正常。Antigravity 支持隔离分析 UTF-8 文本（TXT、MD、CSV、JSON、LOG，合计最多 64 KiB）、图片（PNG、JPG、GIF、WebP，单张最多 4 MiB）、PDF（最多 8 MiB）及微信语音。其他格式请改用 Codex 或让我直接查找 Mac 本地文件。';
 const imageMime={'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.gif':'image/gif','.webp':'image/webp'};
 // Only this process's completed inbox batches are eligible for isolated
@@ -45,15 +48,27 @@ class InputError extends Error {}
 const fail=msg=>{throw new InputError(msg)};
 const lost='没找到这条引用的原文，可能已过期或来自其他会话。请把原文或附件再发一次。';
 
-function textAttachment(name,data,suspect){
+function textAttachment(name,data,suspect,help=inlineHelp){
   let text;
   try{text=new TextDecoder('utf-8',{fatal:true}).decode(data)}
-  catch{fail(inlineHelp)}
+  catch{fail(help)}
   if(!text.trim()||imageExtension(data)||text.startsWith('%PDF-')||
      /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/.test(name+text))
-    fail(inlineHelp);
+    fail(help);
   inspectFile(name,data,suspect);
   return Object.freeze({kind:'text',name,text});
+}
+
+// Apply the same allowlist to fresh, quoted and staged member data.
+export function checkMemberAttachment(kind,name,data,suspect){
+  if(typeof name!=='string'||!Buffer.isBuffer(data)||!data.length||data.length>maxBatch)fail(memberHelp);
+  if(kind==='audio'&&name==='语音.wav'&&data.toString('latin1',0,4)==='RIFF'&&data.toString('latin1',8,12)==='WAVE')return;
+  const ext=extname(name).toLowerCase();
+  if(kind==='image'&&inlineImageTypes.has(ext)&&inspectFile(name,data,suspect))return;
+  if(kind!=='file')fail(memberHelp);
+  if(inlineTypes.has(ext))return textAttachment(name,data,suspect,memberHelp);
+  if(ext!=='.pdf'||data.toString('latin1',0,5)!=='%PDF-'||data.length>inlineMediaLimit)fail(memberHelp);
+  inspectFile(name,data,suspect);
 }
 
 export function imageExtension(data){
@@ -66,14 +81,15 @@ export function imageExtension(data){
 export function inspectFile(name,data,suspect){
   const ext=extname(name).toLowerCase();
   if(typeof name!=='string'||!name||name.length>160||name.startsWith('.')||
-     /[/\\\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(name)||sensitive(name,suspect)||
+     /[/\\\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(name)||sensitive(name,suspect)||credentialLabel(name)||
      !fileTypes.has(ext)||!data.length||data.length>maxBatch)
     fail('文件名、格式或大小不符合要求。请使用 30 MB 以内的普通日志、文档、图片或构建包。');
-  if(textExt.has(ext)){
+  // Plain text renamed to a document/archive must still pass the same scan.
+  if(textExt.has(ext)||(binaryExt.has(ext)&&!data.includes(0)&&isUtf8(data))){
     // Check the entire file, including secrets split across adjacent blocks.
     for(let n=0;n<data.length;n+=65536){
       const part=data.toString('utf8',Math.max(0,n-1024),n+65536);
-      if(part.includes('\0')||sensitive(part,suspect))
+      if(part.includes('\0')||sensitive(part,suspect)||credentialLabel(part))
         fail('文件包含疑似凭据、审批口令或二进制内容，已停止传输。请先脱敏。');
     }
   }
@@ -114,8 +130,8 @@ export class Inbox {
   #controller=new AbortController();
   #serial=Promise.resolve();
   #pending=0;
-  constructor({base,scope,transport,suspect,log,groupMs=2800,channel='wechat',requireLocalQuote=false,onBusyChange}){
-    Object.assign(this,{scope,transport,suspect,log,groupMs});
+  constructor({base,scope,transport,suspect,log,groupMs=2800,channel='wechat',requireLocalQuote=false,protectedCodex=false,onBusyChange}){
+    Object.assign(this,{scope,transport,suspect,log,groupMs,protectedCodex});
     this.feishu=channel==='feishu';
     this.requireLocalQuote=this.feishu||requireLocalQuote;
     this.onBusyChange=onBusyChange;
@@ -184,7 +200,7 @@ export class Inbox {
     }
     this.#save();
   }
-  #quote(ref){
+  #quote(ref,checkMember){
     const inner=ref.message_item;
     const direct=idString(ref.svr_id),nested=idString(inner?.msg_id);
     if((ref.svr_id!=null&&!direct)||(inner?.msg_id!=null&&!nested)||
@@ -205,7 +221,10 @@ export class Inbox {
       if(!existsSync(path))fail(lost);
       const st=lstatSync(path);
       if(!st.isFile()||st.nlink!==1||st.size>maxBatch||realpathSync(path)!==path||
-         Date.now()-st.mtimeMs>lifetime||hash(readFileSync(path))!==file.digest)fail(lost);
+         Date.now()-st.mtimeMs>lifetime)fail(lost);
+      const data=readFileSync(path);
+      if(hash(data)!==file.digest)fail(lost);
+      checkMember(file.kind,file.name,data);
       attachments.push({...file,path});
     }
     if(!raw&&!attachments.length)fail(lost);
@@ -229,7 +248,13 @@ export class Inbox {
     }
   }
   async #prepare(batch,signal,inline){
-    let bytes=0,textBytes=0,mediaBytes=0;
+    let bytes=0,textBytes=0,mediaBytes=0,pdfBytes=0;
+    const member=this.protectedCodex;
+    const checkMember=(kind,name,data)=>{
+      if(!member)return;
+      checkMemberAttachment(kind,name,data,this.suspect);
+      if(kind==='file'&&extname(name).toLowerCase()==='.pdf'&&(pdfBytes+=data.length)>inlineMediaLimit)fail(memberHelp);
+    };
     const records=[],notes=[],attachments=[],newFiles=[];
     const used=this.sweep();
     try{
@@ -238,7 +263,7 @@ export class Inbox {
         const texts=[],own=[];
         if(m.text.trim())texts.push(m.text.trim());
         if(m.ref){
-          const quote=this.#quote(m.ref);
+          const quote=this.#quote(m.ref,checkMember);
           if(inline&&quote.attachments.length)fail('无法引用之前的附件，请重新发送文件。');
           const types={audio:'音频',image:'图片',file:'文件'};
           const names=quote.attachments.map(a=>types[a.kind]+' '+a.name);
@@ -258,7 +283,7 @@ export class Inbox {
           const isImageItem=item.type===2||item.type==='image';
           const isVoiceItem=!this.feishu&&item.type===3;
           const ext=typeof fileName==='string'?extname(fileName).toLowerCase():'';
-          const inlineKind=inline?(
+          const inlineKind=inline||member?(
             isImageItem?'image':
             isVoiceItem?'audio':
             item.type===(this.feishu?'file':4)&&typeof fileName==='string'&&fileName.length<=160?(
@@ -267,18 +292,19 @@ export class Inbox {
               ext==='.pdf'?'pdf':null
             ):null
           ):null;
+          if(member&&(!inlineKind||(inlineKind==='pdf'&&pdfBytes>=inlineMediaLimit)))fail(memberHelp);
           if(inline&&!inlineKind)fail(inlineHelp);
           if(inline&&inlineKind==='text'&&textBytes>=inlineLimit)fail(inlineHelp);
           if(inline&&inlineKind!=='text'&&mediaBytes>=inlineMediaLimit)fail(inlineHelp);
           const budget=inline?(
             inlineKind==='text'?inlineLimit-textBytes:
             Math.min(inlineMediaLimit-mediaBytes,inlineKind==='image'||inlineKind==='audio'?inlineImageLimit:inlineMediaLimit)
-          ):Math.min(maxBatch-bytes,240*MiB-used-bytes,item.type===3?4*MiB:30*MiB);
+          ):Math.min(maxBatch-bytes,240*MiB-used-bytes,item.type===3?4*MiB:member&&inlineKind==='pdf'?inlineMediaLimit-pdfBytes:30*MiB);
           if(!(budget>0))fail(inline?inlineHelp:'附件已达本机暂存上限。请清理'+this.label+'附件缓存后重试。');
           let data=this.feishu?await this.#larkFile(m.messageId,item,signal,budget,inline):
             await this.transport.download(item,{signal,maxBytes:budget});
           signal.throwIfAborted();
-          if(!Buffer.isBuffer(data)||!data.length||data.length>budget)fail(inline?inlineHelp:'附件为空或超出大小限制。');
+          if(!Buffer.isBuffer(data)||!data.length||data.length>budget)fail(inline?inlineHelp:member?memberHelp:'附件为空或超出大小限制。');
           if(inline){
             if(inlineKind==='text'){
               attachments.push(textAttachment(fileName,data,this.suspect));
@@ -327,6 +353,7 @@ export class Inbox {
             kind=inspectFile(name,data,this.suspect)?'image':'file';
           }
           signal.throwIfAborted();
+          checkMember(kind,name,data);
           bytes+=data.length;
           if(bytes>maxBatch||bytes+used>240*MiB)fail('同一批附件最多 30 MB，本机暂存上限 240 MB。');
           const key=randomUUID()+extname(name).toLowerCase(),path=join(this.root,key);
@@ -402,7 +429,7 @@ export class Inbox {
           if(signal.aborted)return;
           this.log('inbox_error');
           await notify(e instanceof InputError?e.message:e.message==='wechat_media_too_large'
-            ?(inline?inlineHelp:'附件过大，请分批发送，每批不超过 30 MB。'):'附件接收失败，本批没有交给助手。请重新发送。');
+            ?(inline?inlineHelp:this.protectedCodex?memberHelp:'附件过大，请分批发送，每批不超过 30 MB。'):'附件接收失败，本批没有交给助手。请重新发送。');
         }
       })).catch(()=>this.log('inbox_error')).finally(()=>{
         this.#pending--;

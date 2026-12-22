@@ -107,7 +107,13 @@ for(const engine of ['codex','antigravity']){
       assert.match(help,/文字审批[\s\S]*引用审批消息/);
       assert.equal(help.includes('64 KiB'),agy);
       assert.equal(help.includes('~/Downloads/'),!restricted);
-      if(restricted)assert.match(help,/不能联网或越过目录/);
+      assert.match(help,/合规的文件和图片会直接发给你/);
+      assert.doesNotMatch(help,/逐个确认/);
+      if(restricted){
+        assert.match(help,/不能联网或越过目录/);
+        assert.match(help,/云端搜索和生成图片/);
+        if(!agy)assert.match(help,/8 MiB、12 页/);
+      }
     });
   }
 }

@@ -4,6 +4,7 @@ import { realpath } from 'node:fs/promises';
 import { lstatSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, normalize, resolve as absolute, sep } from 'node:path';
 import { createInterface } from 'node:readline';
+import { turnImages } from './codex-images.mjs';
 import { isOwnerPath } from './local-path.mjs';
 import { searchRow } from './session-search.mjs';
 
@@ -15,6 +16,7 @@ const events = {
   commandExecution: '正在执行本地命令',
   fileChange: '正在处理项目文件',
   webSearch: '正在查询公开资料',
+  imageGeneration: '正在生成图片',
   contextCompaction: '正在整理会话上下文',
 };
 const commandRequest = 'item/commandExecution/requestApproval';
@@ -91,7 +93,7 @@ const disabledServers=['act','node_repl'];
 async function serverArgs(bin,cwd,signal) {
   const absent=new Set();
   for(;;){
-    const args=[...disabledFeatures,...disabledServers.flatMap(name=>[
+    const args=[...disabledFeatures,'-c','features.omit_app_server_notification_media=false',...disabledServers.flatMap(name=>[
       '-c',absent.has(name)
         ? 'mcp_servers.'+name+'={enabled=false,command="/usr/bin/false"}'
         : 'mcp_servers.'+name+'.enabled=false',
@@ -342,7 +344,7 @@ export function userInput(text, attachments, wechat, steering=false) {
   return input;
 }
 
-const stages={fileChange:'修改文件',webSearch:'查询资料',imageView:'查看图片',contextCompaction:'整理上下文'};
+const stages={fileChange:'修改文件',webSearch:'查询资料',imageView:'查看图片',imageGeneration:'生成图片',contextCompaction:'整理上下文'};
 function stageName(item) {
   if (item.type!=='commandExecution') return Object.hasOwn(stages,item.type)?stages[item.type]:null;
   const actions=item.commandActions;
@@ -355,6 +357,7 @@ function stageName(item) {
   return '运行命令';
 }
 function stageStatus(item) {
+  if (item.type==='imageGeneration' && item.failure!=null) return 'failed';
   if (item.status==='declined' || item.status==='blocked') return 'blocked';
   if (item.status==='failed' || (Number.isInteger(item.exitCode)&&item.exitCode!==0)) return 'failed';
   if (item.status==='completed' || item.exitCode===0 ||
@@ -538,6 +541,23 @@ function answerPreview(emit) {
   };
 }
 
+// The app-server also emits turn/moderationMetadata for successful prompt
+// checks. Admit only that complete, explicitly non-blocking envelope. Any
+// additional decision, unrecognized format or earlier block stays closed.
+function clearPromptCheck(metadata) {
+  const object=x=>x!=null&&typeof x==='object'&&!Array.isArray(x);
+  const allowed=(x,keys)=>object(x)&&Object.keys(x).every(k=>keys.includes(k));
+  if (!allowed(metadata,['prompt','generation','tool_call','tool_response','commentary'])||
+      !allowed(metadata.prompt,['omnimod'])) return false;
+  if (Object.entries(metadata).some(([key,value])=>key!=='prompt'&&!allowed(value,[]))) return false;
+  const check=metadata.prompt.omnimod;
+  return allowed(check,['protection_type','outputs'])&&typeof check.protection_type==='string'&&
+    Array.isArray(check.outputs)&&check.outputs.length>0&&check.outputs.every(output=>
+      allowed(output,['results','is_blocked'])&&output.is_blocked===false&&
+      Array.isArray(output.results)&&output.results.length>0&&
+      output.results.every(result=>allowed(result,['category_flags'])&&Object.hasOwn(result,'category_flags')));
+}
+
 export function execute(rpc, { member, threadId, cwd, input, wechat, onTool, onStage, onCommentary, onAnswerReady, onAnswerDelta, review, onReview, onApproval, onPermissionIssue, onProgress, onRetry, onSteerReady, signal }) {
   return new Promise((resolve, reject) => {
     let turnId, done = false, approving = false, lastProgress = 0;
@@ -548,6 +568,7 @@ export function execute(rpc, { member, threadId, cwd, input, wechat, onTool, onS
     const early = [];
     const reviewCompleted='item/autoApprovalReview/completed';
     const answers = new Map();
+    const images = turnImages(member ? member.imageWorkspace : {cwd,check:()=>true},isPublic);
     const hidden = new Set();
     const pendingSteers = new Set();
     const usedCalls = new Set();
@@ -573,7 +594,16 @@ export function execute(rpc, { member, threadId, cwd, input, wechat, onTool, onS
     function report(callback, ...args) {
       try { Promise.resolve(callback?.(...args)).catch(() => {}); } catch {}
     }
-    const preview = typeof onAnswerDelta === 'function' ? answerPreview(text=>report(onAnswerDelta,text)) : null;
+    let ready=false;
+    function answerReady() {
+      if (ready) return;
+      ready=true;
+      report(onAnswerReady);
+    }
+    const preview = typeof onAnswerDelta === 'function' ? answerPreview(text=>{
+      if(images.internal(text))preview.close();
+      else report(onAnswerDelta,text);
+    }) : null;
     // A hidden item stays hidden even if a later snapshot omits its flags.
     // Apply this before both preview and final-answer collection on either channel.
     function isPublic(message) {
@@ -597,7 +627,7 @@ export function execute(rpc, { member, threadId, cwd, input, wechat, onTool, onS
           typeof item.type!=='string' || tools.has(item.id) || tools.size>=4096) return;
       const name=stageName(item);
       if (!name) return;
-      if (wechat && (!isPublic(item) || item.status==='pending')) return;
+      if (!isPublic(item) || (wechat && item.status==='pending')) return;
       const tool={id:randomUUID(),name,type:item.type};
       tools.set(item.id,tool);
       report(observer,{id:tool.id,phase:'start',name,status:'unknown'});
@@ -622,10 +652,12 @@ export function execute(rpc, { member, threadId, cwd, input, wechat, onTool, onS
       if (error) { preview?.close(); return reject(error); }
       const reply = [...answers.values()].join('\n\n').trim();
       preview?.verify(reply);
-      if (!reply) return reject(terminalIssue ?? permissionIssue ?? new Error('Codex 本轮结束但未返回可展示的答复'));
       // turn/completed may arrive before the last turn/steer reply on stdio.
       // Keep reading responses until it settles, without accepting new input.
-      Promise.all(pendingSteers).then(() => resolve({ threadId, text: reply }), reject);
+      Promise.all(pendingSteers).then(()=>images.finish(rpc,threadId,turnId,signal,reply)).then(result=>{
+        if (!result.text) return reject(terminalIssue ?? permissionIssue ?? new Error('Codex 本轮结束但未返回可展示的答复'));
+        resolve(result);
+      },reject);
     }
     async function abort() {
       preview?.close();
@@ -686,11 +718,15 @@ export function execute(rpc, { member, threadId, cwd, input, wechat, onTool, onS
           seenCommentary.has(item.id)) return;
       // A hidden or paused item cannot reappear via a duplicate completion.
       seenCommentary.add(item.id);
-      if (approving || typeof item.text !== 'string' || !item.text.trim()) return;
+      if (approving || typeof item.text !== 'string' || !item.text.trim() || images.internal(item.text)) return;
       if (awaitingProgress) progress('正在生成回复');
       report(onCommentary, item.text.trim());
     }
     function itemCompleted(item, live = false) {
+      if (item?.type==='imageGeneration') {
+        preview?.close();
+        images.observe(item,true);
+      }
       const tool=tools.get(item?.id);
       if (tool && item.type===tool.type) toolEnded(item.id,tool,stageStatus(item));
       if (item?.type !== 'agentMessage') return;
@@ -715,16 +751,16 @@ export function execute(rpc, { member, threadId, cwd, input, wechat, onTool, onS
         return;
       }
       if (!turnId) {
-        if (id != null || method===reviewCompleted || ((preview || commentaryOpen) && method==='turn/moderationMetadata') ||
+        if (id != null || method===reviewCompleted || method==='turn/moderationMetadata' ||
             method === 'error' ||
             ['item/started', 'item/completed', 'item/agentMessage/delta', 'turn/completed'].includes(method))
           early.push(packet);
         return;
       }
       if (id != null) { void approve(packet); return; }
-      if (method === 'turn/completed' && p.turn?.id === turnId) {
+      if (method === 'turn/completed' && p.turn?.id === turnId && (p.turnId==null || p.turnId===turnId)) {
         // Drop queued progress before pending steers and sidebar updates drain.
-        if (wechat) report(onAnswerReady);
+        answerReady();
         if (signal.aborted) return finish(signal.reason);
         for (const item of p.turn.items || []) {
           if (item?.type === 'agentMessage' && !visible(item,item.id)) continue;
@@ -737,6 +773,12 @@ export function execute(rpc, { member, threadId, cwd, input, wechat, onTool, onS
         return finish();
       }
       if (p.turnId !== turnId || signal.aborted) return;
+      if (method==='item/started' && p.item?.type==='imageGeneration') {
+        preview?.close();
+        images.observe(p.item,false);
+      }
+      const restrictedEvent=method==='turn/moderationMetadata'&&p.metadata!=null&&!clearPromptCheck(p.metadata);
+      if (restrictedEvent) images.block();
       if (!member && onApproval && ['item/started','item/completed'].includes(method) && itemId(p.item?.id)) {
         const item=p.item;
         // Bind a patch approval to the exact in-progress item. A replacement,
@@ -754,7 +796,7 @@ export function execute(rpc, { member, threadId, cwd, input, wechat, onTool, onS
         // no completion timestamp, but still require the exact live turn.
         const delta=method==='item/agentMessage/delta';
         const message=(method==='item/started'||method==='item/completed') && p.item?.type==='agentMessage';
-        if ((method==='turn/moderationMetadata' && p.metadata!=null) ||
+        if (restrictedEvent ||
             (message && (p.item.phase==='final_answer' || (method==='item/completed' && p.item.phase==null))) ||
             (delta && p.phase==='final_answer')) commentaryOpen=false;
         const at=p.completedAtMs, now=Date.now();
@@ -766,11 +808,15 @@ export function execute(rpc, { member, threadId, cwd, input, wechat, onTool, onS
       if ((method === 'item/started' || method === 'item/completed') &&
           p.item?.type === 'agentMessage' && !visible(p.item,p.item.id)) return;
       if (method === 'item/agentMessage/delta' && !visible(p,p.itemId)) return;
+      if (!approving && (
+          (['item/started','item/completed'].includes(method) && p.item?.type==='agentMessage' &&
+            p.item.phase==='final_answer' && itemId(p.item.id)) ||
+          (method==='item/agentMessage/delta' && p.phase==='final_answer' && itemId(p.itemId)))) answerReady();
       if (preview) {
         if (method === 'item/started') preview.observe(p.item,'start',approving);
         if (method === 'item/completed') preview.observe(p.item,'complete',approving);
         if (method === 'item/agentMessage/delta') preview.delta(p,approving);
-        if (method === 'turn/moderationMetadata' && p.metadata != null) preview.close();
+        if (restrictedEvent) preview.close();
       }
       if (method===reviewCompleted && review===automatic) {
         // Notifications are final outcomes, never permission to retry a command.
@@ -788,7 +834,7 @@ export function execute(rpc, { member, threadId, cwd, input, wechat, onTool, onS
           typeof p.delta === 'string' && p.delta.trim()) progress('正在生成回复');
       if (method === 'item/completed') itemCompleted(p.item, true);
       if (method === 'item/started') toolStarted(p.item);
-      if (method === 'item/started' && Object.hasOwn(events, p.item?.type) &&
+      if (method === 'item/started' && Object.hasOwn(events, p.item?.type) && isPublic(p.item) &&
           (awaitingProgress || Date.now() - lastProgress >= 15000)) progress(events[p.item.type]);
     }
     rpc.onFailure = finish;
@@ -899,7 +945,8 @@ export class Codex {
       if(requested===automatic)onReview?.(review===automatic?'active':'manual');
       if(forked) await onFork?.(id);
       cancel.throwIfAborted();
-      const answer=await execute(rpc,{threadId:id,cwd:dir,input,wechat,onTool,onStage,onAnswerReady,
+      const answer=await execute(rpc,{threadId:id,cwd:dir,input,wechat,onStage,
+        onTool:onTool??wechatFeedback?.toolStarted,onAnswerReady:wechat||feishuFeedback?onAnswerReady:undefined,
         onCommentary:instructions && hints?.commentary ? text=>hints.commentary(text) : wechat&&!hints ? onCommentary : undefined,
         onAnswerDelta:this.section===sections.feishu?onAnswerDelta:undefined,
         review,onReview,onApproval,onPermissionIssue,onProgress,onRetry,onSteerReady,signal:cancel});

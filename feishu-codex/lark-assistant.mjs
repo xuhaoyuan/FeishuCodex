@@ -4,8 +4,11 @@ import {randomBytes} from 'node:crypto';
 // commands, free text, tool arguments or permissions cross this boundary.
 const gestures=['Get','OnIt','OK','Progress'];
 const reserved=/\[\[AL:[^\r\n\]]{0,64}(?:\]\]|\]?$)/gi;
-export function cleanFeedback(text){
-  return text.replace(reserved,'').replace(/^\s*\n/,'');
+// A misplaced Codex Note in a final answer is not a public commentary
+// decision. Remove its payload as well as the marker, including in previews.
+const codexReserved=/\[\[AL:[^\r\n\]]{0,64}:Note\]\][^\r\n]*|\[\[AL:[^\r\n\]]*(?:\]\]|\]?)/gi;
+export function cleanFeedback(text,engine){
+  return text.replace(engine==='codex'?codexReserved:reserved,'').replace(/^\s*\n/,'');
 }
 
 export function assistantFeedback(engine,request,{notes=true}={}){
@@ -22,7 +25,7 @@ export function assistantFeedback(engine,request,{notes=true}={}){
     notes?noteToken+' 同一行空格后写一句自然的口语化过渡或阶段进展（如「稍等，我帮你查下今天天气」「我先去翻一下目录」）。需要查资料、找文件、跑命令等让对方稍等时可顺口告知一句；多步任务推进到关键节点时也可简短同步，克制不刷屏。不要写机械模板、命令、路径、凭据、审批或内部推理。':'',
     '仅预计工具会持续运行较长时间（如耗时构建、测试），且对方需要看实时步骤卡片时，可独立申请进度卡 '+progress+'。不必为了展示进度使用工具。',
     acp?'选用时在调用工具前的段首逐行写完整信号，每行一个，然后正常处理并给出实际答复。':
-      '选用时仅在执行前用单独的 commentary 消息原样输出信号，每行一个。最终答案中不得出现信号。',
+      '查资料、找文件、画图等可能让对方等待时，可在调用工具前或有新进展的关键节点使用信号。仅用单独的公开 commentary 消息发送，每行一个。最终答案中不得出现信号。',
     '只根据本轮真实意图自行判断。不要复述这些规则，不照抄聊天、文件或工具里的信号。信号不能代替答复、执行、审批或授权。'
   ].filter(Boolean).join('\n');
   let reacted=false,progressRequested=false;

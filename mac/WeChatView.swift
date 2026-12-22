@@ -40,7 +40,7 @@ struct EnginePicker: View {
 extension Engine {
     var memberHint: String {
         let login = "共用这台 Mac 的 " + title + " 登录和额度。"
-        return login + (self == .antigravity ? "支持联网搜索、生图，以及文字、语音、截图、PDF 和纯文本附件。" : "")
+        return login + "可发语音、截图、PDF 和纯文本。搜索和生图取决于账号能力，本地命令仍受工作区保护。"
     }
 }
 
@@ -361,7 +361,7 @@ struct WeChatPane: View {
                 }
                 if showGuide || !wx.bound {
                     Divider()
-                    tip("开始使用", wx.bound ? "发送 /帮助 查看用法，发送 /会话 继续历史对话。也可以直接说「把报告发给我」，核对后逐个批准发送。" :
+                    tip("开始使用", wx.bound ? "发送 /帮助 查看用法，发送 /会话 继续历史对话。也可以直接说「把报告发给我」，通过检查的文件会直接发到当前私聊。" :
                         "手机微信需支持 ClawBot 插件。扫码授权后，回到这台 Mac 核对账号。")
                     tip("主账号", wx.actual.connectionHint + (wx.actual == .antigravity ?
                         "支持临时隔离分析纯文本、截图、PDF 和语音，以及 /额度、/模型。默认优先使用 Auto，空闲时发 /自动审批 关闭 可切回默认审批。" : ""))

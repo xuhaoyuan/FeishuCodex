@@ -52,13 +52,12 @@ test('sensitive commands, controls and expired challenges fail closed',async t=>
  assert.equal(await bridge.ask('oc_me','pwd'),false);assert.equal(bridge.pending,null);
  assert(!messages.join('').includes('password=private'));
 });
-test('cannot send files via path traversal or symlink, ordinary file needs approval',async t=>{
+test('cannot send files via path traversal or symlink, ordinary file goes directly to the bound chat',async t=>{
  const {msg,bridge,files,cwd}=fixture(t);
  writeFileSync(join(cwd,'demo.pdf'),'data');symlinkSync(join(cwd,'demo.pdf'),join(cwd,'link.pdf'));
  for(const arg of ['../demo.pdf','/tmp/demo.pdf','link.pdf','state.json'])await msg('/文件 '+arg);
  assert.equal(files.length,0);assert(!bridge.pending);
- await msg('/文件 demo.pdf');assert.equal(files.length,0);
- await msg('批准 '+bridge.pending.code);await bridge.job;assert.deepEqual(files,[join(cwd,'demo.pdf')]);
+ await msg('/文件 demo.pdf');assert(!bridge.pending);await bridge.job;assert.deepEqual(files,[join(cwd,'demo.pdf')]);
 });
 test('stop clears pending approvals',async t=>{
  const {msg,cfg,bridge}=fixture(t);
@@ -357,15 +356,13 @@ test('menu cancellation enforces PID, freshness and monotonic one-use requests',
   await msg('第二次审批');assert(!stop(now));assert(bridge.pending);
   assert(stop(tick(5)));await bridge.job;
 });
-test('file approval may be denied from menu but an in-progress upload stays busy',async t=>{
+test('direct upload stays busy and cannot be interrupted from the menu',async t=>{
   const {cfg,msg,bridge,health,tick,stop,cwd,files}=monitored(t);
   writeFileSync(join(cwd,'demo.pdf'),'demo');
-  await msg('/文件 demo.pdf');const old=bridge.pending.code;
-  assert(stop(tick(100)));await bridge.job;assert.equal(health().activity,'idle');
-  await msg('批准 '+old);assert.equal(files.length,0);
+  await msg('批准 12345678');assert.equal(files.length,0);
   const block=Promise.withResolvers();
   cfg.lark.file=()=>block.promise;
-  await msg('/文件 demo.pdf');await msg('批准 '+bridge.pending.code);
+  await msg('/文件 demo.pdf');assert(!bridge.pending);
   assert.equal(health().activity,'uploading');
   assert(!stop(tick(100)));await msg('/切换 2');assert.equal(bridge.project.name,'默认');
   block.resolve();await bridge.job;
@@ -498,22 +495,28 @@ test('cancelled and expired cards cannot authorize a later task',async t=>{
   assert.equal(bridge.receive(clickCard(cards[1],{messageId:'om_card_2'})),false);
   assert.match(updates.at(-1).card.header.title.content,/取消/);
 });
-test('card send failure or DM mismatch denies by default and never triggers file upload',async t=>{
+test('card failure or DM mismatch cannot approve a file modification',async t=>{
   const {cfg,msg,bridge,files,cwd}=fixture(t);
-  writeFileSync(join(cwd,'test.pdf'),'ok');
+  cfg.agent.run=async x=>{
+    if(await x.onApproval({kind:'command',cwd,command:'touch test.pdf'}))files.push('unexpected');
+    return {text:'done',threadId:'thread'};
+  };
   for(const card of [async()=>{throw Error('failed')},async()=>({chatId:'oc_other',messageId:'om_wrong'})]){
-    cfg.lark.card=card; await msg('/文件 test.pdf'); await bridge.job;
+    cfg.lark.card=card; await msg('修改文件'); await bridge.job;
     assert(!bridge.pending);assert.equal(files.length,0);
   }
 });
 test('a failed card update cannot replay an approval or convert rejection to acceptance',async t=>{
   const {bridge,cfg,msg,cards,messages,files,cwd}=fixture(t);
-  writeFileSync(join(cwd,'test.pdf'),'ok');
+  cfg.agent.run=async x=>{
+    if(await x.onApproval({kind:'command',cwd,command:'touch test.pdf'}))files.push('unexpected');
+    return {text:'done',threadId:'thread'};
+  };
   cfg.lark.updateCard=async()=>{throw Error('fail')};
-  await msg('/文件 test.pdf');const e=clickCard(cards[0],{decision:'deny'});
+  await msg('修改文件');const e=clickCard(cards[0],{decision:'deny'});
   assert(bridge.receive(e));await bridge.job;
   assert.equal(bridge.receive({...e,decision:'approve'}),false);
-  assert.equal(files.length,0);assert.match(messages.at(-1),/已拒绝/);
+  assert.equal(files.length,0);assert.match(messages.join(''),/已拒绝/);
 });
 
 test('legacy settings and explicit bindings instantiate only the selected local agent',async()=>{
@@ -660,7 +663,7 @@ function wechatFixture(t,options={}){
   return {...f,envelope,msg:(text,patch)=>f.bridge.receive(envelope(text,patch))};
 }
 
-test('WeChat accepts only owner DM after binding, requires a file approval and never sends cards',async t=>{
+test('WeChat accepts only owner DM after binding, directly sends attachments and never sends cards',async t=>{
   const {cfg,msg,messages,files,cards,calls,bridge,cwd}=wechatFixture(t);
   for(const patch of [
     {senderId:'someone@im.wechat'}, {chatId:'someone@im.wechat'}, {createTime:cfg.boundAt-1},
@@ -675,13 +678,12 @@ test('WeChat accepts only owner DM after binding, requires a file approval and n
   assert.equal(bridge.activity,'idle');
   writeFileSync(join(cwd,'test.pdf'),'fixture');
   await msg('/文件 test.pdf');
-  assert.equal(bridge.activity,'approval');
-  assert.match(messages.at(-1),/文件发送审批.*test\.pdf/s);
-  assert.equal(files.length,0);
-  await msg('拒绝 '+bridge.pending.code);
   await bridge.job;
   assert.equal(bridge.activity,'idle');
-  assert.equal(files.length+cards.length+calls.length,0);
+  assert.ok(!bridge.pending);
+  assert.equal(files.length,1);
+  assert.equal(files[0].name,'test.pdf');
+  assert.equal(cards.length+calls.length,0);
 });
 
 test('WeChat demo text decisions are private, time limited and consumed only once',async t=>{
