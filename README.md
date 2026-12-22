@@ -2,9 +2,11 @@
 
 在个人微信或飞书里私聊自己的机器人，让 Mac 上的 Codex 或 Antigravity 回答问题、修改文件或运行命令。两个渠道可以单独启用，也可以同时运行。例如用微信连接 Codex，用飞书连接 Antigravity。
 
-[下载 AgentLink 1.16.0（Apple 芯片）](https://github.com/xuhaoyuan/FeishuCodex/releases/download/v1.16.0/AgentLink-1.16.0-arm64.dmg) · [发布记录](https://github.com/xuhaoyuan/FeishuCodex/releases) · [使用指南](GUIDE.md) · [AI 配置规则](mac/AI-SETUP.md)
+[下载 AgentLink 1.16.1（Apple 芯片）](https://github.com/xuhaoyuan/FeishuCodex/releases/download/v1.16.1/AgentLink-1.16.1-arm64.dmg) · [发布记录](https://github.com/xuhaoyuan/FeishuCodex/releases) · [使用指南](GUIDE.md) · [AI 配置规则](mac/AI-SETUP.md)
 
 <img src="mac/QuickPanel.png" width="326" alt="AgentLink 菜单栏快捷面板，显示两个渠道的连接状态、智能体、工作区和接电防休眠开关">
+
+**1.16.1（构建号 39）**　Codex 与 Antigravity 受保护微信成员新增会话能力版本标记：升级后直接续聊旧会话时自动覆盖旧回复中的「离线 / 无法联网 / 需手动审批」等过时限制，不打断用户上下文，也无需手动 `/新建`。
 
 **1.16.0（构建号 38）**　用 Codex 在微信或飞书里说「把报告发给我」，通过检查的文件和生成图片会直接发到当前私聊，无需逐个批准。助手按需同步进展。受保护的微信成员可以使用账号支持的云端搜索和生图，本机命令仍然断网，文件操作限于当前授权工作区。
 

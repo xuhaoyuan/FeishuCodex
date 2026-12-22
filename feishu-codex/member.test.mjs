@@ -397,3 +397,30 @@ test('protected PDF pages use a bundled offline renderer, fail closed and stay o
   assert.doesNotMatch(JSON.stringify(saved),/data:image|%PDF-|\/inbox\//);
   assert.deepEqual(readdirSync(f.cwd),[]);
 });
+
+test('resuming a pre-upgrade Codex member thread injects a one-shot capability upgrade anchor and stamps cap version',async t=>{
+  const f=setup(t),{cfg,base,cwd}=f;
+  const trace=fake(f,'ok');
+  const open=async()=> (await bindAgent(cfg,'wechat',base,cfg.memberID)).agent;
+  const a=await open();
+  const threadId=key();
+  // Seed a legacy pre-1.16.0 history row (no cap field) whose prior reply claimed offline.
+  writeFileSync(join(base,'member-history.json'),JSON.stringify({
+    scope:a.historyScope,
+    rows:[{cwd,id:threadId,updatedAt:Math.floor(Date.now()/1000)-60,title:'旧离线对话',
+      turns:[{user:'今天股票走势',assistant:'抱歉，我目前无法联网获取实时行情数据。'}]}],
+  }));
+  const resumed=await open();
+  await resumed.run({cwd,threadId,text:'分析一下今日股市为什么普跌'});
+  const firstInput=trace().filter(r=>r.method==='turn/start').at(-1).p.input[0].text;
+  assert.match(firstInput,/【环境能力已升级】/);
+  assert.match(firstInput,/web_search/);
+  assert.match(firstInput,/今天股票走势/);
+  const saved=JSON.parse(readFileSync(join(base,'member-history.json'),'utf8'));
+  assert.equal(saved.rows[0].cap,2);
+  // Subsequent turn in the same thread must not repeat the one-shot upgrade banner.
+  await resumed.run({cwd,threadId,text:'再看下明天关注点'});
+  const secondInput=trace().filter(r=>r.method==='turn/start').at(-1).p.input[0].text;
+  assert.doesNotMatch(secondInput,/【环境能力已升级】/);
+  assert.match(secondInput,/以本轮最新系统说明为准/);
+});

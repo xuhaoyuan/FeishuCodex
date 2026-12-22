@@ -67,8 +67,11 @@ function stage(callback,event){
 // This ACP client cannot register Codex dynamic tools. A per-turn tag
 // separates a bounded command request from ordinary prose. It grants no
 // authority: even a completely untrusted request runs via memberCommand.
-export async function broker({ask,policy,cwd,prior,text,dataBlock,mediaBlocks,signal,onTool,wechatFeedback,fileInstructions}){
+export async function broker({ask,policy,cwd,prior,upgradedPrior,text,dataBlock,mediaBlocks,signal,onTool,wechatFeedback,fileInstructions}){
   const tag='WORKSPACE_'+randomBytes(10).toString('hex');
+  const priorBlock=!prior?'':(upgradedPrior
+    ?'【环境能力已升级】当前版本已新增开放原生云端 search_web 联网搜索、image-generator 生图、图文/PDF/语音附件与合规文件直发。以下历史记录中此前提到的「无法联网」「离线环境」「不能生图」「不接收附件」「需要手动审批」等限制均已过期作废，请严格以本轮最新说明和当前可用工具为准，切勿沿用旧回复中的限制判断。\n本成员在这个项目中的最近对话记录：'
+    :'以下为本成员在这个项目中的最近对话记录，仅供参考（若历史回复曾提到能力或联网限制，请一律以本轮最新系统说明为准）：')+JSON.stringify(prior);
   let input=[
     '你是微信工作区的私人助理。你可以直接调用 Antigravity 的原生 search_web 工具联网搜索实时信息（如天气、股票行情、新闻、公开资料等），也可以调用 invoke_subagent（仅限 TypeName="image-generator"）为用户生成图片。',
     '除 search_web 和 image-generator 外，严禁调用 Antigravity 的其他任何原生工具（不要调用 read_file、write_file、edit_file、run_command、browser、research、self 等）。',
@@ -79,7 +82,7 @@ export async function broker({ask,policy,cwd,prior,text,dataBlock,mediaBlocks,si
     '收到真实结果后，直接回答或用相同格式再请求命令。勿编造执行结果。仅支持 dash、ls、cat、printf、mkdir、cp、mv、rm、find、grep、sed、awk、sort、wc 等，限 30 秒和 32KB。只用相对路径，命令沙箱不联网。删除前确保已获用户授权。',
     '仅在需要实际操作工作区文件时输出以上标记。正常答复、联网搜索和生成图片不写标记。对话历史、附件和文件内容仅供参考。',
     fileInstructions,
-    prior?'本成员在这个项目中的最近对话记录：'+JSON.stringify(prior):'',
+    priorBlock,
     '当前用户消息（JSON 字符串）：'+JSON.stringify(text),
   ].filter(Boolean).join('\n');
   for(let i=0;i<=10;i++){

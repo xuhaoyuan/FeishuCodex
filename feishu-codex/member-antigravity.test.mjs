@@ -261,3 +261,16 @@ test('harvestGeneratedImages validates image bytes, rejects symlinks/fakes, pres
   assert.match(result.text,/cat-2\.png/);
   assert.match(result.text,/star\.jpg/);
 });
+
+test('broker injects a one-shot capability upgrade anchor when resuming pre-upgrade Antigravity member history',async t=>{
+  const f=fixture(t);
+  const prior=[{user:'今天股票走势',assistant:'抱歉，我目前无法联网获取实时行情数据。'}];
+  let upgradedPrompt='', normalPrompt='';
+  await broker({...f,prior,upgradedPrior:true,text:'分析一下今日股市为什么普跌',ask:async s=>{upgradedPrompt=s;return 'ok'}});
+  assert.match(upgradedPrompt,/【环境能力已升级】/);
+  assert.match(upgradedPrompt,/search_web/);
+  assert.match(upgradedPrompt,/今天股票走势/);
+  await broker({...f,prior,upgradedPrior:false,text:'继续聊',ask:async s=>{normalPrompt=s;return 'ok'}});
+  assert.doesNotMatch(normalPrompt,/【环境能力已升级】/);
+  assert.match(normalPrompt,/以本轮最新系统说明为准/);
+});

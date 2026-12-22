@@ -9,6 +9,7 @@ import {analysisBlock,analysisMedia,checkMemberAttachment,imageExtension} from '
 import {memberCommand} from './member-command.mjs';
 
 const uuid=/^[0-9A-F]{8}-(?:[0-9A-F]{4}-){3}[0-9A-F]{12}$/;
+const memberCapVersion=2;
 const hash=value=>createHash('sha256').update(value).digest('hex');
 const fail=()=>{throw Error('当前账号或项目无法确认成员工作区保护，已停止。请在 Mac 上检查智能体版本与配置。')};
 const empty=list=>Array.isArray(list)&&list.length===0;
@@ -230,6 +231,7 @@ export class MemberAgent {
   async run({cwd,text,threadId,attachments=[],wechatFeedback,fileInstructions,onAnswerReady,onTool,onRetry,signal}){
     this.policy.check(cwd);
     const prior=this.rows.find(row=>row.cwd===cwd&&row.id===threadId);
+    const upgradedPrior=Boolean(prior&&(prior.cap??1)<memberCapVersion);
     const agy=this.policy.engine==='antigravity';
     if(threadId&&!prior)throw Error((agy?'Antigravity':'Codex')+' 成员会话已失效。发 /新建 继续。');
     const stop=new AbortController(),files=[];
@@ -250,7 +252,7 @@ export class MemberAgent {
         }
         const {protectedTurn}=await import('./member-antigravity.mjs');
         const outcome=await protectedTurn({bin:this.bin,base:this.base,policy:this.policy,cwd,text,prior:prior?.turns,
-          dataBlock,mediaBlocks,signal:abort,onTool,wechatFeedback,fileInstructions});
+          upgradedPrior,dataBlock,mediaBlocks,signal:abort,onTool,wechatFeedback,fileInstructions});
         abort.throwIfAborted();
         onAnswerReady?.();
         const answer=typeof outcome==='string'?outcome:outcome.text;
@@ -290,7 +292,12 @@ export class MemberAgent {
       this.policy.check(cwd);
       const input=await prepareInput(this.base,cwd,text,attachments,files,this.policy,abort,this.safeText);
       const current=input[0].text;
-      if(prior)input.unshift({type:'text',text:'以下为本会话最近的对话记录，仅供参考。\n'+JSON.stringify(prior.turns)});
+      if(prior){
+        const prefix=upgradedPrior
+          ?'【环境能力已升级】当前版本已新增开放原生云端 web_search 联网搜索、image_generation 生图、图文/PDF/语音附件与合规文件直发。以下历史记录中此前提到的「无法联网」「离线环境」「不能生图」「不接收附件」「需要手动审批」等限制均已过期作废，请严格以本轮最新说明和当前可用工具为准，切勿沿用旧回复中的限制判断。\n以下为本会话最近的对话记录，仅供参考：\n'
+          :'以下为本会话最近的对话记录，仅供参考（若历史回复曾提到能力或联网限制，请一律以本轮最新系统说明为准）：\n';
+        input.unshift({type:'text',text:prefix+JSON.stringify(prior.turns)});
+      }
       abort.throwIfAborted();
       this.policy.check(cwd);
       const member={profile,imageWorkspace:{cwd,check:()=>this.policy.check(cwd)},command:async args=>{
@@ -321,7 +328,7 @@ export class MemberAgent {
     const key=threadId??randomUUID();
     const turns=[...(prior?.turns??[]),{user:this.safeText(current).slice(0,4000),
       assistant:this.safeText(text.split(/\[\[ALFILE:/i,1)[0].trimEnd()).slice(0,4000)}].slice(-8);
-    const row={cwd,id:key,updatedAt:Math.floor(Date.now()/1000),turns,
+    const row={cwd,id:key,cap:memberCapVersion,updatedAt:Math.floor(Date.now()/1000),turns,
       title:prior?.title??(attached?'附件对话':this.safeText(current).replace(/\s+/g,' ').slice(0,48))};
     this.rows=[row,...this.rows.filter(x=>x.id!==key)].slice(0,40);
     this.history.write({scope:this.historyScope,rows:this.rows});
