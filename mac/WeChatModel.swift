@@ -32,7 +32,7 @@ struct WeChatProfile: Codable, AssistantPreferences {
     var engineNoticeID: UUID?
     var assistantMode: Bool?
     var assistantModeAt: Int64?
-    var supportsAssistant: Bool { memberID == nil && memberAccess == nil && engine == .codex }
+    var supportsAssistant: Bool { memberID == nil && memberAccess == nil }
     mutating func applyEngine(_ selected:Engine, bin:String, node:String, recordSwitch:Bool) {
         if engine != selected {
             setAssistantMode(false)
@@ -551,7 +551,7 @@ enum WeChatKeychain {
     }
     var canChangeAssistant: Bool {
         memberID == nil && profile?.supportsAssistant == true && !locked && !busy &&
-            (profile?.usesAssistant == true || (!expired && engine == .codex && pendingProjects == nil))
+            (profile?.usesAssistant == true || (!expired && engine == profile?.engine && pendingProjects == nil))
     }
     func setAssistantMode(_ value: Bool) {
         readHealth()

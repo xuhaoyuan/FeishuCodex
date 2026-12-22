@@ -8,7 +8,7 @@ const object=value=>value!==null&&typeof value==='object'&&!Array.isArray(value)
 
 // Never extract JSON from prose or pick the last of conflicting decisions.
 // JSON.parse silently drops duplicate names, including escaped equivalents.
-function decision(text){
+export function parseDecision(text){
   if(typeof text!=='string'||Buffer.byteLength(text)>65536)invalid();
   let keys=0;
   function inspect(value,depth){
@@ -27,6 +27,7 @@ function decision(text){
   if(keys!==separators)invalid();
   return result;
 }
+const decision=parseDecision;
 
 // The planner has no command handler, file/image resolver, approval path,
 // steering or retry. Only a live, public final answer from this turn counts.

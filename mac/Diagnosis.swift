@@ -69,7 +69,7 @@ struct DiagnosisResult: Codable, Equatable {
         case runtime_error, protection_unavailable, bot_not_ready, identity_mismatch, permissions_missing
         case unreadable, expired, offline, busy, workspace_missing, legacy_service, bundle_incomplete
         case lark_cli_unavailable, connecting, request_pending, recent_failure
-        case codex_not_enabled, codex_auth_required, codex_limit, codex_access_denied, codex_permission_unsupported
+        case codex_not_enabled, codex_auth_required, codex_limit, codex_access_denied, codex_permission_unsupported, codex_policy_mismatch
         case agy_permission_scope, agy_permission_unsupported, agy_permission_denied, agy_permission_timeout
         case agy_approval_undelivered, agy_permission_changed, agy_empty_reply
         case agy_auth_required, agy_attachment_unavailable, file_blocked, file_changed

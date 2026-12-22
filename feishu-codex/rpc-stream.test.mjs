@@ -61,7 +61,7 @@ async function peer(){
       chunk('too late');
     }
     if(method==='thread/start')reply({thread:{id:threadId,cwd},cwd,approvalPolicy:'on-request',
-      approvalsReviewer:'user',sandbox:{type:'workspaceWrite',writableRoots:[],networkAccess:false}});
+      approvalsReviewer:'user',runtimeWorkspaceRoots:[cwd],sandbox:{type:'workspaceWrite',writableRoots:[],networkAccess:false}});
     if(method==='threadSection/list')reply({data:[{id:'one',name:'FeishuCodex'},{id:'two',name:'WechatCodex'}]});
     if(method==='thread/section/move')reply({});
     if(method==='turn/interrupt'){delta('late');reply({});}

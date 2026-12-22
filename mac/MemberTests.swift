@@ -93,12 +93,17 @@ import SwiftUI
         precondition(assistantWire["assistantMode"] as? Bool == true && assistantWire["assistantModeAt"] as? Int64 == grant)
         precondition(assistant.key==owner.key && assistant.projects==owner.projects && assistant.engineNoticeID==nil)
         assistant.applyEngine(.antigravity,bin:"/test/agy",node:owner.node,recordSwitch:true)
-        precondition(!assistant.usesAssistant && !assistant.setAssistantMode(true))
+        precondition(!assistant.usesAssistant && assistant.supportsAssistant)
+        precondition(assistant.setAssistantMode(true) && assistant.usesAssistant)
+        let agyGrant=assistant.assistantModeAt!
+        precondition(agyGrant>grant)
+        let agyAssistantWire=try JSONSerialization.jsonObject(with:assistant.bootData(personal)) as! [String:Any]
+        precondition(agyAssistantWire["engine"] as? String == "antigravity" && agyAssistantWire["assistantMode"] as? Bool == true && agyAssistantWire["assistantModeAt"] as? Int64 == agyGrant)
         assistant.applyEngine(.codex,bin:owner.bin,node:owner.node,recordSwitch:true)
         let disabled=try JSONSerialization.jsonObject(with:assistant.bootData(personal)) as! [String:Any]
-        precondition(disabled["assistantMode"] as? Bool == false && (disabled["assistantModeAt"] as! Int64)>grant)
+        precondition(disabled["assistantMode"] as? Bool == false && (disabled["assistantModeAt"] as! Int64)>agyGrant)
         precondition(!assistant.usesAssistant && assistant.setAssistantMode(true) && assistant.setAssistantMode(false))
-        precondition(!assistant.usesAssistant && assistant.assistantModeAt!>grant)
+        precondition(!assistant.usesAssistant && assistant.assistantModeAt!>agyGrant)
         precondition(originalBody["memberID"]==nil && originalBody["memberAccess"]==nil && originalBody["memberEngineAt"]==nil)
         var both=owner
         both.alternateBin="/test/agy"
@@ -122,11 +127,14 @@ import SwiftUI
             precondition(payload["memberAccessAt"] as? Int64 == family.boundAt)
             precondition(payload["memberEngineAt"]==nil)
             precondition(payload["assistantMode"]==nil && payload["assistantModeAt"]==nil)
-            var forged=loaded
-            precondition(!forged.setAssistantMode(true))
-            forged.assistantMode=true
-            forged.assistantModeAt=time()
-            precondition(!forged.usesAssistant && (try? forged.bootData(family))==nil)
+            for engine:Engine in [.codex,.antigravity] {
+                var forged=loaded
+                if engine == .antigravity { forged.applyEngine(.antigravity,bin:"/test/agy",node:owner.node,recordSwitch:false) }
+                precondition(!forged.setAssistantMode(true))
+                forged.assistantMode=true
+                forged.assistantModeAt=time()
+                precondition(!forged.usesAssistant && (try? forged.bootData(family))==nil)
+            }
             try engineSelection(loaded,login:family,work:work,unshared:another)
             var changed=loaded
             changed.renewAccess()

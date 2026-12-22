@@ -237,6 +237,22 @@ if (process.argv[2] === 'acp') {
     return {home,cwd,outside,file,prompt,events,requests};
   }
   const trace=here=>readFileSync(join(here,'trace'),'utf8').trim().split('\n');
+  test('registers native sessions before prompting, even after a disconnect or unconfirmed fork',async t=>{
+    const worker=new Antigravity({bin,idleMs:0}),seen=[];
+    t.after(()=>worker.close());
+    worker.setSessionRegistry({mark:id=>seen.push(id)});
+    await assert.rejects(worker.run({cwd:dir('offer-auto'),text:'disconnect'}));
+    assert.deepEqual(seen,['new']);
+    await worker.run({cwd:dir('offer-auto'),threadId:'recent',text:'hello'});
+    assert.deepEqual(seen,['new','recent']);
+    await assert.rejects(worker.fork(dir('fork-invisible'),'recent'));
+    assert.deepEqual(seen,['new','recent','copy']);
+    const here=dir('offer-auto');
+    worker.setSessionRegistry({mark(){throw Error('no registry')}});
+    await assert.rejects(worker.run({cwd:here,text:'hello'}));
+    assert.ok(trace(here).includes('session/new'));
+    assert.ok(!trace(here).some(x=>x.startsWith('session/prompt')));
+  });
   test('explicit fork validates the source, then reopens only the persisted branch in a fresh peer without a prompt',async()=>{
     for(const [name,method] of [['fork-resume','session/resume'],['fork-load-only','session/load']]){
       const here=dir(name);

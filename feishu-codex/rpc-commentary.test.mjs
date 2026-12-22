@@ -22,7 +22,7 @@ async function server(){
     if(method==='initialize'||method==='thread/section/move')reply({});
     if(method==='threadSection/list')reply({data:[{id:'wx',name:'WechatCodex'},{id:'fs',name:'FeishuCodex'}]});
     if(method==='thread/start')reply({thread:{id:threadId,cwd},cwd,approvalPolicy:'on-request',
-      approvalsReviewer:'user',sandbox:{type:'workspaceWrite',writableRoots:[],networkAccess:false}});
+      approvalsReviewer:'user',runtimeWorkspaceRoots:[cwd],sandbox:{type:'workspaceWrite',writableRoots:[],networkAccess:false}});
     if(method==='turn/start'){
       const mode=p.input[0].text;
       if(mode==='messages'||mode==='terminal'){

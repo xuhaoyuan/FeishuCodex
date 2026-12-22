@@ -84,7 +84,7 @@ struct Config:Codable, AssistantPreferences {
     var engineNoticeID:UUID?
     var assistantMode:Bool?
     var assistantModeAt:Int64?
-    var supportsAssistant:Bool {bindings.feishu == .codex}
+    var supportsAssistant:Bool {bindings.feishu == .codex || bindings.feishu == .antigravity}
     var paths: Paths {Paths(node:node ?? "",codex:codex,lark:lark,agy:agy ?? "")}
     static func updated(from previous:Config?,result:Report,projects:[Project],reset:Bool=false,enabled:Bool=true)->Config {
         let switched = previous != nil && !reset && previous?.bindings.feishu != result.engine
@@ -142,7 +142,7 @@ struct Health:Codable,Equatable {
 
 // No service response, account identifier, command or file path is shown here.
 enum AgentFailure:String,CaseIterable {
-    case codex_not_enabled, codex_auth_required, codex_limit, codex_access_denied, codex_permission_unsupported
+    case codex_not_enabled, codex_auth_required, codex_limit, codex_access_denied, codex_permission_unsupported, codex_policy_mismatch
     case agy_permission_scope, agy_permission_unsupported, agy_permission_denied, agy_permission_timeout
     case agy_approval_undelivered, agy_permission_changed, agy_empty_reply
     case agy_auth_required, agy_attachment_unavailable, file_blocked, file_changed
@@ -162,6 +162,8 @@ enum AgentFailure:String,CaseIterable {
             return ("Codex 限额","Codex 已达到用量或频率上限。请检查剩余额度，稍后再试。")
         case .codex_access_denied:
             return ("访问被拒","Codex 拒绝了上次请求。请检查所选模型和组织的访问权限。")
+        case .codex_policy_mismatch:
+            return ("项目权限不符","Codex 返回的审批方式或沙箱范围与当前工作区不符，任务未发送。请检查 Codex 版本和项目权限，原会话已保留。")
         case .codex_permission_unsupported:
             return ("无法审批","Codex 请求的权限无法单次批准。请缩小操作范围，或在 Mac 上手动处理。")
         case .agy_permission_scope:

@@ -8,6 +8,13 @@ import { searchRow } from './session-search.mjs';
 import { isOwnerPath, ordinaryComponent } from './local-path.mjs';
 import { analysisBlock, analysisMedia, imageExtension } from './inbox.mjs';
 
+// The macOS app also ships with Node 20, before Promise.withResolvers.
+export function deferred() {
+  let resolve, reject;
+  const promise = new Promise((ok, fail) => { resolve=ok; reject=fail; });
+  return {promise, resolve, reject};
+}
+
 class AgentError extends Error {
   constructor(message) { super('Antigravity ' + message); }
 }
@@ -617,7 +624,7 @@ class Connection {
     turn.hints?.discard?.();
     endStage(turn,toolId);
     this.calls.set(toolId,tool);
-    const permissionDone = Promise.withResolvers();
+    const permissionDone = deferred();
     const finish = (result,issue) => {
       if (this.permission?.finish !== finish) return;
       clearTimeout(this.permission.timer);
@@ -710,6 +717,7 @@ class Connection {
     const info=await this.request('session/fork',{sessionId:threadId,cwd:this.cwd,mcpServers:[]});
     if (!validId(info.sessionId) || existingIds.has(info.sessionId) ||
         !sameProject({cwd:this.cwd,...info},this.cwd)) throw error('无法核对新分支，原会话未切换。');
+    this.ownSessions?.mark(info.sessionId);
     return info.sessionId;
   }
   async open(threadId) {
@@ -722,6 +730,9 @@ class Connection {
     const sessionId=threadId??info.sessionId;
     if (!validId(sessionId) || (info.sessionId!=null && info.sessionId!==sessionId) ||
         !sameProject({cwd:this.cwd,...info},this.cwd)) throw error('会话或工作目录不匹配。');
+    // Mark before any prompt. A failed or cancelled first turn can still
+    // leave a persistent session visible to another channel's assistant.
+    this.ownSessions?.mark(sessionId);
     const catalog = extractCatalog(info);
     if (catalog.models.length || catalog.efforts.length || catalog.model || catalog.effort) this.catalog = catalog;
     return {sessionId,info};
@@ -801,7 +812,7 @@ class Connection {
     if (preferAuto) onReview?.(mode==='auto'?'active':'manual');
     const steerCallback=!this.isolated && typeof onSteerReady==='function' ? onSteerReady : undefined;
     // Ignore replayed content and permission requests until our own prompt begins.
-    const done=Promise.withResolvers();
+    const done=deferred();
     done.promise.catch(()=>{});
     const turn=this.turn={sessionId,mode,onApproval,onPermissionIssue,onProgress,onAnswerDelta,hints,onStage,
       onSteerReady:steerCallback,wechat,text:'',active:new Map(),finished:new Set(),
@@ -850,7 +861,7 @@ class Connection {
         const nextId=++this.sequence;
         turn.promptId=nextId;
         promptIds.push(nextId);
-        const handoff=Promise.withResolvers();
+        const handoff=deferred();
         turn.steers.set(prevId,{nextId,resolve:handoff.resolve});
         this.pending.set(nextId,{method:'session/prompt',isSteer:true,prevId,resolve:()=>{},reject:()=>{}});
         this.send({id:nextId,method:'session/prompt',params:{sessionId,prompt:[{type:'text',text:followText}]}});
@@ -999,8 +1010,11 @@ function dirIdentity(dir) {
   return st.isDirectory()?String(st.dev)+':'+String(st.ino):null;
 }
 
+export { describe as describeAcpPermission, restricted as isRestrictedAcpPart, privateChunk as isPrivateAcpChunk, autoReviewReason };
+
 export class Antigravity {
   #active=new Set();
+  #ownSessions;
   #channel;
   #warm=null;
   #idleMs;
@@ -1010,6 +1024,12 @@ export class Antigravity {
     this.bin=bin;
     this.#channel=channel;
     this.#idleMs=idleMs;
+  }
+  setSessionRegistry(registry) { this.#ownSessions=registry; }
+  #connect(cwd) {
+    const rpc=new Connection(this.bin,cwd);
+    rpc.ownSessions=this.#ownSessions;
+    return rpc;
   }
   async #dropWarm() {
     const warm=this.#warm;
@@ -1035,7 +1055,7 @@ export class Antigravity {
     try {
       if (!isAbsolute(dir)) throw error('需要指定绝对项目路径。');
       signal.throwIfAborted();
-      rpc=new Connection(this.bin,realpathSync(dir));
+      rpc=this.#connect(realpathSync(dir));
       this.#active.add(rpc);
       abort=()=>rpc.cancel(signal.reason?.name==='TimeoutError'?error('任务已超时。'):undefined);
       signal.addEventListener('abort',abort,{once:true});
@@ -1167,7 +1187,7 @@ export class Antigravity {
       } else {
         await this.#dropWarm();
         activeSignal.throwIfAborted();
-        rpc=new Connection(this.bin,realCwd);
+        rpc=this.#connect(realCwd);
         this.#active.add(rpc);
       }
       abort=()=>rpc.cancel(activeSignal.reason?.name==='TimeoutError'?error('任务已超时。'):undefined);

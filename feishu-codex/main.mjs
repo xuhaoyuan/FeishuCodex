@@ -5,7 +5,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Codex } from './codex.mjs';
-import { agentErrors, Bridge, storeState, safeText } from './bridge.mjs';
+import { agentErrors, Bridge, markLinkedAntigravity, storeState, safeText } from './bridge.mjs';
 import { Lark } from './lark.mjs';
 
 // A route is fixed for the lifetime of its listener. Never silently send a
@@ -246,21 +246,71 @@ export function monitor(base, { now = Date.now, pid = process.pid } = {}) {
   };
 }
 
+// Pre-upgrade accounts may be paused, using Codex now, or still starting.
+// Mark their linked sessions before the very first ACP list. Only read our
+// own state indexes, never credentials, conversation files or attachments.
+function indexAntigravityBindings(root,own){
+  const directory=path=>{
+    const st=lstatSync(path,{throwIfNoEntry:false});
+    if(!st)return false;
+    if(!st.isDirectory()||st.uid!==process.getuid()||(st.mode&0o022))throw Error('invalid_assistant_index');
+    return true;
+  };
+  const index=base=>{
+    // A running worker atomically replaces state.json. Validate and read
+    // the same descriptor, accepting either complete version of the index.
+    let fd;
+    try{fd=openSync(resolve(base,'state.json'),constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK)}
+    catch(e){if(e.code==='ENOENT')return;throw Error('invalid_assistant_index')}
+    try{
+      const st=fstatSync(fd);
+      if(!st.isFile()||st.uid!==process.getuid()||(st.mode&0o022)||st.nlink>1||st.size>16*1024*1024)
+        throw Error('invalid_assistant_index');
+      markLinkedAntigravity(JSON.parse(readFileSync(fd,'utf8')),own);
+    }finally{closeSync(fd)}
+  };
+  if(!directory(root))throw Error('invalid_assistant_index');
+  index(root);
+  const wechat=resolve(root,'wechat');
+  if(!directory(wechat))return;
+  for(const name of readdirSync(wechat)){
+    if(!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(name))continue;
+    const dir=resolve(wechat,name);
+    if(directory(dir))index(dir);
+  }
+}
+
 // A saved opt-in is scoped to this primary binding. Member workers never
-// construct a browser of desktop threads, even with owner-equivalent rights.
-export async function bindAssistant({cfg,channel,base,binding,lockRoot,acquire,log}){
-  if(cfg.assistantMode!==true||binding.engine!=='codex'||binding.member)return;
+// construct a browser of local CLI/desktop threads, even with owner-equivalent rights.
+export async function bindAssistant({cfg,channel,base,binding,lockRoot,acquire,ownSessions,log}){
+  if(cfg.assistantMode!==true||!['codex','antigravity'].includes(binding.engine)||binding.member)return;
   const since=cfg.assistantModeAt;
   if(!Number.isSafeInteger(since)||since<=0||since>Date.now()+30000||
      (channel==='wechat'&&since<cfg.boundAt))return;
   const {PersonalAssistant}=await import('./assistant.mjs');
+  if(binding.engine==='antigravity'){
+    const {AntigravityAssistantModel}=await import('./assistant-antigravity-model.mjs');
+    const {AntigravityAssistantThreads,OwnSessions}=await import('./assistant-antigravity-threads.mjs');
+    const bin=channel==='wechat'?cfg.bin:cfg.agy;
+    if(typeof bin!=='string'||!isAbsolute(bin)||/[\0\r\n]/.test(bin))return;
+    const own=ownSessions??new OwnSessions(resolve(lockRoot,'../assistant-own-agy'));
+    indexAntigravityBindings(resolve(lockRoot,'..'),own);
+    return new PersonalAssistant({projects:cfg.projects,
+      threads:new AntigravityAssistantThreads({bin,ownSessions:own}),
+      model:new AntigravityAssistantModel({bin,base}),acquire,
+      sharedDir:resolve(lockRoot,'../assistant-claims-antigravity'),
+      store:storeState(resolve(base,'assistant-antigravity-state.json')),since,
+      scope:[channel,binding.engine,cfg.owner,cfg.appId??cfg.botId,cfg.boundAt],
+      engine:'antigravity',safeText,log});
+  }
   const {AssistantModel}=await import('./assistant-model.mjs');
   const {AssistantThreads}=await import('./assistant-threads.mjs');
   const bin=channel==='wechat'?cfg.bin:cfg.codex;
+  if(typeof bin!=='string'||!isAbsolute(bin)||/[\0\r\n]/.test(bin))return;
   return new PersonalAssistant({projects:cfg.projects,threads:new AssistantThreads({bin}),
     model:new AssistantModel({bin,base}),acquire,sharedDir:resolve(lockRoot,'../assistant-claims'),
     store:storeState(resolve(base,'assistant-state.json')),since,
-    scope:[channel,cfg.owner,cfg.appId??cfg.botId,cfg.boundAt],safeText,log});
+    scope:[channel,cfg.owner,cfg.appId??cfg.botId,cfg.boundAt],engine:'codex',safeText,log});
 }
 
 export async function serve({channel,base,readConfig,createTransport}) {
@@ -308,10 +358,15 @@ export async function serve({channel,base,readConfig,createTransport}) {
     const lockRoot = process.env.AGENTLINK_LOCK_DIR ??
       (channel==='feishu' ? resolve(base,'locks') : '');
     const acquire = workspaceLocks(lockRoot);
-    const assistant=await bindAssistant({cfg,channel,base,binding,lockRoot,acquire,log:whileActive});
+    let ownSessions;
+    if(binding.engine==='antigravity'||binding.member){
+      const {OwnSessions}=await import('./assistant-antigravity-threads.mjs');
+      ownSessions=new OwnSessions(resolve(lockRoot,'../assistant-own-agy'));
+    }
+    const assistant=await bindAssistant({cfg,channel,base,binding,lockRoot,acquire,ownSessions,log:whileActive});
     transport = createTransport(cfg, whileActive);
     bridge = new Bridge({ owner: cfg.owner, projects: cfg.projects, channel,
-      botId:cfg.botId, boundAt:cfg.boundAt, acquire, transport, assistant,modeAt:cfg.assistantModeAt,
+      botId:cfg.botId, boundAt:cfg.boundAt, acquire, transport, assistant,ownSessions,modeAt:cfg.assistantModeAt,
       inboxBase:base,
       reviewStore:(channel==='wechat'||binding.engine==='antigravity')&&(!binding.member||binding.member.access==='owner')?storeState(resolve(base,binding.engine+'-review.json')):undefined,
       store: storeState(resolve(base, 'state.json')), ...binding, log:whileActive, changed:update });

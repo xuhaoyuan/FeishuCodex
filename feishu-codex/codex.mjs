@@ -40,6 +40,7 @@ const issues = {
   codex_auth_required:'登录或凭据验证失败。请在 Mac 上重新登录 Codex 或检查凭据，再重试。',
   codex_limit:'请求频率或可用额度已达上限。请稍后重试，或在 Mac 上检查 Codex 额度。',
   codex_access_denied:'请求被服务拒绝。请在 Mac 上核对账号、模型和组织权限。',
+  codex_policy_mismatch:'审批或沙箱设置与当前工作区不符，任务未发送。',
   codex_permission_unsupported:'无法安全确认这次授权，已拒绝该操作。请缩小范围，或在 Mac 上核对目录和权限。',
 };
 const issue = code => Object.assign(new Error('Codex ' + issues[code]), {code});
@@ -422,10 +423,22 @@ export function validateThread(info,cwd,original,forked,requested) {
   // restriction for the turn. Never silently upgrade a manual session.
   const review=info.approvalsReviewer==='user'?manual:
     requested===automatic && ['auto_review','guardian_subagent'].includes(info.approvalsReviewer)?automatic:null;
-  if (!review || info.approvalPolicy !== review.approvalPolicy ||
-      sandbox?.type !== 'workspaceWrite' || sandbox.networkAccess !== false ||
+  const roots=info.runtimeWorkspaceRoots;
+  // A restored thread may inherit e.g. a desktop visualization directory
+  // even with an empty sandbox_workspace_write.writable_roots override.
+  // Check both independent sets of roots before sending any user input.
+  let reason;
+  if (!review || info.approvalPolicy !== review.approvalPolicy) reason='未按要求启用操作审批';
+  else if (sandbox?.type !== 'workspaceWrite' || sandbox.networkAccess !== false)
+    reason='未启用断网的工作区写入沙箱';
+  else if (!Array.isArray(roots) || roots.length!==1 || roots[0]!==cwd ||
       !Array.isArray(sandbox.writableRoots) || sandbox.writableRoots.some(root => root !== cwd))
-    throw new Error('Codex 未启用预期的审批策略和项目沙箱，已停止');
+    reason='无法确认写入范围仅限当前项目';
+  if (reason) {
+    const error=issue('codex_policy_mismatch');
+    error.message='Codex '+reason+'，本次任务未发送。已保留原会话，请在 Mac 上检查 Codex 版本和项目权限。';
+    throw error;
+  }
   return {id:thread.id,forked,review};
 }
 
@@ -444,7 +457,7 @@ async function feedbackInstructions(rpc, cwd, feedback, fileInstructions) {
 
 async function openThread(rpc, cwd, threadId, allowFork, signal, review, developerInstructions) {
   const params = {
-    cwd, ...review, sandbox: 'workspace-write', developerInstructions,
+    cwd, runtimeWorkspaceRoots:[cwd], ...review, sandbox: 'workspace-write', developerInstructions,
     config: { 'sandbox_workspace_write.network_access': false, 'sandbox_workspace_write.writable_roots': [] },
   };
   if(!threadId){
@@ -847,7 +860,7 @@ export function execute(rpc, { returnTurnId=false, readOnlyReply=false, member, 
       threadId, cwd, ...review,
       ...(readOnlyReply ? {environments:[],runtimeWorkspaceRoots:[],sandboxPolicy:{type:'readOnly',networkAccess:false}}
         : member ? {environments:[],runtimeWorkspaceRoots:[],permissions:member.profile}
-        : {sandboxPolicy:{type:'workspaceWrite',writableRoots:[],networkAccess:false}}),
+        : {runtimeWorkspaceRoots:[cwd],sandboxPolicy:{type:'workspaceWrite',writableRoots:[],networkAccess:false}}),
       input,
     }).then(({ turn }) => {
       if (done) return;
@@ -960,7 +973,7 @@ export class Codex {
         catch {answer.sectionFailed=true;}
       }
       return answer;
-    });
+    },{experimentalApi:true}); // runtimeWorkspaceRoots requires this capability.
   }
   async close() {
     for(const c of this.#starting)c.abort(new Error('Codex 会话已关闭'));

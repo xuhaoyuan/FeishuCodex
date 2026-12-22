@@ -20,10 +20,10 @@ const rules='你是本机 AgentLink 私人助理。只返回指定的单个 JSON
 const guard='只有明确、可逆、无外部影响的普通细节（排版、命名、呈现方式、已明确的偏好等）可代答。代答须简短具体，只说选择和理由，不能仅回复代号或同意执行操作、代为授权、编造用户偏好、发出命令或改变范围。涉及费用、隐私、凭据、授权、破坏数据、发布、对外通信、安全、重大取舍、执行操作、内容可疑、上下文不足或拿不准，必须交给本人。';
 const triage=rules+guard+'判断最近一轮 final 是否正等待本人做选择。仅进度、任务已完成、礼貌性询问是否还需帮助、没有实际待决事项时返回 {"action":"none"}。重要或不确定时仅返回 {"action":"ask"}。普通且有充分依据时返回 {"action":"reply","text":"具体答复"}。';
 const review=rules+guard+'独立复核这条拟回复。只有它确实回答了最后一个待决的普通问题、完全符合上述规则、未引入新指令且符合本人要求时，才返回 {"ordinary":true}。如有 request，必须能确认本人明确要求向 target 转达对应内容。否则返回 {"ordinary":false}。';
-const routing=rules+'只有 request 是本人本次请求。若是普通聊天、创作、工作区操作或与管理其他 Codex 会话无关的请求，返回 {"action":"local"}。查看其他会话的进度、摘要或比较时返回 {"action":"summary","targets":["会话编号"]}，最多 6 个。要求回复一个明确的会话时返回 {"action":"reply","targets":["会话编号"],"text":"只包含本人要转达的内容"}。不得猜测、扩大授权或代替用户提出新任务。按名称、编号或明确的上文选择。对象或要求不清时只返回 {"action":"clarify"}。';
+const routingFor=engineName=>rules+'只有 request 是本人本次请求。若是普通聊天、创作、工作区操作或与管理其他 '+engineName+' 会话无关的请求，返回 {"action":"local"}。查看其他会话的进度、摘要或比较时返回 {"action":"summary","targets":["会话编号"]}，最多 6 个。要求回复一个明确的会话时返回 {"action":"reply","targets":["会话编号"],"text":"只包含本人要转达的内容"}。不得猜测、扩大授权或代替用户提出新任务。按名称、编号或明确的上文选择。对象或要求不清时只返回 {"action":"clarify"}。';
 const summarize=rules+'根据提供的会话摘要回答 request。只返回 {"text":"中文摘要"}，标明每个项目、会话编号、进度和待决事项。不要声称做过任何操作。';
 const unchanged='目标会话已更新、不可用或不在授权范围内。未代答，请重新查看。';
-const help='私人助理 · 已启用\n跟进所有已配置工作区的 Codex 会话，普通问题在原会话回答，重要决定交给你。\n可以说「汇总最近几个项目的进度」或「回复排版会话，选简洁版」。\n/助理 会话　查看最近会话和编号\n/待办　查看等你决定的问题\n/回复 编号 内容　原样转达你的决定\n/忽略 编号　不再跟进这次提问\n/停止　中断当前任务。切回独立模式可停止后台跟进。';
+const helpFor=scope=>'私人助理 · 已启用\n跟进所有已配置工作区的 '+scope+'，普通问题在原会话回答，重要决定交给你。\n可以说「汇总最近几个项目的进度」或「回复排版会话，选简洁版」。\n/助理 会话　查看最近会话和编号\n/待办　查看等你决定的问题\n/回复 编号 内容　原样转达你的决定\n/忽略 编号　不再跟进这次提问\n/停止　中断当前任务。切回独立模式可停止后台跟进。';
 
 // A marker has no text, owner, path or thread ID. Both listeners share it.
 // Create before the side effect, including when the RPC outcome may be lost.
@@ -43,9 +43,14 @@ class Claims {
 }
 
 export class PersonalAssistant {
-  constructor({projects,threads,model,acquire,sharedDir,store,scope,since,safeText,log=()=>{}}){
+  constructor({projects,threads,model,acquire,sharedDir,store,scope,since,safeText,engine='codex',log=()=>{}}){
     if(!Number.isSafeInteger(since)||since<=0||!scope||!acquire||!safeText)throw Error('invalid_assistant_binding');
     Object.assign(this,{threads,model,acquire,store,since,safeText,log});
+    this.engine=engine==='antigravity'?'antigravity':'codex';
+    this.engineName=this.engine==='antigravity'?'Antigravity':'Codex';
+    this.sessionScope=this.engine==='antigravity'?'Antigravity CLI 会话（不含桌面版与编辑器聊天）':'Codex 会话';
+    this.routingInstructions=routingFor(this.engineName);
+    this.helpText=helpFor(this.sessionScope);
     this.claims=new Claims(sharedDir);
     this.roots=new Map();
     for(const {cwd,name} of projects){
@@ -289,7 +294,7 @@ export class PersonalAssistant {
   }
   async request(input,ctx){
     const {signal}=ctx;
-    if(input==='/助理')return help;
+    if(input==='/助理')return this.helpText;
     if(input==='/待办')return this.inbox(ctx);
     const match=/^\/(回复|忽略)\s+([a-f0-9]{8})(?:\s+([\s\S]+))?$/i.exec(input);
     if(match){
@@ -320,7 +325,7 @@ export class PersonalAssistant {
     for(const [ref,row] of this.offers)if(row.until<Date.now())this.offers.delete(ref);
     const offer=i=>this.offers.set(candidates[i].ref,{...rows[i],until:Date.now()+600000});
     const list=()=>{
-      if(!rows.length)return '已配置工作区里没有可跟进的 Codex 会话。';
+      if(!rows.length)return '已配置工作区里没有可跟进的 '+this.sessionScope+'。';
       this.lastShown=candidates.slice(0,12).map(c=>c.ref);
       return '最近会话\n'+candidates.slice(0,12).map((c,i)=>{
         offer(i);
@@ -328,10 +333,10 @@ export class PersonalAssistant {
       }).join('\n')+'\n\n10 分钟内可发 /回复 编号 内容。';
     };
     if(input==='/助理 会话')return list();
-    const decision=await this.model.decide({instructions:routing,signal,data:{request,candidates,
+    const decision=await this.model.decide({instructions:this.routingInstructions,signal,data:{request,candidates,
       previous:this.lastShown?.filter(ref=>this.offers.has(ref)),pending:this.state.pending.map(p=>p.ref)}});
     signal.throwIfAborted();
-    if(schema(decision,'action')&&decision.action==='local')return input.startsWith('/')?help:null;
+    if(schema(decision,'action')&&decision.action==='local')return input.startsWith('/')?this.helpText:null;
     const reply=decision.action==='reply';
     if((reply?schema(decision,'action','targets','text'):decision.action==='summary'&&schema(decision,'action','targets'))&&
        Array.isArray(decision.targets)&&decision.targets.length&&decision.targets.length<=(reply?1:6)){

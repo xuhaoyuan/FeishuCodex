@@ -90,6 +90,8 @@ if (process.argv[2]==='app-server') {
       if (issue==='missing-state') delete thread.status;
       if (issue==='not-loaded') thread.status.type='notLoaded';
       ok({thread,cwd:issue==='path'?'/different':cwd,
+        runtimeWorkspaceRoots:issue==='missing-runtime'?undefined:issue==='extra-runtime'?[cwd,'/different']:
+          issue==='wrong-runtime'?['/different']:issue==='empty-runtime'?[]:[cwd],
         approvalsReviewer:issue==='missing-reviewer'?undefined:issue==='reviewer'?'auto_review':'user',
         approvalPolicy:issue==='missing-policy'?undefined:issue==='policy'?'never':
           issue==='legacy-policy'?'untrusted':'on-request',
@@ -201,6 +203,8 @@ if (process.argv[2]==='app-server') {
         });
         if(['thread/start','thread/resume','thread/fork','turn/start'].includes(method)){
           assert.equal(p.cwd,cwd);
+          assert.deepEqual(p.runtimeWorkspaceRoots,[cwd]);
+          assert.equal(get('initialize')[0].params.capabilities.experimentalApi,true);
           assert.equal(p.approvalPolicy,'on-request');assert.equal(p.approvalsReviewer,'user');
           if(method==='turn/start'){
             assert.deepEqual(p.sandboxPolicy,{type:'workspaceWrite',networkAccess:false,writableRoots:[]});
@@ -292,7 +296,8 @@ if (process.argv[2]==='app-server') {
   });
   test('start, resume and fork stop before submission on any unverified approval or sandbox setting',async()=>{
     for(const issue of ['reviewer','missing-reviewer','policy','legacy-policy','missing-policy',
-        'sandbox','network','missing-network','roots','missing-roots']){
+        'sandbox','network','missing-network','roots','missing-roots',
+        'missing-runtime','extra-runtime','wrong-runtime','empty-runtime']){
       stopped(await run({fresh:true,channel:'feishu',openError:issue}));
       stopped(await run({resume:'ok',openError:issue}));
       stopped(await run({forkError:issue}),1);

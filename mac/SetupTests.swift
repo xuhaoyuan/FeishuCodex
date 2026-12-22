@@ -481,8 +481,12 @@ struct SetupTests {
         precondition(paused.setAssistantMode(false) && !paused.usesAssistant && paused.assistantModeAt! > grant)
         precondition(paused.projects==projects && paused.welcomeID==bound.welcomeID && paused.engineNoticeID==nil)
         var switched=Config.updated(from:saved,result:google,projects:projects)
-        precondition(!switched.usesAssistant && !switched.setAssistantMode(true) && switched.assistantModeAt!>grant)
-        precondition(!Config.updated(from:switched,result:report,projects:projects).usesAssistant)
+        precondition(!switched.usesAssistant && switched.supportsAssistant && switched.assistantModeAt!>grant)
+        precondition(switched.setAssistantMode(true) && switched.usesAssistant)
+        let agyGrant=switched.assistantModeAt!
+        precondition(agyGrant > grant)
+        let backToCodex=Config.updated(from:switched,result:report,projects:projects)
+        precondition(!backToCodex.usesAssistant && backToCodex.assistantModeAt!>agyGrant)
         let rebound=Config.updated(from:saved,result:report,projects:projects,reset:true)
         precondition(!rebound.usesAssistant && rebound.assistantModeAt==nil)
         var other=report
@@ -494,7 +498,7 @@ struct SetupTests {
 
         let m=Model()
         m.needsSetup=false
-        for cfg in [bound,saved,switched] {
+        for cfg in [bound,saved,switched,backToCodex] {
             m.config=cfg
             m.projects=cfg.projects
             m.paths=cfg.paths

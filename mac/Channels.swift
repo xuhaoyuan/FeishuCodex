@@ -210,16 +210,29 @@ extension Model {
         guard canChangeAssistant(c), usesAssistant(c) != value else { return }
         if value {
             let key = wx.profile?.key, owner = config?.owner, appID = config?.appId
+            let engine = channelEngine(c)
             let name = c == .wechat ? "微信主账号" : "飞书机器人"
-            let detail = """
-            助理可查看所有已配置工作区中的 Codex 会话，包括以后添加的工作区。排除已归档、子代理、微信成员和 AgentLink 自己的会话。
+            let detail: String
+            if engine == .antigravity {
+                detail = """
+                助理可查看所有已配置工作区中的 Antigravity CLI 会话，包括以后添加的工作区。仅覆盖 Antigravity CLI 会话，不包含桌面版与编辑器聊天，并排除已归档、子代理、微信成员和 AgentLink 自己的会话。
 
-            助理会自动跟进新问题，在原会话回复普通问题，重要决定先通过私聊问你。自动跟进会使用你的 Codex 额度。代答后在桌面重开会话可能沿用只读权限，需要修改文件时可在 Codex 中切换。
+                助理会自动跟进新问题，在原会话回复普通问题，重要决定先通过私聊问你。自动跟进会使用你的 Antigravity 额度。自动代答使用受限沙箱，禁止读写目标工作区，不开启 Auto，遇到工具请求会中止。
 
-            飞书和微信同时开启时，同一问题只处理一次。切回独立会话或切换到 Antigravity 会关闭该账号的助理，原会话保留。
-            """
+                飞书和微信均使用 Antigravity 并开启助理时，同一问题只处理一次。切回独立会话或切换到 Codex 会关闭该账号的助理，原会话保留。
+                """
+            } else {
+                detail = """
+                助理可查看所有已配置工作区中的 Codex 会话，包括以后添加的工作区。排除已归档、子代理、微信成员和 AgentLink 自己的会话。
+
+                助理会自动跟进新问题，在原会话回复普通问题，重要决定先通过私聊问你。自动跟进会使用你的 Codex 额度。代答后在桌面重开会话可能沿用只读权限，需要修改文件时可在 Codex 中切换。
+
+                飞书和微信同时开启时，同一问题只处理一次。切回独立会话或切换到 Antigravity 会关闭该账号的助理，原会话保留。
+                """
+            }
             guard confirm("为\(name)开启私人助理？", detail, "开启私人助理"),
                   canChangeAssistant(c),
+                  channelEngine(c) == engine,
                   c == .wechat ? wx.profile?.key == key : (config?.owner == owner && config?.appId == appID)
             else { return }
         }

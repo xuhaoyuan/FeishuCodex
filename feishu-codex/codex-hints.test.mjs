@@ -44,7 +44,7 @@ async function peer(mode) {
       complete('before turn');
       reply({thread:{id:threadId,cwd,status:{type:'idle'},forkedFromId:mode==='fork'?'thread':undefined},cwd,
         approvalPolicy:'on-request',approvalsReviewer:'user',
-        sandbox:{type:'workspaceWrite',writableRoots:[],networkAccess:false}});
+        runtimeWorkspaceRoots:[cwd],sandbox:{type:'workspaceWrite',writableRoots:[],networkAccess:false}});
     }
     if(method==='turn/start'){
       complete('old turn',{}, {turnId:'old'});

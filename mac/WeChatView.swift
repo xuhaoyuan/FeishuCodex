@@ -125,7 +125,7 @@ struct WeChatEngineChooser: View {
             EnginePicker(selection: Binding(get: { choice }, set: { if let value = $0 { choice = value } }))
             Text("切换只影响这个账号。两种智能体分别保存会话，工作区和权限保持不变。")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            if account === m.wx && m.usesAssistant(.wechat) && choice != .codex {
+            if account === m.wx && m.usesAssistant(.wechat) && choice != account.actual {
                 Text("切换后将关闭微信的私人助理。").font(.callout).foregroundStyle(.orange)
             }
             if isMember {

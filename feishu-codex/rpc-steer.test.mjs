@@ -28,7 +28,7 @@ async function fakeServer() {
       case 'initialize': reply({}); break;
       case 'thread/start':
         reply({ cwd, thread: { id: threadId, cwd }, approvalPolicy: 'on-request',
-          approvalsReviewer: 'user', sandbox: { type: 'workspaceWrite', networkAccess: false, writableRoots: [] } });
+          approvalsReviewer: 'user', runtimeWorkspaceRoots: [cwd], sandbox: { type: 'workspaceWrite', networkAccess: false, writableRoots: [] } });
         break;
       case 'turn/start':
         mode = params.input[0].text;

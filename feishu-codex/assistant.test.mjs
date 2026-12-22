@@ -228,12 +228,133 @@ test('delegate confirmation is bound to original owner and exact target, indepen
   assert.equal(replies.length,1);
 });
 
-test('assistant cannot be constructed for Antigravity, member workers or absent grant',async t=>{
+test('assistant can be constructed for Codex and Antigravity primary bindings without cross-engine dependency, never for members or absent grants',async t=>{
   const {projects,dir,acquire,lockRoot,since}=fixture(t);
-  for(const binding of [{engine:'antigravity'},{engine:'codex',member:{access:'owner'}},{engine:'codex',member:{access:'private'}},{engine:'codex'}]){
-    const cfg={projects,assistantMode:!!binding.member||binding.engine==='antigravity',assistantModeAt:since};
+  for(const binding of [
+    {engine:'codex',member:{access:'owner'}},
+    {engine:'codex',member:{access:'private'}},
+    {engine:'antigravity',member:{access:'owner'}},
+    {engine:'antigravity',member:{access:'shared'}},
+    {engine:'antigravity',member:{access:'private'}},
+    {engine:'codex'},
+    {engine:'antigravity'},
+  ]){
+    const cfg={projects,bin:'/fake/cli',codex:'/fake/codex',agy:'/fake/agy',
+      assistantMode:!!binding.member,assistantModeAt:since,boundAt:since-1000,owner:'test@im.wechat',botId:'test@im.bot'};
     assert.equal(await bindAssistant({cfg,channel:'wechat',base:dir,binding,acquire,lockRoot}),undefined);
   }
+  // Antigravity primary works with zero Codex path/login and keeps separate state and claim stores.
+  for(const channel of ['feishu','wechat']){
+    const base=join(dir,'agy-'+channel);
+    mkdirSync(base,{mode:0o700});
+    const cfg=channel==='feishu'
+      ?{projects,agy:'/fake/agy',owner:'ou_me',appId:'cli_a',boundAt:since-1000,assistantMode:true,assistantModeAt:since}
+      :{projects,bin:'/fake/agy',owner:'test@im.wechat',botId:'test@im.bot',boundAt:since-1000,assistantMode:true,assistantModeAt:since};
+    const instance=await bindAssistant({cfg,channel,base,binding:{engine:'antigravity'},acquire,lockRoot});
+    assert.ok(instance);
+    assert.equal(instance.engine,'antigravity');
+    assert.match(instance.helpText,/Antigravity CLI 会话（不含桌面版与编辑器聊天）/);
+    assert.ok(readFileSync(join(base,'assistant-antigravity-state.json'),'utf8'));
+    await instance.close();
+  }
+});
+
+test('Antigravity excludes older Feishu and inactive WeChat bindings before any scan, including owner-level members',async t=>{
+  const {projects,dir,acquire,lockRoot,since}=fixture(t);
+  const {OwnSessions}=await import('./assistant-antigravity-threads.mjs');
+  const own=new OwnSessions(join(dir,'assistant-own-agy'));
+  const cwd=projects[0].cwd;
+  const primary=join(dir,'wechat','00000000-0000-0000-0000-000000000001');
+  const member=join(dir,'wechat','00000000-0000-0000-0000-000000000002');
+  const restricted=join(dir,'wechat','00000000-0000-0000-0000-000000000003');
+  for(const base of [primary,member,restricted])mkdirSync(base,{recursive:true,mode:0o700});
+  storeState(join(dir,'state.json')).write({
+    channelThreads:{feishu:{antigravity:{[cwd]:'feishu-selected'},codex:{[cwd]:'codex'}}},
+    agentLinkGroups:{FeishuAntigravity:{[cwd]:['feishu-old']}}});
+  storeState(join(primary,'state.json')).write({channelThreads:{wechat:{antigravity:{[cwd]:'wechat-selected'}}}});
+  storeState(join(member,'state.json')).write({agentLinkGroups:{WechatAntigravity:{[cwd]:['member-old']}}});
+  storeState(join(restricted,'state.json')).write({
+    channelThreads:{wechat:{antigravity:{[cwd]:'synthetic'}}},
+    agentLinkGroups:{'微信成员会话 · Antigravity':{[cwd]:['synthetic']}}});
+  const cfg={projects,agy:'/fake/agy',owner:'ou_me',appId:'cli_a',assistantMode:true,assistantModeAt:since};
+  const start=()=>bindAssistant({cfg,channel:'feishu',base:dir,binding:{engine:'antigravity'},acquire,lockRoot});
+  const instance=await start();
+  for(const id of ['feishu-selected','feishu-old','wechat-selected','member-old'])assert.equal(own.has(id),true,id);
+  for(const id of ['codex','synthetic','other'])assert.equal(own.has(id),false,id);
+  await instance.close();
+  renameSync(join(member,'state.json'),join(member,'old.json'));
+  symlinkSync(join(member,'old.json'),join(member,'state.json'));
+  await assert.rejects(start(),/invalid_assistant_index/);
+});
+
+test('engine mismatch and owner-level members cannot activate a supplied assistant',async t=>{
+  const {create,since}=fixture(t);
+  const mismatch=create('feishu',{engine:'antigravity'});
+  assert.equal(mismatch.bridge.assistant,undefined);
+  const member=create('wechat',{member:{access:'owner',engine:'codex',scope:'member',since,check(){}}});
+  assert.equal(member.bridge.assistant,undefined);
+  await member.send('/助理');
+  assert.match(member.sent.at(-1),/仅支持主账号/);
+});
+
+test('owner-level member registers with the shared exclusion store even without enabling an assistant',async t=>{
+  const {create,since,dir}=fixture(t);
+  const {OwnSessions}=await import('./assistant-antigravity-threads.mjs');
+  const ownSessions=new OwnSessions(join(dir,'assistant-own-agy'));
+  const member={access:'owner',engine:'antigravity',scope:'member',since,check(){}};
+  let registry;
+  const agent={setSessionRegistry(value){registry=value},async close(){}};
+  const {bridge}=create('wechat',{member,engine:'antigravity',agent,ownSessions,assistant:undefined});
+  assert.equal(registry,ownSessions);
+  bridge.remember('owner-level-member');
+  assert.equal(ownSessions.has('owner-level-member'),true);
+  registry=undefined;
+  const protectedAccount=create('wechat',{member:{...member,scope:'protected',access:'private'},
+    engine:'antigravity',agent,ownSessions,assistant:undefined});
+  protectedAccount.bridge.remember('protected-local');
+  assert.equal(registry,undefined);
+  assert.equal(ownSessions.has('protected-local'),false);
+});
+
+test('Antigravity bridge assistant supports Feishu+WeChat dedup, own-session exclusion, CLI help text and blocks /自动审批',async t=>{
+  const {dir,projects,since,stage,replies,model,threads,acquire,lockRoot}=fixture(t);
+  const {OwnSessions}=await import('./assistant-antigravity-threads.mjs');
+  const own=new OwnSessions(join(lockRoot,'own-agy'));
+  const make=channel=>{
+    const sent=[],wechat=channel==='wechat',owner=wechat?'test@im.wechat':'ou_me';
+    const assistant=new PersonalAssistant({scope:[channel,'antigravity'],since,projects,threads,model,acquire,safeText,
+      sharedDir:join(lockRoot,'assistant-agy'),store:storeState(join(dir,channel+'-agy-assistant.json')),engine:'antigravity'});
+    const transport={async send(msg){sent.push(msg);return {messageId:'901'}},async card(){return {chatId:'oc_me',messageId:'om_c'}},async updateCard(){}};
+    const agent={async close(){},async run(){return {text:'主对话回复',threadId:'agentlink-own-1'}}};
+    const bridge=new Bridge({channel,owner,botId:'test@im.bot',boundAt:since-1000,modeAt:since,engine:'antigravity',projects,
+      store:storeState(join(dir,channel+'-agy-normal.json')),inboxBase:dir,assistant,ownSessions:own,agent,transport,acquire});
+    t.after(()=>bridge.close());
+    const send=async text=>{
+      await bridge.receive({senderId:owner,chatId:wechat?owner:'oc_me',senderType:'user',chatType:'p2p',
+        createTime:Date.now(),messageId:'om_'+Math.random().toString(36).slice(2),rawContentType:'text',text,content:text});
+      await bridge.job;
+    };
+    return {bridge,sent,send};
+  };
+  const feishu=make('feishu'),wechat=make('wechat');
+  // Auto-review is disabled when assistant mode is active on Antigravity.
+  assert.equal(feishu.bridge.autoReview,false);
+  await feishu.send('/自动审批 开启');
+  assert.match(feishu.sent.at(-1),/私人助理只代答普通问题/);
+  await feishu.send('/帮助');
+  assert.match(feishu.sent.at(-1),/Antigravity CLI/);
+  await feishu.send('/助理');
+  assert.match(feishu.sent.at(-1),/不含桌面版与编辑器聊天/);
+  // Normal chat records own session marker so assistant never treats AgentLink's own session as external.
+  await feishu.send('你好');
+  assert.equal(own.has('agentlink-own-1'),true);
+  // Feishu + WeChat Antigravity assistants deduplicate the same ordinary CLI question.
+  const beforeF=feishu.sent.length,beforeW=wechat.sent.length;
+  await Promise.all([feishu.bridge.checkAssistant(),wechat.bridge.checkAssistant()]);
+  assert.equal((feishu.sent.length-beforeF)+(wechat.sent.length-beforeW),1);
+  assert.equal(replies.length,1);
+  assert.equal(replies[0].threadId,stage.id);
+  assert.equal(replies[0].automatic,true);
 });
 
 test('stop during background classification cancels the current task and performs no delegation',async t=>{

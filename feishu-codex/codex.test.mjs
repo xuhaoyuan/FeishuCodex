@@ -45,7 +45,7 @@ if (fake) {
         continue;
       }
       ok({ thread:{id:target,cwd}, cwd, approvalPolicy:p.approvalPolicy, approvalsReviewer:p.approvalsReviewer,
-        sandbox:{type:'workspaceWrite', networkAccess:target==='unsafe',writableRoots:[]} });
+        runtimeWorkspaceRoots:[cwd],sandbox:{type:'workspaceWrite', networkAccess:target==='unsafe',writableRoots:[]} });
     } else if (method==='turn/start') {
       assert.equal(p.threadId, 'local');
       assert.equal(p.approvalsReviewer,'user');
@@ -135,7 +135,7 @@ if (fake) {
   });
   test('reject cross-project resume, unexpected sandbox and failed turns', async () => {
     await assert.rejects(c.run({cwd,threadId:'other',text:'no'}), /没有此会话/);
-    await assert.rejects(c.run({cwd,threadId:'unsafe',text:'no'}), /未启用预期的审批策略和项目沙箱，已停止/);
+    await assert.rejects(c.run({cwd,threadId:'unsafe',text:'no'}), err=>err.code==='codex_policy_mismatch' && /工作区写入沙箱.*任务未发送/.test(err.message));
     await assert.rejects(c.run({cwd,text:'failed'}), /失败/);
     await assert.rejects(c.run({cwd,text:'disconnect'}), /断开/);
   });

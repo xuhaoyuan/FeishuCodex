@@ -54,7 +54,7 @@ async function fakeServer(opts) {
         reply({cwd,thread:{id:threadId,cwd,status:{type:'idle'},
             forkedFromId:method==='thread/fork'?original:null},
           approvalPolicy:'on-request',approvalsReviewer:params.approvalsReviewer,
-          sandbox:{type:'workspaceWrite',networkAccess:false,writableRoots:[]}, ...opts.server});
+          runtimeWorkspaceRoots:[cwd],sandbox:{type:'workspaceWrite',networkAccess:false,writableRoots:[]}, ...opts.server});
         break;
       case 'turn/start':
         if (opts.notices) review('approved');
@@ -113,6 +113,7 @@ function checkPermissions(f, methods, reviewer, effective=reviewer) {
     assert.equal(p.approvalPolicy,'on-request');
     assert.equal(p.approvalsReviewer,reviewer);
     assert.equal(p.sandbox,'workspace-write');
+    assert.deepEqual(p.runtimeWorkspaceRoots,[f.cwd]);
     assert.deepEqual(p.config,{'sandbox_workspace_write.network_access':false,
       'sandbox_workspace_write.writable_roots':[]});
   }
@@ -120,6 +121,7 @@ function checkPermissions(f, methods, reviewer, effective=reviewer) {
   assert.equal(turns.length,1);
   const turn = turns[0].params;
   assert.equal(turn.cwd,f.cwd);
+  assert.deepEqual(turn.runtimeWorkspaceRoots,[f.cwd]);
   assert.equal(turn.approvalPolicy,'on-request');
   assert.equal(turn.approvalsReviewer,effective);
   assert.deepEqual(turn.sandboxPolicy,{type:'workspaceWrite',writableRoots:[],networkAccess:false});
@@ -202,7 +204,7 @@ for (const [name, server, channel] of [
 ]) {
   test('refuses '+name+' before submitting user input',async t=>{
     const f=fixture(t,{server,channel});
-    await assert.rejects(f.run,/审批.*沙箱/);
+    await assert.rejects(f.run,e=>e.code==='codex_policy_mismatch' && /任务未发送/.test(e.message));
     assert.deepEqual(f.packets().map(p=>p.method),['initialize','initialized','thread/start']);
     assert.deepEqual(f.approvals,[]);
     assert.deepEqual(f.reviews,[]);

@@ -26,7 +26,7 @@ async function server() {
     if(method==='initialize'||method==='thread/section/move')reply({});
     else if(method==='threadSection/list')reply({data:[{id:'wx',name:'WechatCodex'},{id:'fs',name:'FeishuCodex'}]});
     else if(method==='thread/start')reply({thread:{id:threadId,cwd},cwd,approvalPolicy:'on-request',
-      approvalsReviewer:'user',sandbox:{type:'workspaceWrite',writableRoots:[],networkAccess:false}});
+      approvalsReviewer:'user',runtimeWorkspaceRoots:[cwd],sandbox:{type:'workspaceWrite',writableRoots:[],networkAccess:false}});
     else if(method==='turn/start'){
       const mode=p.input[0].text;
       const one=command('secret-1','/bin/zsh -lc "npm test -- secret command"');

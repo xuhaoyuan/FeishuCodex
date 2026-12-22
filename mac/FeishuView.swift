@@ -20,7 +20,7 @@ struct FeishuEngineChooser: View {
             EnginePicker(selection: Binding(get: { choice }, set: { if let value = $0 { choice = value } }))
             Text("只切换这个机器人的智能体。两种智能体分别保存会话，工作区和微信账号保持不变。")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            if m.usesAssistant(.feishu) && choice != .codex {
+            if m.usesAssistant(.feishu) && choice != m.activeEngine {
                 Text("切换后将关闭飞书的私人助理。").font(.callout).foregroundStyle(.orange)
             }
             if m.paths != m.config?.paths {

@@ -14,7 +14,7 @@ import {isAbsolute} from 'node:path';
 import {idString as wechatMessageId} from './wechat.mjs';
 
 export const agentErrors=new Set([
-  'codex_not_enabled','codex_auth_required','codex_limit','codex_access_denied','codex_permission_unsupported',
+  'codex_not_enabled','codex_auth_required','codex_limit','codex_access_denied','codex_permission_unsupported','codex_policy_mismatch',
   'agy_permission_scope','agy_permission_unsupported','agy_permission_denied','agy_permission_timeout',
   'agy_approval_undelivered','agy_permission_changed','agy_empty_reply',
   'agy_auth_required','agy_attachment_unavailable','file_blocked','file_changed'
@@ -82,6 +82,21 @@ function threadsFor(state,channel,engine){
   return bindings[engine]??={};
 }
 
+// Index only native Antigravity session IDs. Protected member histories
+// are synthetic and live in a separate store that is never opened here.
+export function markLinkedAntigravity(state,own){
+  if(!state||!own)return;
+  for(const [channel,group] of [['wechat','WechatAntigravity'],['feishu','FeishuAntigravity']]){
+    for(const [cwd,id] of Object.entries(state.channelThreads?.[channel]?.antigravity??{})){
+      const local=state.agentLinkGroups?.[memberGroup('private','antigravity')]?.[cwd];
+      if(channel!=='wechat'||!Array.isArray(local)||!local.includes(id))own.mark(id);
+    }
+    for(const ids of Object.values(state.agentLinkGroups?.[group]??{})){
+      if(Array.isArray(ids))for(const id of ids)own.mark(id);
+    }
+  }
+}
+
 // Version 1.11.1 only supported Codex for protected members. Keep that key.
 function memberGroup(access,engine){
   if(access==='owner')return 'Wechat'+engineNames[engine];
@@ -129,7 +144,7 @@ export class Bridge {
     catch{this.log('send_error')}
   }
   constructor({owner,projects,store,engine,agent,channel='feishu',lark,transport=lark,
-    botId,boundAt,acquire,reviewStore,member,assistant,modeAt,inboxBase,groupMs,progressOptions,feedbackOptions,log=()=>{},changed=()=>{},timeout=300000,progressDelay}) {
+    botId,boundAt,acquire,reviewStore,member,assistant,ownSessions,modeAt,inboxBase,groupMs,progressOptions,feedbackOptions,log=()=>{},changed=()=>{},timeout=300000,progressDelay}) {
     const wechat=channel==='wechat';
     const identityOK=wechat?(
       /^[\w.+-]{1,256}@im\.wechat$/.test(owner)&&/^[\w.+-]{1,256}@im\.bot$/.test(botId)&&
@@ -140,11 +155,17 @@ export class Bridge {
        !agent||!transport)throw Error('bad setup');
     Object.assign(this,{owner,projects,store,engine,agent,channel,transport,boundAt,acquire,log,changed,timeout,progressDelay:progressDelay??5000});
     this.member=member;
-    if(assistant&&engine==='codex'&&!member)this.assistant=assistant;
+    if(assistant&&assistant.engine===engine&&!member)this.assistant=assistant;
+    if(ownSessions&&engine==='antigravity'&&(!member||member.access==='owner')){
+      this.ownSessions=ownSessions;
+      agent.setSessionRegistry?.(ownSessions);
+    }
     this.modeAt=Number.isSafeInteger(modeAt)?modeAt:0;
     if(member)this.boundAt=Math.max(boundAt,member.since);
     this.protectedMember=!!member && member.access!=='owner';
     const previousState=store.read();
+    // Preserve the exclusion before a new scope discards old bindings.
+    markLinkedAntigravity(previousState,ownSessions);
     const scope=wechat?member?.scope??tag(JSON.stringify([owner,botId,boundAt])):undefined;
     this.autoReview=false;
     if(!this.assistant&&(wechat||engine==='antigravity')&&reviewStore&&!this.protectedMember){
@@ -228,6 +249,7 @@ export class Bridge {
   remember(id){
     const cwd=this.project.cwd;
     this.member?.check(cwd);
+    this.ownSessions?.mark(id);
     const previous=this.threads[cwd];
     const oldGroups=this.s.agentLinkGroups;
     this.threads[cwd]=id;
@@ -569,7 +591,7 @@ export class Bridge {
       return this.say(({receiving:'已取消附件接收。',idle:'当前没有运行中的任务。',uploading:'文件已经开始上传，无法撤回。',approval:'已取消本次审批。',turn:'已发出中断请求，待处理消息已清空。'})[this.cancel()]);
     }
     const assistantCommand=['助理','待办','回复','忽略'].includes(cmd);
-    if(assistantCommand&&!this.assistant)return this.say('请在 Mac 的 AgentLink 主账号设置中选择 Codex 并开启私人助理。');
+    if(assistantCommand&&!this.assistant)return this.say(this.member?'私人助理仅支持主账号。':'请在 Mac 的 AgentLink 主账号设置中开启私人助理。');
     if(this.activity!=='idle'){
       if(this.assistant&&this.follow&&this.follow.chatId==null)this.follow.chatId=chatId;
       if(!cmd && !text.startsWith('/') && this.running && !this.running.signal.aborted &&

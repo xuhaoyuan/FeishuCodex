@@ -29,15 +29,20 @@ struct ConversationModePicker: View {
     @ObservedObject var m: Model
     let channel: Channel
     private var active: Bool { m.usesAssistant(channel) }
+    private var engine: Engine { m.channelEngine(channel) }
     private var hint: String {
-        if m.channelEngine(channel) != .codex { return "如需私人助理，先将这个账号的智能体切换为 Codex。" }
         if channel == .wechat ? m.wx.busy : m.busy { return "当前任务完成后可以切换模式。" }
         if active {
-            if !m.online(channel) { return "连接后，助理会跟进所有工作区的 Codex 会话。" }
-            if m.usesAssistant(.feishu) && m.usesAssistant(.wechat) && m.workerOnline && m.wx.online {
+            let scope = engine == .antigravity ? "Antigravity CLI 会话（不含桌面版）" : "Codex 会话"
+            if !m.online(channel) { return "连接后，助理会跟进所有工作区的 " + scope + "。" }
+            if m.usesAssistant(.feishu) && m.usesAssistant(.wechat) && m.workerOnline && m.wx.online &&
+                m.channelEngine(.feishu) == m.channelEngine(.wechat) {
                 return "飞书和微信共同跟进所有工作区，同一个问题只处理一次。"
             }
-            return "跟进所有工作区的 Codex 会话，重要决定先问你。"
+            return "跟进所有工作区的 " + scope + "，重要决定先问你。"
+        }
+        if engine == .antigravity {
+            return "只在当前会话回复。私人助理可跟进其他 CLI 会话（不含桌面版）。"
         }
         return "只在当前会话回复。私人助理可以帮你跟进其他会话。"
     }
