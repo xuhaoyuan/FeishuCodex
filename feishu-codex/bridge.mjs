@@ -19,7 +19,7 @@ export const agentErrors=new Set([
   'agy_approval_undelivered','agy_permission_changed','agy_empty_reply',
   'agy_auth_required','agy_attachment_unavailable','file_blocked','file_changed'
 ]);
-const approvalLabels={command:'命令审批',edit:'文件修改审批',read:'文件读取审批',search:'文件搜索审批',demo:'模拟审批'};
+const approvalLabels={delegate:'会话回复确认',command:'命令审批',edit:'文件修改审批',read:'文件读取审批',search:'文件搜索审批',demo:'模拟审批'};
 const engineNames={codex:'Codex',antigravity:'Antigravity'};
 const channelNames={feishu:'飞书',wechat:'微信'};
 const reviewEvents={active:'review_active',manual:'review_manual',approved:'review_approved',
@@ -129,7 +129,7 @@ export class Bridge {
     catch{this.log('send_error')}
   }
   constructor({owner,projects,store,engine,agent,channel='feishu',lark,transport=lark,
-    botId,boundAt,acquire,reviewStore,member,inboxBase,groupMs,progressOptions,feedbackOptions,log=()=>{},changed=()=>{},timeout=300000,progressDelay}) {
+    botId,boundAt,acquire,reviewStore,member,assistant,modeAt,inboxBase,groupMs,progressOptions,feedbackOptions,log=()=>{},changed=()=>{},timeout=300000,progressDelay}) {
     const wechat=channel==='wechat';
     const identityOK=wechat?(
       /^[\w.+-]{1,256}@im\.wechat$/.test(owner)&&/^[\w.+-]{1,256}@im\.bot$/.test(botId)&&
@@ -140,12 +140,14 @@ export class Bridge {
        !agent||!transport)throw Error('bad setup');
     Object.assign(this,{owner,projects,store,engine,agent,channel,transport,boundAt,acquire,log,changed,timeout,progressDelay:progressDelay??5000});
     this.member=member;
+    if(assistant&&engine==='codex'&&!member)this.assistant=assistant;
+    this.modeAt=Number.isSafeInteger(modeAt)?modeAt:0;
     if(member)this.boundAt=Math.max(boundAt,member.since);
     this.protectedMember=!!member && member.access!=='owner';
     const previousState=store.read();
     const scope=wechat?member?.scope??tag(JSON.stringify([owner,botId,boundAt])):undefined;
     this.autoReview=false;
-    if((wechat||engine==='antigravity')&&reviewStore&&!this.protectedMember){
+    if(!this.assistant&&(wechat||engine==='antigravity')&&reviewStore&&!this.protectedMember){
       this.reviewStore=reviewStore;
       // Preserve the original Codex preference format. Even a copied preference
       // file cannot opt another binding, channel or engine into automatic review.
@@ -201,6 +203,7 @@ export class Bridge {
     return this.autoReview?(this.lastReview??'preferred'):'manual';
   }
   get reviewLabel(){
+    if(this.assistant)return '私人助理 · 重要事项问我';
     if(this.protectedMember)return this.member.access==='private'?'仅专属工作区 · 受保护':'已开放全部工作区 · 受保护，仅限当前目录';
     if(this.engine==='antigravity'){
       const prefix=this.member?'主账号权限 · ':'';
@@ -312,7 +315,7 @@ export class Bridge {
       return this.#enqueue(()=>this.#click(m));
     }
     if(!m||m.senderId!==this.owner||!Number.isSafeInteger(m.createTime)||
-       Date.now()-m.createTime>180000||m.createTime>Date.now()+30000)return;
+       Date.now()-m.createTime>180000||m.createTime>Date.now()+30000||m.createTime<this.modeAt)return;
     const wechat=this.channel==='wechat';
     if(wechat){
       if(m.chatId!==this.owner||m.createTime<this.boundAt||typeof m.text!=='string'||
@@ -344,6 +347,7 @@ export class Bridge {
   }
   route(text,chatId,createdAt=Date.now(),quote,message){
     this.log('owner_message');
+    this.ownerChatId=chatId;
     return this.#enqueue(()=>{
       if(this.closed)return;
       const control=/^\/|^(批准|拒绝|approve|deny)(?:\s|$)|^(帮助|状态|停止|项目|会话)$/i.test(text);
@@ -491,6 +495,7 @@ export class Bridge {
     if(this.panels&&['菜单','menu','帮助','start'].includes(cmd))
       return this.#panel(chatId,helpMenu(this),helpText(this),input.panelId);
     if(cmd==='帮助'||cmd==='start'||(cmd==='指令'&&this.panels))return this.say(helpText(this));
+    if(cmd==='自动审批'&&this.assistant)return this.say('私人助理只代答普通问题。需要授权的工具会单独请你确认。');
     if(cmd==='自动审批'&&this.protectedMember)return this.say(this.reviewLabel+'。权限只能由 Mac 上的管理者更改。');
     if(cmd==='自动审批'&&this.reviewStore){
       if(!arg)return this.say(channelNames[this.channel]+' '+this.engineName+' · '+this.reviewLabel+'。\n'+
@@ -563,7 +568,10 @@ export class Bridge {
     if(cmd==='停止'){
       return this.say(({receiving:'已取消附件接收。',idle:'当前没有运行中的任务。',uploading:'文件已经开始上传，无法撤回。',approval:'已取消本次审批。',turn:'已发出中断请求，待处理消息已清空。'})[this.cancel()]);
     }
+    const assistantCommand=['助理','待办','回复','忽略'].includes(cmd);
+    if(assistantCommand&&!this.assistant)return this.say('请在 Mac 的 AgentLink 主账号设置中选择 Codex 并开启私人助理。');
     if(this.activity!=='idle'){
+      if(this.assistant&&this.follow&&this.follow.chatId==null)this.follow.chatId=chatId;
       if(!cmd && !text.startsWith('/') && this.running && !this.running.signal.aborted &&
           !this.closed && this.follow?.chatId===chatId && this.follow.cwd===this.project.cwd){
         if(text.length>16000||suspect.test(text)||suspect.test([...this.follow.queue.map(x=>x.text),text].join('\n')))return this.say('消息过长或可能包含凭据，未交给 '+this.engineName+'。请删去敏感信息或分段发送。');
@@ -738,12 +746,12 @@ export class Bridge {
       return this.say('已将 Antigravity 模型设为 '+chosen+'，从下一轮生效。');
     }
     if(cmd==='文件')return this.file(arg);
-    if(cmd)return this.say('不认识这条指令。发 /帮助 查看用法。');
+    if(cmd&&!assistantCommand)return this.say('不认识这条指令。发 /帮助 查看用法。');
     if(text.length>16000||suspect.test(text))return this.say('消息过长或可能包含凭据，未交给 '+this.engineName+'。请删去敏感信息或分段发送。');
     this.member?.check(this.project.cwd);
     if(realpathSync(this.project.cwd)!==this.project.cwd)throw Error('directory changed');
-    const release=this.acquire?.(this.project.cwd);
-    if(this.acquire&&!release){
+    const release=this.assistant?undefined:this.acquire?.(this.project.cwd);
+    if(!this.assistant&&this.acquire&&!release){
       this.log('workspace_busy');
       return this.say('这个工作区已有任务在运行。本条消息未执行，请稍后重发。');
     }
@@ -790,13 +798,87 @@ export class Bridge {
       this.#pump(f);
     });
   }
+  startAssistant(){
+    if(!this.assistant||this.closed||this.assistantTimer)return;
+    const tick=async()=>{
+      try{await this.checkAssistant()}
+      catch{if(!this.closed)this.log('assistant-check-failed')}
+      finally{
+        if(!this.closed){
+          this.assistantTimer=setTimeout(tick,this.assistant.buffer.length?5000:45000);
+          this.assistantTimer.unref();
+        }
+      }
+    };
+    this.assistantTimer=setTimeout(tick,3000);
+    this.assistantTimer.unref();
+  }
+  async checkAssistant(){
+    if(!this.assistant||this.closed||this.projectBusy||this.scan)return;
+    const scan=this.scan=new AbortController();
+    try{
+      const row=await this.assistant.next(scan.signal);
+      if(!row||this.closed||this.projectBusy)return;
+      const start=()=>{
+        const chatId=this.channel==='wechat'?this.owner:this.ownerChatId;
+        const ctl=this.running=new AbortController();
+        this.activeSince=Date.now();
+        this.changed();
+        this.job=this.#work('',chatId,ctl,{poll:row});
+        return this.job;
+      };
+      await (this.transport.background?this.transport.background(start):start());
+    }finally{this.scan=undefined}
+  }
+  async #assisted(text,chatId,ctl,follow,input){
+    const signal=ctl.signal;
+    const ctx={signal,confirm:detail=>this.ask(chatId,detail,'delegate'),
+      onApproval:(label,req,outcome)=>{
+        if(signal.aborted||this.closed||this.running!==ctl)return false;
+        const {kind,cwd,command,scope}=req??{};
+        if(!['edit','command','read','search'].includes(kind)||typeof cwd!=='string'||!isAbsolute(cwd)||
+           /[\n\t]/.test(cwd)||typeof command!=='string'||!command.trim()||
+           (scope!=null&&(scope!=='turn'||kind!=='read')))return false;
+        return this.ask(chatId,'目标会话 · '+label+'\n目录 '+cwd+
+          (req.external?'\n涉及工作区外的访问':'')+'\n'+command,kind,scope==='turn',outcome);
+      }};
+    try{
+      // Only a direct plain-text message may address a different thread.
+      // Attachments, forwarded content and quotes keep their existing route.
+      const result=input.poll?await this.assistant.follow(input.poll,ctx):
+        input.attachments?null:await this.assistant.request(text,ctx);
+      signal.throwIfAborted();
+      if(result===null){
+        const release=this.acquire?.(this.project.cwd);
+        if(this.acquire&&!release){
+          await this.say('这个工作区已有任务在运行。本条消息未执行，请稍后重发。');
+          return false;
+        }
+        try{return await this.run(text,chatId,ctl,follow,input.attachments,input.replyTo)}
+        finally{release?.()}
+      }
+      if(result){
+        if(!input.poll)this.#cacheResult(chatId,result);
+        try{await this.say(result)}
+        catch{this.log('assistant-delivery-failed');return false}
+      }
+      return true;
+    }catch{
+      if(!signal.aborted&&!this.closed){
+        this.log('assistant-check-failed');
+        if(!input.poll)await this.say('私人助理未能完成核对。请查看原会话或发 /待办，避免重复操作。').catch(()=>this.log('send_error'));
+      }
+      return false;
+    }
+  }
   async #work(text,chatId,ctl,input){
     const f=this.follow={chatId,cwd:this.project.cwd,signal:ctl.signal,queue:[],count:0};
     let invoke=fn=>fn();
     try{
       while(!this.closed&&!f.signal.aborted){
         f.records=[...input.records||[]];
-        const completed=await invoke(()=>this.run(text,chatId,ctl,f,input.attachments,input.replyTo));
+        const completed=await invoke(()=>this.assistant?this.#assisted(text,chatId,ctl,f,input):
+          this.run(text,chatId,ctl,f,input.attachments,input.replyTo));
         f.steer=null;
         if(f.sending)await f.sending;
         if(completed&&!this.closed&&!f.signal.aborted)this.inbox?.remember(f.records);
@@ -810,10 +892,11 @@ export class Bridge {
         // A finished turn can no longer be steered. Resume only from the
         // confirmed thread, in arrival order, using the latest reply context.
         const next=f.queue.shift();
+        chatId=f.chatId;
         text=next.text;
         input=next.input;
         invoke=next.run;
-        while(f.queue.length && !input.attachments?.length && !f.queue[0].input.attachments?.length &&
+        while(!this.assistant && f.queue.length && !input.attachments?.length && !f.queue[0].input.attachments?.length &&
               text.length+1+f.queue[0].text.length<=16000){
           const more=f.queue.shift();
           text+='\n'+more.text;
@@ -882,6 +965,7 @@ export class Bridge {
     }
     try{
       const receipt=await this.transport.card(approvalCard(pending,detail));
+      if(this.assistant&&chatId==null&&/^oc_[\w-]+$/.test(receipt?.chatId))pending.chatId=chatId=receipt.chatId;
       if(receipt?.chatId!==chatId||!/^om_[\w-]+$/.test(receipt?.messageId))throw Error('invalid card receipt');
       pending.messageId=receipt.messageId;
       pending.delivered=true;
@@ -1171,7 +1255,7 @@ export class Bridge {
         autoReview:this.autoReview,onReview,attachments,onTool,
         ...(this.engine==='antigravity'&&!this.protectedMember?{model:this.s.agyModel,effort:this.s.agyEffort}:{}),
         onSteerReady:send=>{
-          if(finished||this.closed||ctl.signal.aborted||this.follow!==follow)return;
+          if(this.assistant||finished||this.closed||ctl.signal.aborted||this.follow!==follow)return;
           follow.steer=send;
           this.#pump(follow);
         },
@@ -1250,5 +1334,5 @@ export class Bridge {
       this.pending?.finish(false);this.retrying=false;this.manualFallback=false;
     }
   }
-  async close(){this.closed=true;this.panels?.clear();this.inbox?.close();this.#clearResult();this.pending?.finish(false);this.running?.abort();await this.agent.close()}
+  async close(){clearTimeout(this.assistantTimer);this.scan?.abort();this.closed=true;this.panels?.clear();this.inbox?.close();this.#clearResult();this.pending?.finish(false);this.running?.abort();await Promise.allSettled([this.agent.close(),this.assistant?.close()])}
 }

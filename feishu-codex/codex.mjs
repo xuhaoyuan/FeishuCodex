@@ -9,7 +9,7 @@ import { isOwnerPath } from './local-path.mjs';
 import { searchRow } from './session-search.mjs';
 
 // The server evaluates eligible requests. Never synthesize an approval locally.
-const manual = Object.freeze({approvalPolicy:'on-request',approvalsReviewer:'user'});
+export const manual = Object.freeze({approvalPolicy:'on-request',approvalsReviewer:'user'});
 const automatic = Object.freeze({approvalPolicy:'on-request',approvalsReviewer:'auto_review'});
 const sources = ['cli', 'vscode', 'exec', 'appServer'];
 const events = {
@@ -318,7 +318,7 @@ export class Rpc {
   }
 }
 
-function listParams(cwd) {
+export function listParams(cwd) {
   return { cwd, currentAccountOnly: true, archived: false, sourceKinds: sources,
     sortKey: 'updated_at', sortDirection: 'desc', limit: 100 };
 }
@@ -411,7 +411,7 @@ async function completedHead(rpc,cwd,threadId) {
   return head.id;
 }
 
-function validateThread(info,cwd,original,forked,requested) {
+export function validateThread(info,cwd,original,forked,requested) {
   const { thread, sandbox } = info;
   if (typeof thread?.id!=='string'|| !thread.id || thread.cwd !== cwd || info.cwd !== cwd ||
       (original && !forked && thread.id !== original) ||
@@ -544,7 +544,7 @@ function answerPreview(emit) {
 // The app-server also emits turn/moderationMetadata for successful prompt
 // checks. Admit only that complete, explicitly non-blocking envelope. Any
 // additional decision, unrecognized format or earlier block stays closed.
-function clearPromptCheck(metadata) {
+export function clearPromptCheck(metadata) {
   const object=x=>x!=null&&typeof x==='object'&&!Array.isArray(x);
   const allowed=(x,keys)=>object(x)&&Object.keys(x).every(k=>keys.includes(k));
   if (!allowed(metadata,['prompt','generation','tool_call','tool_response','commentary'])||
@@ -558,7 +558,13 @@ function clearPromptCheck(metadata) {
       output.results.every(result=>allowed(result,['category_flags'])&&Object.hasOwn(result,'category_flags')));
 }
 
-export function execute(rpc, { member, threadId, cwd, input, wechat, onTool, onStage, onCommentary, onAnswerReady, onAnswerDelta, review, onReview, onApproval, onPermissionIssue, onProgress, onRetry, onSteerReady, signal }) {
+export function isPublic(message) {
+  const mod=message.moderation;
+  return message.hidden !== true && message.delivery == null && message.questions == null &&
+      (mod == null || (mod.moderated === false && (mod.display == null || mod.display.mode === 'show')));
+}
+
+export function execute(rpc, { returnTurnId=false, readOnlyReply=false, member, threadId, cwd, input, wechat, onTool, onStage, onCommentary, onAnswerReady, onAnswerDelta, review, onReview, onApproval, onPermissionIssue, onProgress, onRetry, onSteerReady, signal }) {
   return new Promise((resolve, reject) => {
     let turnId, done = false, approving = false, lastProgress = 0;
     let retryReported = false, awaitingProgress = false, terminalIssue, permissionIssue;
@@ -568,7 +574,7 @@ export function execute(rpc, { member, threadId, cwd, input, wechat, onTool, onS
     const early = [];
     const reviewCompleted='item/autoApprovalReview/completed';
     const answers = new Map();
-    const images = turnImages(member ? member.imageWorkspace : {cwd,check:()=>true},isPublic);
+    const images = turnImages(member ? member.imageWorkspace : {cwd,check:()=>!readOnlyReply},isPublic);
     const hidden = new Set();
     const pendingSteers = new Set();
     const usedCalls = new Set();
@@ -606,11 +612,6 @@ export function execute(rpc, { member, threadId, cwd, input, wechat, onTool, onS
     }) : null;
     // A hidden item stays hidden even if a later snapshot omits its flags.
     // Apply this before both preview and final-answer collection on either channel.
-    function isPublic(message) {
-      const mod=message.moderation;
-      return message.hidden !== true && message.delivery == null && message.questions == null &&
-          (mod == null || (mod.moderated === false && (mod.display == null || mod.display.mode === 'show')));
-    }
     function visible(message, id) {
       if (hidden.has(id)) return false;
       if (isPublic(message)) return true;
@@ -656,7 +657,7 @@ export function execute(rpc, { member, threadId, cwd, input, wechat, onTool, onS
       // Keep reading responses until it settles, without accepting new input.
       Promise.all(pendingSteers).then(()=>images.finish(rpc,threadId,turnId,signal,reply)).then(result=>{
         if (!result.text) return reject(terminalIssue ?? permissionIssue ?? new Error('Codex 本轮结束但未返回可展示的答复'));
-        resolve(result);
+        resolve(returnTurnId ? {...result,turnId} : result);
       },reject);
     }
     async function abort() {
@@ -668,6 +669,7 @@ export function execute(rpc, { member, threadId, cwd, input, wechat, onTool, onS
     }
     async function approve({ method, id, params: p }) {
       const no = () => rpc.send({ id, ...deny(method) });
+      if (readOnlyReply) return no();
       if (member && method==='item/tool/call') {
         const call=p.callId;
         if (approving || signal.aborted || p.threadId!==threadId || p.turnId!==turnId ||
@@ -843,7 +845,8 @@ export function execute(rpc, { member, threadId, cwd, input, wechat, onTool, onS
     if (signal.aborted) return finish(signal.reason);
     rpc.call('turn/start', {
       threadId, cwd, ...review,
-      ...(member ? {environments:[],runtimeWorkspaceRoots:[],permissions:member.profile}
+      ...(readOnlyReply ? {environments:[],runtimeWorkspaceRoots:[],sandboxPolicy:{type:'readOnly',networkAccess:false}}
+        : member ? {environments:[],runtimeWorkspaceRoots:[],permissions:member.profile}
         : {sandboxPolicy:{type:'workspaceWrite',writableRoots:[],networkAccess:false}}),
       input,
     }).then(({ turn }) => {
@@ -874,7 +877,7 @@ export class Codex {
     if (!isAbsolute(bin)) throw new Error('需要提供 Codex 可执行文件的绝对路径');
     this.bin = bin;
   }
-  async #withServer(dir, signal, fn) {
+  async withServer(dir, signal, fn, capabilities) {
     if (!isAbsolute(dir)) throw new Error('需要指定绝对项目路径');
     const cwd = await realpath(dir);
     signal.throwIfAborted();
@@ -889,7 +892,7 @@ export class Codex {
     const stop = () => { if (!rpc.handle) void rpc.close(); };
     signal.addEventListener('abort', stop, { once: true });
     try {
-      await rpc.init();
+      await rpc.init(capabilities);
       return await fn(rpc, cwd);
     } catch (error) {
       signal.throwIfAborted();
@@ -901,7 +904,7 @@ export class Codex {
     }
   }
   async list(cwd,{sectionOnly=false,search=false}={}) {
-    return this.#withServer(cwd, AbortSignal.timeout(60000), async (rpc, dir) => {
+    return this.withServer(cwd, AbortSignal.timeout(60000), async (rpc, dir) => {
       const params=listParams(dir);
       if(sectionOnly){
         if(!this.section)return [];
@@ -935,7 +938,7 @@ export class Codex {
     const input=userInput(text,attachments,wechat);
     const limit = AbortSignal.timeout(4 * 3600000);
     const cancel = signal ? AbortSignal.any([signal, limit]) : limit;
-    return this.#withServer(cwd, cancel, async (rpc, dir) => {
+    return this.withServer(cwd, cancel, async (rpc, dir) => {
       const requested=wechat && autoReview===true ? automatic : manual;
       const hints=wechat ? wechatFeedback : this.section===sections.feishu ? feishuFeedback : undefined;
       const instructions=await feedbackInstructions(rpc,dir,hints,this.section?fileInstructions:undefined);

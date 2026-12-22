@@ -365,6 +365,7 @@ private struct UserRow: View {
     @State private var hover = false
     private var channel: Channel { account == nil ? .feishu : .wechat }
     private var member: WeChatModel? { account?.memberID == nil ? nil : account }
+    private var assistant: Bool { member == nil && m.usesAssistant(channel) }
     private var name: String {
         if let account { return account.memberID == nil ? "微信主账号" : account.memberName }
         return m.report.owner == m.config?.owner && !m.report.name.isEmpty ? m.report.name : "飞书账号"
@@ -413,6 +414,15 @@ private struct UserRow: View {
             }
         }.help(name + " · " + caption)
     }
+    private var agent: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text((account?.actual ?? m.activeEngine).title)
+            if member == nil {
+                Text(assistant ? "私人助理" : "独立会话")
+                    .font(.callout).foregroundColor(assistant ? .accentColor : .secondary)
+            }
+        }
+    }
     private var folder: some View {
         HStack(spacing: 7) {
             if let member {
@@ -435,7 +445,7 @@ private struct UserRow: View {
     }
     var body: some View {
         Button { m.navigate(channel.id, account: member) } label: {
-            UserColumns(identity: identity, engine: Text((account?.actual ?? m.activeEngine).title),
+            UserColumns(identity: identity, engine: agent,
                         workspace: folder, status: state)
                 .frame(minHeight: 74)
                 .overlay(alignment: .trailing) {
@@ -445,7 +455,7 @@ private struct UserRow: View {
                 .background(Color.accentColor.opacity(hover ? 0.07 : 0), in: RoundedRectangle(cornerRadius: 10))
                 .contentShape(Rectangle())
         }.buttonStyle(.plain).onHover { hover = $0 }
-            .accessibilityLabel(name + "的设置").accessibilityValue(caption + "，" + status)
+            .accessibilityLabel(name + "的设置").accessibilityValue(caption + (assistant ? "，私人助理" : "") + "，" + status)
     }
 }
 
@@ -478,7 +488,8 @@ struct ChannelActivity:View {
                     Label(engine == .codex ? "Codex 分区":"AgentLink 本机分组",systemImage:"rectangle.stack")
                     Text(name).fontWeight(.medium).textSelection(.enabled)
                     Spacer()
-                    Text("私聊发 /分区 查看当前项目的对话").foregroundStyle(.secondary)
+                    Text(m.usesAssistant(channel) ? "私聊发 /待办 查看需要你决定的问题" : "私聊发 /分区 查看当前项目的对话")
+                        .foregroundStyle(.secondary)
                 }
             }.font(.callout)
             Panel{
@@ -493,7 +504,7 @@ struct ChannelActivity:View {
                             ForEach(items){item in
                                 HStack(spacing:12){
                                     let error=AgentFailure(rawValue:item.code) != nil || item.code.contains("error") ||
-                                        ["writer_busy","wechat_expired","workspace_busy"].contains(item.code)
+                                        ["writer_busy","wechat_expired","workspace_busy","assistant-check-failed","assistant-delivery-failed","assistant-stale"].contains(item.code)
                                     Image(systemName:error ? "exclamationmark.circle":icon(item.code))
                                         .foregroundStyle(error ? .orange:channel.tint).frame(width:20)
                                     Text(item.text).fixedSize(horizontal:false,vertical:true)
@@ -514,7 +525,8 @@ struct ChannelActivity:View {
         case "ready","starting","wechat_connected":return "antenna.radiowaves.left.and.right"
         case "codex_retry":return "arrow.triangle.2.circlepath"
         case "result_recalled":return "arrow.uturn.backward.circle"
-        case "result_delivered","turn_completed":return "checkmark.circle"
+        case "result_delivered","turn_completed","assistant-replied":return "checkmark.circle"
+        case "assistant-pending":return "questionmark.bubble"
         case "owner_message":return "bubble.left"
         case "turn_start":return "play.circle"
         case "stopping","turn_cancelled":return "stop.circle"
@@ -586,6 +598,9 @@ struct ProjectsPane:View{
         if let member {
             if member.ownerAccess {return "此成员拥有主账号权限。切换只影响这个成员，其他账号仍在各自的工作区里。"}
             return "此成员的操作限于所选目录。共享项目使用同一份文件，切换只影响这个成员。"
+        }
+        if m.usesAssistant(.feishu) || m.usesAssistant(.wechat) {
+            return "当前工作区是处理文件和执行命令的起点。已开启的私人助理会跟进清单内所有工作区的 Codex 会话，包括新增目录。"
         }
         return "AI 会从这个文件夹开始查看文件和执行命令。只聊天可用默认工作区，切换项目只影响"+(channel == .wechat ? "微信主账号":"飞书")+"。"
     }
@@ -802,7 +817,7 @@ struct QuickChannel:View {
                     else {m.applyEngine(e)}
                 }label:{
                     if e==m.channelEngine(channel) {Label(e.title,systemImage:"checkmark")}
-                    else {Text(e.title)}
+                    else {Text(m.usesAssistant(channel) ? e.title + "（关闭私人助理）" : e.title)}
                 }
             }
             if let review {Divider();Text(review.text)}
@@ -836,6 +851,11 @@ struct QuickChannel:View {
                 }
             }
             HStack(spacing:6){
+                if m.usesAssistant(channel) {
+                    Button { open(channel.id, .connection) } label: {
+                        Text("私人助理").font(.callout.weight(.medium)).fixedSize()
+                    }.buttonStyle(.link).help("打开" + channel.title + "会话模式设置")
+                }
                 Button{open(channel.id,wechat && !m.wx.bound ? .connection:.workspace)}label:{
                     HStack(spacing:5) {
                         Image(systemName:"folder")

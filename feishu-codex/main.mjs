@@ -85,6 +85,7 @@ const ERRORS = new Set([
   'lark_identity_mismatch', 'lark_ws_locked', 'lark_ws_timeout', 'lark_ws_spawn_error',
   'lark_ws_io_error', 'lark_ws_disconnected', 'lark_ws_closed', 'lark_receive_error',
   'lark_disconnect_error', 'promise_error', 'unexpected_error', 'startup_error',
+  'assistant-check-failed','assistant-delivery-failed',
   'writer_busy', 'turn_error', 'route_error', 'send_error', 'file_error',
   'card_failed','card_update_failed','wechat_expired','wechat_error',
 ]);
@@ -122,6 +123,7 @@ export async function notifyFeishuSwitch({base,cfg,transport,bridge,log}) {
 }
 
 const EVENTS = new Set([
+  'assistant-replied','assistant-pending','assistant-stale',
   ...ERRORS, ...agentErrors, 'welcome_submitted', 'welcome_unavailable',
   'engine_switched_notified', 'engine_switch_notice_unavailable', 'starting', 'ready', 'stopping', 'restart_requested', 'lark_ws_connected',
   'approval_requested', 'approval_granted', 'approval_denied', 'stop_requested',
@@ -244,6 +246,23 @@ export function monitor(base, { now = Date.now, pid = process.pid } = {}) {
   };
 }
 
+// A saved opt-in is scoped to this primary binding. Member workers never
+// construct a browser of desktop threads, even with owner-equivalent rights.
+export async function bindAssistant({cfg,channel,base,binding,lockRoot,acquire,log}){
+  if(cfg.assistantMode!==true||binding.engine!=='codex'||binding.member)return;
+  const since=cfg.assistantModeAt;
+  if(!Number.isSafeInteger(since)||since<=0||since>Date.now()+30000||
+     (channel==='wechat'&&since<cfg.boundAt))return;
+  const {PersonalAssistant}=await import('./assistant.mjs');
+  const {AssistantModel}=await import('./assistant-model.mjs');
+  const {AssistantThreads}=await import('./assistant-threads.mjs');
+  const bin=channel==='wechat'?cfg.bin:cfg.codex;
+  return new PersonalAssistant({projects:cfg.projects,threads:new AssistantThreads({bin}),
+    model:new AssistantModel({bin,base}),acquire,sharedDir:resolve(lockRoot,'../assistant-claims'),
+    store:storeState(resolve(base,'assistant-state.json')),since,
+    scope:[channel,cfg.owner,cfg.appId??cfg.botId,cfg.boundAt],safeText,log});
+}
+
 export async function serve({channel,base,readConfig,createTransport}) {
   process.umask(0o077);
   const parent = process.env.FEISHU_CODEX_PARENT;
@@ -286,11 +305,13 @@ export async function serve({channel,base,readConfig,createTransport}) {
     const cfg = await readConfig();
     const binding = await bindAgent(cfg, channel, base);
     if (exiting || orphaned()) return end(0);
-    const acquire = workspaceLocks(process.env.AGENTLINK_LOCK_DIR ??
-      (channel==='feishu' ? resolve(base,'locks') : ''));
+    const lockRoot = process.env.AGENTLINK_LOCK_DIR ??
+      (channel==='feishu' ? resolve(base,'locks') : '');
+    const acquire = workspaceLocks(lockRoot);
+    const assistant=await bindAssistant({cfg,channel,base,binding,lockRoot,acquire,log:whileActive});
     transport = createTransport(cfg, whileActive);
     bridge = new Bridge({ owner: cfg.owner, projects: cfg.projects, channel,
-      botId:cfg.botId, boundAt:cfg.boundAt, acquire, transport,
+      botId:cfg.botId, boundAt:cfg.boundAt, acquire, transport, assistant,modeAt:cfg.assistantModeAt,
       inboxBase:base,
       reviewStore:(channel==='wechat'||binding.engine==='antigravity')&&(!binding.member||binding.member.access==='owner')?storeState(resolve(base,binding.engine+'-review.json')):undefined,
       store: storeState(resolve(base, 'state.json')), ...binding, log:whileActive, changed:update });
@@ -305,6 +326,7 @@ export async function serve({channel,base,readConfig,createTransport}) {
       await welcomeFeishu({base,cfg,transport,bridge,log:whileActive});
       await notifyFeishuSwitch({base,cfg,transport,bridge,log:whileActive});
     }
+    if(!exiting)bridge.startAssistant();
   } catch (error) {
     if (!exiting) fail(ERRORS.has(error.message) ? error.message : 'startup_error');
   }

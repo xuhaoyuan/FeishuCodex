@@ -193,6 +193,39 @@ extension Model {
     func online(_ c:Channel)->Bool {c == .wechat ? wx.online:workerOnline}
     func configured(_ c:Channel)->Bool {c == .wechat ? wx.bound:config != nil}
     func channelEngine(_ c:Channel)->Engine {c == .wechat ? wx.actual:activeEngine}
+    func usesAssistant(_ c: Channel) -> Bool {
+        c == .wechat ? wx.profile?.usesAssistant == true : config?.usesAssistant == true
+    }
+    func canChangeAssistant(_ c: Channel) -> Bool {
+        guard !terminating, !isSelecting(c), !weChatPairing, !isBindingWeChat else { return false }
+        switch c {
+        case .feishu:
+            return config?.supportsAssistant == true && !isLocked && !busy &&
+                (usesAssistant(c) || (!needsSetup && !engineDirty))
+        case .wechat:
+            return wx.canChangeAssistant
+        }
+    }
+    func chooseAssistant(_ value: Bool, for c: Channel) {
+        guard canChangeAssistant(c), usesAssistant(c) != value else { return }
+        if value {
+            let key = wx.profile?.key, owner = config?.owner, appID = config?.appId
+            let name = c == .wechat ? "微信主账号" : "飞书机器人"
+            let detail = """
+            助理可查看所有已配置工作区中的 Codex 会话，包括以后添加的工作区。排除已归档、子代理、微信成员和 AgentLink 自己的会话。
+
+            助理会自动跟进新问题，在原会话回复普通问题，重要决定先通过私聊问你。自动跟进会使用你的 Codex 额度。代答后在桌面重开会话可能沿用只读权限，需要修改文件时可在 Codex 中切换。
+
+            飞书和微信同时开启时，同一问题只处理一次。切回独立会话或切换到 Antigravity 会关闭该账号的助理，原会话保留。
+            """
+            guard confirm("为\(name)开启私人助理？", detail, "开启私人助理"),
+                  canChangeAssistant(c),
+                  c == .wechat ? wx.profile?.key == key : (config?.owner == owner && config?.appId == appID)
+            else { return }
+        }
+        if c == .wechat { wx.setAssistantMode(value) }
+        else { setFeishuAssistantMode(value) }
+    }
     func channelProblem(_ c:Channel)->String {c == .wechat ? wx.problem:problem}
     func channelLabel(_ c:Channel)->String {
         if online(c) {return "已连接"}

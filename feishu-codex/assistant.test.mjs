@@ -1,0 +1,319 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtempSync,mkdirSync,readFileSync,realpathSync,renameSync,rmSync,symlinkSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
+import {Bridge,safeText,storeState} from './bridge.mjs';
+import {bindAssistant,workspaceLocks} from './main.mjs';
+import {PersonalAssistant} from './assistant.mjs';
+
+function fixture(t){
+  const dir=realpathSync(mkdtempSync(join(tmpdir(),'assistant-test-')));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const projects=['设计','移动端'].map(name=>{
+    const cwd=join(dir,name);
+    mkdirSync(cwd);
+    return {name,cwd};
+  });
+  const since=Date.now()-60000,at=Math.floor((Date.now()-5000)/1000);
+  const stage={id:'target',title:'样式调整',lastTurnId:'last',status:'idle',updatedAt:at,completedAt:at,
+    cwd:projects[1].cwd,turns:[{id:'last',user:'请按极简风格整理排版',assistant:'标题用简洁版还是装饰版？'}]};
+  const replies=[],decisions=[],reads=[],logs=[],calls=[];
+  const model={async close(){},async decide(q){
+    decisions.push(q);
+    if(q.data.proposed)return {ordinary:true};
+    if(q.data.candidates)return {action:'local'};
+    if(q.data.sessions)return {text:'排版已完成。'};
+    return {action:'reply',text:'建议选简洁版，符合极简风格。'};
+  }};
+  const threads={
+    async scan({projects}){assert.ok(projects.includes(stage.cwd));return {rows:[structuredClone(stage)]}},
+    async read(request){reads.push(request);return structuredClone(stage)},
+    async reply(options){
+      replies.push(options);
+      return {threadId:stage.id,turnId:'new-turn',text:'已经记下。'};
+    }
+  };
+  const lockRoot=join(dir,'locks'),acquire=workspaceLocks(lockRoot);
+  let seq=0;
+  const create=(channel='feishu',options={})=>{
+    const sent=[],cards=[],wechat=channel==='wechat',owner=wechat?'test@im.wechat':'ou_me';
+    const store=storeState(join(dir,channel+'-assistant.json'));
+    const assistant=new PersonalAssistant({scope:channel,since,projects,threads,model,acquire,safeText,
+      sharedDir:join(lockRoot,'assistant'),store,log:e=>logs.push(e)});
+    const transport={async send(msg){sent.push(msg);return {messageId:'811'}},
+      async card(card){cards.push(card);return {chatId:'oc_me',messageId:'om_card'}},async updateCard(){}};
+    const agent={async close(){},async run(q){calls.push(q);return {text:'独立回复',threadId:'original'}}};
+    const bridge=new Bridge({channel,owner,botId:'test@im.bot',boundAt:since-1000,modeAt:since,engine:'codex',projects,
+      store:storeState(join(dir,channel+'-normal.json')),inboxBase:dir,assistant,agent,transport,acquire,log:e=>logs.push(e),...options});
+    t.after(()=>bridge.close());
+    const receive=(content,extra={})=>bridge.receive({senderId:owner,chatId:wechat?owner:'oc_me',senderType:'user',chatType:'p2p',
+      createTime:Date.now(),messageId:'om_'+ ++seq,rawContentType:'text',text:content,content,...extra});
+    const send=async text=>{await receive(text);await bridge.job};
+    return {assistant,bridge,sent,cards,send,receive,store};
+  };
+  return {dir,projects,since,stage,replies,decisions,reads,logs,calls,model,threads,create,acquire,lockRoot};
+}
+
+test('two primary listeners and restarts claim one ordinary question in the original thread',async t=>{
+  const {create,stage,replies,dir}=fixture(t);
+  const a=create(),b=create('wechat');
+  await Promise.all([a.bridge.checkAssistant(),b.bridge.checkAssistant()]);
+  assert.equal(a.sent.length+b.sent.length,1);
+  assert.equal(replies.length,1);
+  assert.equal(replies[0].threadId,stage.id);
+  assert.equal(replies[0].cwd,stage.cwd);
+  assert.equal(replies[0].lastTurnId,'last');
+  assert.equal(replies[0].automatic,true);
+  assert.equal(replies[0].onApproval,undefined);
+  assert.match(replies[0].text,/私人助理.*\n.*不授予.*\n建议选简洁版/);
+  assert.equal(a.bridge.id,undefined);
+  await a.bridge.close();
+  await create().bridge.checkAssistant();
+  await b.bridge.checkAssistant();
+  assert.equal(replies.length,1);
+  assert.doesNotMatch(readFileSync(join(dir,'feishu-assistant.json'),'utf8'),/极简风格|建议选|装饰版/);
+});
+
+for(const channel of ['feishu','wechat'])test(channel+' important choice goes to owner only, explicit decision survives restart and is sent once',async t=>{
+  const {create,stage,replies,decisions}=fixture(t);
+  stage.turns[0].assistant='是否发布到生产环境？';
+  const a=create(channel);
+  await a.bridge.checkAssistant();
+  assert.equal(replies.length,0);
+  assert.equal(decisions.length,1);
+  assert.match(a.sent[0],/待你决定.*移动端/);
+  const ref=a.sent[0].match(/回复 ([a-f0-9]{8})/)[1];
+  await a.bridge.close();
+  const b=create(channel);
+  await b.send('/待办');
+  assert.match(b.sent.at(-1),/是否发布/);
+  await b.receive('/回复 '+ref+' 执行',{senderId:'ou_other'});
+  await b.receive('/回复 '+ref+' 执行',{createTime:Date.now()-70000});
+  await b.send('/回复 00000000 执行');
+  assert.equal(replies.length,0);
+  await b.send('/回复 '+ref+' 先不发布');
+  await b.send('/回复 '+ref+' 再次发送');
+  await b.send('/待办');
+  assert.equal(replies.length,1);
+  assert.equal(replies[0].automatic,false);
+  assert.match(replies[0].text,/\n先不发布$/);
+  assert.match(b.sent.at(-1),/目前没有/);
+});
+
+test('prior high-impact context, own previous replies and malformed judgments never auto-delegate',async t=>{
+  for(const kind of ['prior','own','invalid','ambiguous']){
+    const {stage,create,replies,model}=fixture(t);
+    if(kind==='prior')stage.turns.unshift({id:'one',user:'生产环境数据迁移',assistant:'这个操作会清空数据。'});
+    if(kind==='own')stage.turns[0].user='【AgentLink 私人助理】\n简洁版';
+    if(kind==='invalid')model.decide=async()=>({action:'reply',text:'无关动作',execute:true});
+    if(kind==='ambiguous')model.decide=async()=>({action:'reply',text:'可以'});
+    const {bridge,sent}=create();
+    await bridge.checkAssistant();
+    assert.equal(replies.length,0);
+    assert.match(sent[0],/待你决定/);
+  }
+});
+
+test('history, busy targets, non-questions and newly substituted directories are ignored',async t=>{
+  for(const kind of ['history','busy','none','symlink','replaced']){
+    const {create,threads,stage,projects,since,replies,model}=fixture(t);
+    const {bridge,sent}=create();
+    if(kind==='history')stage.completedAt=Math.floor(since/1000);
+    if(kind==='busy')stage.status='busy';
+    if(kind==='none')model.decide=async()=>({action:'none'});
+    if(['symlink','replaced'].includes(kind)){
+      const target=stage.cwd;
+      renameSync(target,target+'.old');
+      if(kind==='symlink')symlinkSync(projects[0].cwd,target);else mkdirSync(target);
+      threads.scan=async({projects})=>{assert.deepEqual(projects,[target.replace('移动端','设计')]);return {rows:[stage]}};
+    }
+    await bridge.checkAssistant();
+    assert.deepEqual([sent,replies],[[],[]]);
+  }
+});
+
+test('stale decisions cannot reply, even if timestamps did not change',async t=>{
+  const {create,stage,replies}=fixture(t);
+  const {bridge,sent,send}=create('wechat');
+  stage.turns[0].assistant='需要先删除旧文件吗？';
+  await bridge.checkAssistant();
+  const ref=sent[0].match(/回复 (\w+)/)[1];
+  stage.turns.push({id:'new',user:'等等',assistant:'好'});
+  stage.lastTurnId='new';
+  await send('/回复 '+ref+' 不要');
+  assert.equal(replies.length,0);
+  assert.match(sent.at(-1),/已更新/);
+});
+
+test('ignoring a pending question, including after restart, does not change its thread',async t=>{
+  const {create,stage,replies}=fixture(t);
+  stage.turns[0].assistant='是否购买服务？';
+  const {bridge,sent,send}=create();
+  await bridge.checkAssistant();
+  const ref=sent[0].match(/回复 (\w+)/)[1];
+  await send('/忽略 '+ref);
+  await bridge.close();
+  const b=create();
+  await b.bridge.checkAssistant();
+  await b.send('/待办');
+  assert.equal(b.sent.length,1);
+  assert.match(b.sent[0],/目前没有/);
+  assert.equal(replies.length,0);
+});
+
+test('busy before submission can retry once with revalidation, uncertain never retries',async t=>{
+  for(const code of ['busy','uncertain']){
+    const {create,threads,replies}=fixture(t);
+    const {bridge,assistant,sent}=create();
+    const original=threads.reply;
+    let attempts=0;
+    threads.reply=async q=>{if(!attempts++)throw Object.assign(Error(),{code});return original(q)};
+    await bridge.checkAssistant();
+    if(code==='busy'){
+      assert.equal(sent.length,0);
+      assistant.state.pending[0].retryAt=Date.now()-1;
+    }
+    await bridge.checkAssistant();
+    await bridge.checkAssistant();
+    assert.equal(replies.length,code==='busy'?1:0);
+    assert.equal(sent.length,1);
+    assert.match(sent[0],code==='busy'?/已回复/:/未重发/);
+  }
+});
+
+test('assistant routes summaries and unrelated tasks without changing the selected thread',async t=>{
+  const {create,model,calls,replies}=fixture(t);
+  const {bridge,sent,send}=create();
+  await send('你好');
+  assert.equal(calls[0].text,'你好');
+  const previous=bridge.id;
+  const decide=model.decide;
+  model.decide=async q=>q.data.candidates?{action:'summary',targets:[q.data.candidates[0].ref]}:decide(q);
+  await send('看看移动端的进展');
+  assert.match(sent.at(-1),/排版已完成/);
+  assert.equal(bridge.id,previous);
+  await send('/状态');
+  assert.match(sent.at(-1),/私人助理/);
+  assert.equal(replies.length,0);
+});
+
+test('delegate confirmation is bound to original owner and exact target, independent from CLI permissions',async t=>{
+  const {create,model,replies,threads}=fixture(t);
+  const {bridge,receive,cards}=create();
+  model.decide=async q=>({action:'reply',targets:[q.data.candidates[0].ref],text:'请先不要发布'});
+  const send=threads.reply;
+  threads.reply=async q=>{
+    assert.equal(q.automatic,false);
+    assert.equal(await q.onApproval({kind:'command',cwd:q.cwd,command:'echo example'}),false);
+    return send(q);
+  };
+  await receive('请告诉移动端不要发布');
+  const waitCard=async n=>{
+    for(let i=0;i<100&&cards.length<n;i++)await delay(2);
+    assert.equal(cards.length,n);
+    const p=bridge.pending;
+    return {kind:'approval',senderId:'ou_me',chatId:'oc_me',messageId:p.messageId,nonce:p.nonce,eventId:'evt-'+n,decision:'approve',createTime:Date.now()};
+  };
+  const first=await waitCard(1);
+  assert.match(cards[0].header.title.content,/会话回复确认/);
+  assert.equal(bridge.receiveDecision({...first,senderId:'ou_other'}),false);
+  assert.equal(bridge.receiveDecision(first),true);
+  const second=await waitCard(2);
+  assert.equal(bridge.receiveDecision(first),false);
+  assert.match(cards[1].header.title.content,/命令审批/);
+  assert.equal(bridge.receiveDecision({...second,decision:'deny'}),true);
+  await bridge.job;
+  assert.equal(replies.length,1);
+});
+
+test('assistant cannot be constructed for Antigravity, member workers or absent grant',async t=>{
+  const {projects,dir,acquire,lockRoot,since}=fixture(t);
+  for(const binding of [{engine:'antigravity'},{engine:'codex',member:{access:'owner'}},{engine:'codex',member:{access:'private'}},{engine:'codex'}]){
+    const cfg={projects,assistantMode:!!binding.member||binding.engine==='antigravity',assistantModeAt:since};
+    assert.equal(await bindAssistant({cfg,channel:'wechat',base:dir,binding,acquire,lockRoot}),undefined);
+  }
+});
+
+test('stop during background classification cancels the current task and performs no delegation',async t=>{
+  const {model,create,replies}=fixture(t);
+  let ready;
+  const started=new Promise(r=>{ready=r});
+  model.decide=({signal})=>new Promise((_,reject)=>{
+    ready();signal.addEventListener('abort',()=>reject(signal.reason),{once:true});
+  });
+  const {bridge,receive}=create();
+  const job=bridge.checkAssistant();
+  await started;
+  await receive('/停止');
+  await job;
+  assert.equal(bridge.activity,'idle');
+  assert.equal(replies.length,0);
+});
+
+test('no authority is inferred from partial context, classifier failure or a bare yes',async t=>{
+  for(const reason of ['partial','failure']){
+    const {model,stage,create,replies,calls}=fixture(t);
+    if(reason==='partial')stage.turns[0].incomplete=true;
+    else model.decide=async()=>{throw Error('bad_response')};
+    const {bridge,sent,send}=create();
+    await bridge.checkAssistant();
+    await bridge.checkAssistant();
+    assert.equal(sent.length,1);
+    assert.match(sent[0],/待你决定/);
+    await send('可以');
+    assert.match(sent.at(-1),/指定会话/);
+    assert.equal(calls.length+replies.length,0);
+  }
+});
+
+test('a stopped judgment stays stopped on subsequent polling',async t=>{
+  const {model,create,replies}=fixture(t);
+  const {bridge}=create('wechat');
+  let count=0;
+  model.decide=async({signal})=>{
+    count++;
+    bridge.cancel();
+    signal.throwIfAborted();
+  };
+  await bridge.checkAssistant();
+  await bridge.checkAssistant();
+  assert.equal(replies.length,0);
+  assert.equal(count,1);
+});
+
+test('undelivered notification remains available only via the owning channel',async t=>{
+  const {stage,create,replies}=fixture(t);
+  stage.turns[0].assistant='是否现在部署？';
+  const a=create('wechat');
+  const b=create('feishu');
+  const send=a.bridge.transport.send;
+  a.bridge.transport.send=async()=>{throw Error('offline')};
+  await a.bridge.checkAssistant();
+  a.bridge.transport.send=send;
+  await b.bridge.checkAssistant();
+  await b.send('/待办');
+  assert.match(b.sent.at(-1),/目前没有/);
+  await a.send('/待办');
+  assert.match(a.sent[0],/是否现在部署/);
+  assert.equal(replies.length,0);
+});
+
+test('busy retry survives a workspace conflict and refuses a changed target',async t=>{
+  const {stage,create,replies,threads,acquire}=fixture(t);
+  const {bridge,assistant}=create();
+  let attempts=0;
+  threads.reply=async()=>{attempts++;throw Object.assign(Error(),{code:'busy'})};
+  await bridge.checkAssistant();
+  assistant.state.pending[0].retryAt=Date.now()-50;
+  const unlock=acquire(stage.cwd);
+  try{await bridge.checkAssistant()}finally{unlock()}
+  assert.equal(assistant.state.pending.length,1);
+  stage.lastTurnId='other';
+  stage.turns[0].id='other';
+  await bridge.checkAssistant();
+  assert.equal(assistant.state.pending.length,0);
+  assert.equal(attempts,1);
+  assert.equal(replies.length,0);
+});

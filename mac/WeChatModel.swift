@@ -4,7 +4,7 @@ import Security
 import Combine
 
 // Only the opaque keychain reference, local runtime paths and preferences live here.
-struct WeChatProfile: Codable {
+struct WeChatProfile: Codable, AssistantPreferences {
     var key: UUID
     var ownerLabel: String
     var engine: Engine
@@ -30,8 +30,14 @@ struct WeChatProfile: Codable {
     var welcome: Bool?
     // One-shot confirmation token created only when switching engines on a bound account.
     var engineNoticeID: UUID?
+    var assistantMode: Bool?
+    var assistantModeAt: Int64?
+    var supportsAssistant: Bool { memberID == nil && memberAccess == nil && engine == .codex }
     mutating func applyEngine(_ selected:Engine, bin:String, node:String, recordSwitch:Bool) {
-        if recordSwitch && engine != selected { engineNoticeID = UUID() }
+        if engine != selected {
+            setAssistantMode(false)
+            if recordSwitch { engineNoticeID = UUID() }
+        }
         engine = selected
         self.bin = bin
         self.node = node
@@ -93,7 +99,7 @@ struct WeChatProfile: Codable {
         }
     }
     private var validMemberScope:Bool {
-        guard let id=memberID,let access=memberAccess,
+        guard assistantMode == nil,assistantModeAt == nil,let id=memberID,let access=memberAccess,
               let first=projects.first,first.cwd==WeChatMembers.workspace(id).cwd,
               WeChatMembers.validWorkspaceName(first.name),memberWorkspaceName==nil || memberWorkspaceName==first.name,
               !projects.dropFirst().contains(where:{WeChatMembers.sameWorkspaceName(first.name,$0.name)}),
@@ -134,6 +140,7 @@ struct WeChatProfile: Codable {
             let memberID:String?, memberAccess:MemberAccess?
             let memberAccessAt:Int64?,memberEngineAt:Int64?
             let welcome:Bool?,engineNoticeID:String?
+            let assistantMode:Bool?,assistantModeAt:Int64?
         }
         let dirs=memberID == nil ? WeChatMembers.weChatProjects(projects):projects
         var bytes=try JSONEncoder().encode(Input(owner:login.owner,botId:login.botId,token:login.token,
@@ -141,7 +148,8 @@ struct WeChatProfile: Codable {
             memberID:memberID?.uuidString,memberAccess:memberAccess,
             memberAccessAt:memberID == nil ? nil:max(login.boundAt,memberAccessAt ?? 0),
             memberEngineAt:memberEngineAt.map{max(login.boundAt,$0)},welcome:welcome,
-            engineNoticeID:engineNoticeID?.uuidString))
+            engineNoticeID:engineNoticeID?.uuidString,
+            assistantMode:assistantMode.map{_ in usesAssistant},assistantModeAt:assistantModeAt))
         bytes.append(10)
         guard bytes.count <= 1024*1024 else {throw CocoaError(.fileWriteOutOfSpace)}
         return bytes
@@ -276,7 +284,8 @@ enum WeChatKeychain {
         if !issue.isEmpty {return issue}
         if expired {return "微信授权失效，请重新扫码。"}
         if let failure=visibleAgentFailure {return failure.message.detail}
-        return ["wechat_retry","wechat_error","send_error","writer_busy","turn_error","file_error"].contains(health.lastError)
+        return ["wechat_retry","wechat_error","send_error","writer_busy","turn_error","file_error",
+                "assistant-check-failed","assistant-delivery-failed"].contains(health.lastError)
               ? activityText(health.lastError,wechat:true) ?? "" : ""
     }
     var workspace:String {health.project.isEmpty ? (memberWorkspace?.name ?? "默认工作区"):health.project}
@@ -540,6 +549,21 @@ enum WeChatKeychain {
             }catch {self.issue="本机授权已删除，未能移除微信设置。"}
         }
     }
+    var canChangeAssistant: Bool {
+        memberID == nil && profile?.supportsAssistant == true && !locked && !busy &&
+            (profile?.usesAssistant == true || (!expired && engine == .codex && pendingProjects == nil))
+    }
+    func setAssistantMode(_ value: Bool) {
+        readHealth()
+        guard canChangeAssistant, var next=profile, next.setAssistantMode(value) else { return }
+        // Revoke on disk first, as with a change to a member's access.
+        do { try write(next, location) }
+        catch { issue="无法保存微信会话模式，请检查配置目录权限。"; return }
+        profile=next
+        stop {
+            if next.enabled && !next.expired && self.pendingProjects == nil { self.start(next) }
+        }
+    }
     private func replace(_ p:WeChatProfile,newKey:Bool=false,onSaved:((WeChatModel)->Void)?=nil){
         readHealth()
         guard !busy,!changing,!closing,WeChatProfile.valid(p.projects) else {
@@ -601,6 +625,7 @@ enum WeChatKeychain {
             self.readingLogin=false
             guard let saved=self.profile,saved.key==p.key,saved.enabled,!saved.expired,
                   saved.engine==p.engine,saved.memberEngineAt==p.memberEngineAt,
+                  saved.assistantMode==p.assistantMode,saved.assistantModeAt==p.assistantModeAt,
                   saved.memberAccess==p.memberAccess,saved.memberAccessAt==p.memberAccessAt,saved.projects==p.projects,
                   self.worker==nil,self.pendingProjects==nil else{return}
             guard let input else {

@@ -13,7 +13,7 @@ ditto --norsrc --noextattr "$sparkle/Sparkle.framework" "$app/Frameworks/Sparkle
 cp -X "$sparkle/LICENSE" "$resources/Licenses/Sparkle.txt"
 cp -X Info.plist "$app/"
 cp -X icon/AppIcon.icns icon/Status.png icon/Status@2x.png AI-SETUP.md "$resources/"
-cp -X ../feishu-codex/{main,bridge,delivery,local-path,welcome-help,codex,codex-images,member,member-command,member-antigravity,antigravity,lark,lark-assistant,lark-chat,lark-format,lark-cards,lark-stream,session-search,wechat,wechat-main,feedback,inbox,media,progress,voice}.mjs "$resources/Bridge/"
+cp -X ../feishu-codex/{main,bridge,assistant,assistant-model,assistant-threads,delivery,local-path,welcome-help,codex,codex-images,member,member-command,member-antigravity,antigravity,lark,lark-assistant,lark-chat,lark-format,lark-cards,lark-stream,session-search,wechat,wechat-main,feedback,inbox,media,progress,voice}.mjs "$resources/Bridge/"
 mkdir -p "$resources/Bridge/vendor/silk-wasm"
 cp -X ../feishu-codex/vendor/silk-wasm/{index.mjs,silk.wasm,LICENSE,LICENSE.SILK,LICENSE.wav-file-decoder,NOTICE.md} "$resources/Bridge/vendor/silk-wasm/"
 for f in "$resources/Bridge/"*.mjs; do node --check "$f"; done

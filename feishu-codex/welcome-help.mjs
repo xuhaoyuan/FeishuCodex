@@ -51,6 +51,7 @@ export function helpMenu(route){
   const sessions=menu.rows.find(row=>row.action==='sessions');
   sessions.detail+='   ·   /继续 编号'+(route.engine==='antigravity'?'   ·   /分支':'');
   menu.rows.push({title:'回复显示',detail:'/流式 开启或关闭   ·   /进度 自动或关闭'});
+  if(route.assistant)menu.rows.unshift({title:'私人助理',detail:'/助理 会话   ·   /待办   ·   /回复 编号 内容'});
   menu.note='点「完整说明」或发 /指令 查看用法。仅限本人私聊，请勿发送密码、密钥或验证码。';
   return menu;
 }
@@ -63,6 +64,10 @@ export function helpText(route){
     section(route.routeName+' · 仅限本人私聊',inputs(route)+
       (inbox?(member?'可引用本账号当前对话中能核对的消息追问。':'可引用当前对话中能核对的消息追问。'):''),
       panels&&'/菜单 打开快捷操作卡片，或发 /指令 查看这份说明。'),
+    route.assistant&&section('【私人助理】',
+      '已跟进所有已配置工作区的新问题。直接说「汇总最近会话进度」或指定要回复的会话。',
+      '/助理 会话　查看最近的 Codex 会话',
+      '/待办　查看重要问题。发 /回复 编号 内容 或 /忽略 编号'),
     section('【任务】',
       protectedMember?'直接发消息交代任务，补充要求会在本轮正常结束后处理。':
         '直接发消息交代任务。中途可以补充要求，赶不上本轮的会在本轮正常结束后处理。',

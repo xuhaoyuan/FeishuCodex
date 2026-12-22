@@ -407,13 +407,20 @@ export class WeChat {
     if (typeof text!=='string' || !text.trim() || Array.from(text).length>4000) throw error();
     return this.#deliver({type:1,text_item:{text}},runId);
   }
+  // Only the explicitly enabled owner assistant may initiate a follow-up.
+  // It cannot select a recipient or alter another inbound message's context.
+  background(fn){
+    const at=Date.now();
+    const token=this.#reply&&at-this.#reply.at<=contextLifetime?this.#reply.token:undefined;
+    return this.#scope.run({at,token},fn);
+  }
   async #greet(makeText,token,kind='welcome') {
     const ok=kind==='welcome' ? 'welcome_submitted' : 'engine_switched_notified';
     const fail=kind==='welcome' ? 'welcome_unavailable' : 'engine_switch_notice_unavailable';
     try {
       const text=makeText();
       if (typeof text!=='string' || !text.trim() || Array.from(text).length>4000) throw error();
-      // Only these local, one-shot notices may be submitted without a token.
+      // Local one-shot notices can be submitted without a token.
       // Their target is always the authenticated owner, never a page sender.
       await this.#submit({type:1,text_item:{text}},token,undefined,3000);
       this.#record(ok);

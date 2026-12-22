@@ -20,6 +20,9 @@ struct FeishuEngineChooser: View {
             EnginePicker(selection: Binding(get: { choice }, set: { if let value = $0 { choice = value } }))
             Text("只切换这个机器人的智能体。两种智能体分别保存会话，工作区和微信账号保持不变。")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if m.usesAssistant(.feishu) && choice != .codex {
+                Text("切换后将关闭飞书的私人助理。").font(.callout).foregroundStyle(.orange)
+            }
             if m.paths != m.config?.paths {
                 Text("切换时将一并应用已修改的程序路径。").font(.callout).foregroundStyle(.secondary)
             }
@@ -134,6 +137,7 @@ struct FeishuAccountPane: View {
                              open: { m.navigate(Channel.feishu.id, section: $0) }) {
                     FeishuEngineChooser(m: m)
                 }.disabled(m.changing)
+                ConversationModePicker(m: m, channel: .feishu)
                 if !message.isEmpty || m.isLocked {
                     HStack(spacing: 10) {
                         if m.isLocked { ProgressView().controlSize(.small) }
@@ -169,6 +173,7 @@ struct FeishuAccountPane: View {
                 if showGuide {
                     Divider()
                     Text("在机器人私聊中发 /帮助 查看用法，发 /会话 选择历史对话。也可以直接说「把报告发给我」，通过检查的文件会直接发到当前私聊。")
+                    if m.usesAssistant(.feishu) { Text(Channel.assistantGuide) }
                     Text(m.activeEngine.connectionHint)
                     if m.activeEngine == .antigravity {
                         Text("默认优先使用 Auto 自动审批，发 /自动审批 关闭 可切回默认审批。支持 /额度 查看配额、/模型 切换模型，以及临时隔离分析纯文本、截图和 PDF（不调用电脑工具，追问请重新附文件）。")

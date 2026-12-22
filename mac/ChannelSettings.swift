@@ -13,12 +13,50 @@ extension Engine {
 }
 
 extension Channel {
+    static let assistantGuide = "可以说「汇总几个项目的进度」。发 /助理 会话 查看会话编号，发 /待办 查看需要你决定的问题，再用 /回复 编号 内容 把决定发回原会话。"
     var approvalHint: String {
         switch self {
         case .feishu:
             return "核对审批卡片中的操作和范围后再批准。标为「仅本轮允许」的读取可在本轮重复使用。发送 /测试审批 可试用。"
         case .wechat:
             return "核对操作后，引用原审批消息回复「批准」或「拒绝」。若无法核对引用，请直接发送原消息中的「批准 口令」或「拒绝 口令」。5 分钟未处理会自动拒绝。发送 /测试审批 可试用。"
+        }
+    }
+}
+
+// Mounted only on the two personal account cards, never on member cards.
+struct ConversationModePicker: View {
+    @ObservedObject var m: Model
+    let channel: Channel
+    private var active: Bool { m.usesAssistant(channel) }
+    private var hint: String {
+        if m.channelEngine(channel) != .codex { return "如需私人助理，先将这个账号的智能体切换为 Codex。" }
+        if channel == .wechat ? m.wx.busy : m.busy { return "当前任务完成后可以切换模式。" }
+        if active {
+            if !m.online(channel) { return "连接后，助理会跟进所有工作区的 Codex 会话。" }
+            if m.usesAssistant(.feishu) && m.usesAssistant(.wechat) && m.workerOnline && m.wx.online {
+                return "飞书和微信共同跟进所有工作区，同一个问题只处理一次。"
+            }
+            return "跟进所有工作区的 Codex 会话，重要决定先问你。"
+        }
+        return "只在当前会话回复。私人助理可以帮你跟进其他会话。"
+    }
+    var body: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("会话模式").fontWeight(.medium)
+                Text(hint).font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+            Picker(channel.title + "会话模式", selection: Binding(
+                get: { active }, set: { m.chooseAssistant($0, for: channel) }
+            )) {
+                Text("独立会话").tag(false)
+                Text("私人助理").tag(true)
+            }
+            .pickerStyle(.segmented).labelsHidden().frame(width: 200, alignment: .trailing)
+            .disabled(!m.canChangeAssistant(channel))
         }
     }
 }

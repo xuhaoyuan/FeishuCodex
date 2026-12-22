@@ -328,3 +328,14 @@ test('accepts an empty successful send receipt without inventing a server messag
   await until(()=>f.events.length===1);
   for(let i=0;i<3;i++)assert.equal((await f.client.send('reply')).messageId,undefined);
 });
+
+test('assistant background messages use only the bound primary owner and do not widen normal send context',async t=>{
+  const f=fixture(t,[],{replies:[{ret:0,message_id:'301'}]});
+  await f.start();
+  await until(()=>f.requests.length===1);
+  await f.client.background(()=>f.client.send('等待本人决定'));
+  assert.equal(f.sends.length,1);
+  assert.equal(f.sends[0].body.msg.to_user_id,config.owner);
+  assert.equal(f.sends[0].body.msg.context_token,undefined);
+  await assert.rejects(f.client.send('no inbound context'),/wechat_error/);
+});

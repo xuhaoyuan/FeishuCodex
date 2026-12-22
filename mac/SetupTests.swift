@@ -126,6 +126,7 @@ struct SetupTests {
         for code in ["reply_sent","result_delivered","result_recalled"] {
             precondition(activityText(code,wechat:true)?.contains("已提交微信") == true)
         }
+        try assistantModes(firstBind,report:report,google:switchToAgyReport)
         try expect(cfg,report,.bound,h,running:false)
         h.updatedAt = time() - 46_000
         try expect(cfg,report,.bound,h)
@@ -464,6 +465,68 @@ struct SetupTests {
         print("PASS · WeChat identity, credential isolation, channel visibility, navigation, project receipts, \(windows) app layouts, menu panel, 14 channel actions and review indicator")
         print("PASS · \(count) setup reports, 6 private pasteboard checks, \(layouts) SetupCard layouts")
     }
+    private static func assistantModes(_ bound: Config, report: Report, google: Report) throws {
+        precondition(!bound.usesAssistant && bound.assistantMode == nil && bound.assistantModeAt == nil)
+        var enabled=bound
+        precondition(enabled.setAssistantMode(true) && enabled.usesAssistant)
+        let grant=enabled.assistantModeAt!
+        precondition(!enabled.setAssistantMode(true) && enabled.assistantModeAt == grant)
+        let bytes=try JSONEncoder().encode(enabled)
+        let wire=try JSONSerialization.jsonObject(with:bytes) as! [String:Any]
+        precondition(wire["assistantMode"] as? Bool == true && wire["assistantModeAt"] as? Int64 == grant)
+        let saved=try JSONDecoder().decode(Config.self,from:bytes)
+        let projects=bound.projects+[Project(name:"Later",cwd:"/test/later")]
+        var paused=Config.updated(from:saved,result:report,projects:projects,enabled:false)
+        precondition(paused.usesAssistant && paused.assistantModeAt==grant && paused.enabled==false)
+        precondition(paused.setAssistantMode(false) && !paused.usesAssistant && paused.assistantModeAt! > grant)
+        precondition(paused.projects==projects && paused.welcomeID==bound.welcomeID && paused.engineNoticeID==nil)
+        var switched=Config.updated(from:saved,result:google,projects:projects)
+        precondition(!switched.usesAssistant && !switched.setAssistantMode(true) && switched.assistantModeAt!>grant)
+        precondition(!Config.updated(from:switched,result:report,projects:projects).usesAssistant)
+        let rebound=Config.updated(from:saved,result:report,projects:projects,reset:true)
+        precondition(!rebound.usesAssistant && rebound.assistantModeAt==nil)
+        var other=report
+        other.appId="other"
+        precondition(!Config.updated(from:saved,result:other,projects:projects).usesAssistant)
+        other=report
+        other.owner="other"
+        precondition(!Config.updated(from:saved,result:other,projects:projects).usesAssistant)
+
+        let m=Model()
+        m.needsSetup=false
+        for cfg in [bound,saved,switched] {
+            m.config=cfg
+            m.projects=cfg.projects
+            m.paths=cfg.paths
+            m.engine=cfg.bindings.feishu
+            precondition(m.usesAssistant(.feishu)==cfg.usesAssistant)
+            precondition(m.canChangeAssistant(.feishu)==cfg.supportsAssistant)
+            m.changing=true
+            precondition(!m.canChangeAssistant(.feishu))
+            m.changing=false
+            for channel in Channel.allCases {
+                let mode=NSHostingController(rootView:ConversationModePicker(m:m,channel:channel))
+                let size=mode.sizeThatFits(in:CGSize(width:590,height:300))
+                precondition(size.width<=591 && size.height<95)
+                let quick=NSHostingController(rootView:QuickChannel(m:m,channel:channel,open:{_,_ in}))
+                let row=quick.sizeThatFits(in:CGSize(width:292,height:200))
+                precondition(row.width<=293 && row.height<130)
+                for code in ["assistant-check-failed","assistant-replied","assistant-pending","assistant-delivery-failed","assistant-stale"] {
+                    precondition(activityText(code,wechat:channel == .wechat)?.contains("私人助理")==true)
+                }
+            }
+        }
+        m.issue=""
+        m.wx.issue=""
+        for code in ["assistant-check-failed","assistant-delivery-failed"] {
+            m.health.lastError=code
+            m.wx.health.lastError=code
+            precondition(m.problem.contains("私人助理"))
+            if !m.wx.expired {precondition(m.wx.problem.contains("私人助理"))}
+        }
+        print("PASS · Assistant grants, revocation, engine changes, rebinds, activity labels and compact layouts")
+    }
+
     // Only render and measure synthetic bindings. Never submit a switch or contact a CLI.
     private static func userJourney() throws {
         let m = Model()

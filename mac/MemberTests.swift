@@ -82,6 +82,23 @@ import SwiftUI
         precondition(primaryWire["engineNoticeID"] as? String==primarySwitch.engineNoticeID?.uuidString)
         let originalBody=try JSONSerialization.jsonObject(with:original.bootData(personal)) as! [String:Any]
         precondition(originalBody["welcome"]==nil)
+        precondition(!original.usesAssistant && originalBody["assistantMode"]==nil && originalBody["assistantModeAt"]==nil)
+        var assistant=original
+        precondition(assistant.setAssistantMode(true) && assistant.usesAssistant)
+        let grant=assistant.assistantModeAt!
+        assistant.applyEngine(.codex,bin:owner.bin,node:owner.node,recordSwitch:true)
+        assistant=try JSONDecoder().decode(WeChatProfile.self,from:JSONEncoder().encode(assistant))
+        precondition(assistant.usesAssistant && assistant.assistantModeAt==grant && !assistant.setAssistantMode(true))
+        let assistantWire=try JSONSerialization.jsonObject(with:assistant.bootData(personal)) as! [String:Any]
+        precondition(assistantWire["assistantMode"] as? Bool == true && assistantWire["assistantModeAt"] as? Int64 == grant)
+        precondition(assistant.key==owner.key && assistant.projects==owner.projects && assistant.engineNoticeID==nil)
+        assistant.applyEngine(.antigravity,bin:"/test/agy",node:owner.node,recordSwitch:true)
+        precondition(!assistant.usesAssistant && !assistant.setAssistantMode(true))
+        assistant.applyEngine(.codex,bin:owner.bin,node:owner.node,recordSwitch:true)
+        let disabled=try JSONSerialization.jsonObject(with:assistant.bootData(personal)) as! [String:Any]
+        precondition(disabled["assistantMode"] as? Bool == false && (disabled["assistantModeAt"] as! Int64)>grant)
+        precondition(!assistant.usesAssistant && assistant.setAssistantMode(true) && assistant.setAssistantMode(false))
+        precondition(!assistant.usesAssistant && assistant.assistantModeAt!>grant)
         precondition(originalBody["memberID"]==nil && originalBody["memberAccess"]==nil && originalBody["memberEngineAt"]==nil)
         var both=owner
         both.alternateBin="/test/agy"
@@ -104,6 +121,12 @@ import SwiftUI
             precondition(payload["memberName"]==nil && payload["engine"] as? String == "codex")
             precondition(payload["memberAccessAt"] as? Int64 == family.boundAt)
             precondition(payload["memberEngineAt"]==nil)
+            precondition(payload["assistantMode"]==nil && payload["assistantModeAt"]==nil)
+            var forged=loaded
+            precondition(!forged.setAssistantMode(true))
+            forged.assistantMode=true
+            forged.assistantModeAt=time()
+            precondition(!forged.usesAssistant && (try? forged.bootData(family))==nil)
             try engineSelection(loaded,login:family,work:work,unshared:another)
             var changed=loaded
             changed.renewAccess()
@@ -114,6 +137,7 @@ import SwiftUI
             let updated=WeChatMembers.projects(id:first,access:level,available:[another])
             precondition(updated == (level == .private ? [root]:[root,another]))
             let restored=WeChatModel(memberID:first,memberName:label,restored:loaded)
+            precondition(!restored.canChangeAssistant)
             precondition(restored.sharing==(level != .private) && restored.ownerAccess==(level == .owner))
             precondition(restored.sharedProjects==(level == .private ? []:[work]))
             precondition(restored.memberWorkspace?.name==label+"的工作区")

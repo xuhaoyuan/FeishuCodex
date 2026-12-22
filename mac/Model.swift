@@ -51,7 +51,26 @@ extension KeyedDecodingContainer {
         return try Bindings(from:superDecoder(forKey:key))
     }
 }
-struct Config:Codable {
+// The grant belongs to one binding. Old configurations have no grant, and
+// reconnecting must never advance the cutoff used by the worker.
+protocol AssistantPreferences {
+    var assistantMode: Bool? { get set }
+    var assistantModeAt: Int64? { get set }
+    var supportsAssistant: Bool { get }
+}
+extension AssistantPreferences {
+    var usesAssistant: Bool {
+        supportsAssistant && assistantMode == true && (assistantModeAt ?? 0) > 0
+    }
+    @discardableResult mutating func setAssistantMode(_ value: Bool) -> Bool {
+        guard value ? (supportsAssistant && !usesAssistant) : assistantMode == true else { return false }
+        let prior = assistantModeAt ?? 0
+        assistantModeAt = max(time(), prior < Int64.max ? prior + 1 : 0)
+        assistantMode = value
+        return true
+    }
+}
+struct Config:Codable, AssistantPreferences {
     var owner:String
     var appId:String
     var codex:String
@@ -63,15 +82,24 @@ struct Config:Codable {
     var bindings=Bindings(feishu:.codex)
     var welcomeID:UUID?
     var engineNoticeID:UUID?
+    var assistantMode:Bool?
+    var assistantModeAt:Int64?
+    var supportsAssistant:Bool {bindings.feishu == .codex}
     var paths: Paths {Paths(node:node ?? "",codex:codex,lark:lark,agy:agy ?? "")}
     static func updated(from previous:Config?,result:Report,projects:[Project],reset:Bool=false,enabled:Bool=true)->Config {
         let switched = previous != nil && !reset && previous?.bindings.feishu != result.engine
-        return Config(owner:result.owner,appId:result.appId,
+        var next = Config(owner:result.owner,appId:result.appId,
                       codex:result.codex.isEmpty ? previous?.codex ?? "" : result.codex,
                       lark:result.lark,projects:projects,node:result.node,enabled:enabled,
                       agy:result.agy.isEmpty ? previous?.agy : result.agy,bindings:Bindings(feishu:result.engine),
                       welcomeID:previous == nil || reset ? UUID() : previous?.welcomeID,
                       engineNoticeID:previous == nil || reset ? nil : (switched ? UUID() : previous?.engineNoticeID))
+        if var prior=previous,!reset,prior.owner==result.owner,prior.appId==result.appId {
+            if switched {prior.setAssistantMode(false)}
+            next.assistantMode=prior.assistantMode
+            next.assistantModeAt=prior.assistantModeAt
+        }
+        return next
     }
 }
 struct Health:Codable,Equatable {
@@ -169,6 +197,11 @@ let eventText=[
     "review_active":"本轮使用自动审核","review_manual":"本轮使用人工审批",
     "review_approved":"自动审核已通过","review_denied":"自动审核未通过",
     "review_timed_out":"自动审核超时","review_aborted":"自动审核已中止",
+    "assistant-check-failed":"私人助理未能检查其他会话",
+    "assistant-replied":"私人助理已在原会话回复",
+    "assistant-pending":"私人助理有重要决定等你确认",
+    "assistant-delivery-failed":"私人助理未能确认消息送达，请查看原会话",
+    "assistant-stale":"私人助理未能确认代答成功，请在 Mac 核对原会话",
     "followup_accepted":"已将补充消息交给当前任务","followup_deferred":"补充消息将在本轮结束后处理",
     "followup_started":"开始处理补充消息","followup_uncertain":"暂时无法确认补充消息的处理状态",
     "inbox_error":"附件接收失败","feedback_unavailable":"未能确认进度消息发送成功",
@@ -503,6 +536,23 @@ func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
         let list=reset ? [Project(name:"飞书工作区",cwd:home.appendingPathComponent("Projects/FeishuWorkspace").path)]:projects
         let cfg=Config.updated(from:config,result:result,projects:list,reset:reset,enabled:enabled)
         reconfigure(cfg,reset:reset,verified:result.engine,keepDraft:keepDraft)
+    }
+    // Persist before waiting for shutdown. Quitting during a switch back to
+    // independent mode must not reactivate the old grant on the next launch.
+    func setFeishuAssistantMode(_ value: Bool) {
+        if let p=worker, p.isRunning, let latest=decode(file("health.json"), Health.self),
+           latest.pid == p.processIdentifier { health=latest }
+        guard canChangeAssistant(.feishu), !(worker?.isRunning == true && health.hasTask),
+              var next=config, next.setAssistantMode(value) else { return }
+        do { try write(next, file("settings.json")) }
+        catch { issue="无法保存飞书会话模式，请检查配置目录权限。"; return }
+        config=next
+        changing=true
+        stopWorker { [weak self] in
+            guard let self, !self.terminating else { return }
+            self.changing=false
+            if self.enabled { self.start() }
+        }
     }
     func reconfigure(_ cfg:Config,reset:Bool=false,verified:Engine?=nil,keepDraft:Bool=false){
         // A task might have arrived while login and permissions were being checked.
