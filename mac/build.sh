@@ -27,10 +27,17 @@ ditto --norsrc --noextattr "$sparkle/Sparkle.framework" "$app/Frameworks/Sparkle
 cp -X "$sparkle/LICENSE" "$resources/Licenses/Sparkle.txt"
 cp -X Info.plist "$app/"
 cp -X icon/AppIcon.icns icon/Status.png icon/Status@2x.png AI-SETUP.md "$resources/"
-cp -X ../feishu-codex/{main,bridge,assistant,assistant-intent,assistant-assignments,assistant-model,assistant-threads,assistant-antigravity-model,assistant-antigravity-threads,delivery,local-path,welcome-help,codex,codex-images,member,member-command,member-antigravity,antigravity,lark,lark-assistant,lark-chat,lark-format,lark-cards,lark-stream,session-search,wechat,wechat-main,feedback,inbox,media,progress,voice}.mjs "$resources/Bridge/"
+cp -X ../feishu-codex/{main,bridge,assistant,assistant-cue,assistant-intent,assistant-assignments,assistant-model,assistant-threads,assistant-antigravity-model,assistant-antigravity-threads,delivery,local-path,welcome-help,codex,codex-images,member,member-command,member-antigravity,antigravity,lark,lark-assistant,lark-chat,lark-format,lark-cards,lark-stream,session-search,wechat,wechat-main,feedback,inbox,media,progress,voice}.mjs "$resources/Bridge/"
 mkdir -p "$resources/Bridge/vendor/silk-wasm"
 cp -X ../feishu-codex/vendor/silk-wasm/{index.mjs,silk.wasm,LICENSE,LICENSE.SILK,LICENSE.wav-file-decoder,NOTICE.md} "$resources/Bridge/vendor/silk-wasm/"
 for f in "$resources/Bridge/"*.mjs; do node --check "$f"; done
+# Syntax checks do not resolve imports. Verify both entry points from
+# the staged files before signing. Importing them does not start a worker.
+(cd "$resources/Bridge" && node --input-type=module -e 'import "./main.mjs"; import "./wechat-main.mjs"')
+for f in ../feishu-codex/*.mjs; do
+  [[ "$f" == *.test.mjs ]] && continue
+  cmp "$f" "$resources/Bridge/${f##*/}"
+done
 larkdir="${LARK_DIR:-$(npm root -g)/@larksuite/cli}"
 node -e 'if(require(process.argv[1]).version!=="1.0.0") process.exit(1)' "$larkdir/package.json"
 cp -X "$larkdir/LICENSE" "$resources/Licenses/lark-cli.txt"
