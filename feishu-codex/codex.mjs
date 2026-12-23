@@ -444,9 +444,9 @@ export function validateThread(info,cwd,original,forked,requested) {
 
 // developerInstructions replaces the configured instructions. If we cannot
 // read the effective project setting, keep the normal turn unmodified.
-async function feedbackInstructions(rpc, cwd, feedback, fileInstructions) {
+async function feedbackInstructions(rpc, cwd, feedback, fileInstructions, assistantInstructions) {
   const cue=typeof feedback?.commentary==='function' ? feedback.instructions : undefined;
-  const instructions=[cue,fileInstructions].filter(s=>typeof s==='string'&&s.trim()).join('\n\n');
+  const instructions=[cue,fileInstructions,assistantInstructions].filter(s=>typeof s==='string'&&s.trim()).join('\n\n');
   if (!instructions) return;
   const {config} = await rpc.call('config/read',{cwd,includeLayers:false},1000).catch(()=>null) || {};
   if (!config || typeof config !== 'object' || Array.isArray(config)) return;
@@ -946,7 +946,7 @@ export class Codex {
       return rows.sort((a,b)=>b.updatedAt-a.updatedAt);
     });
   }
-  async run({ cwd, threadId, text, attachments=[], onTool, onStage, onCommentary, feishuFeedback, wechatFeedback, fileInstructions, onAnswerReady, onAnswerDelta, autoReview, onReview, onApproval, onPermissionIssue, onProgress, onRetry, onSteerReady, signal, onFork }) {
+  async run({ cwd, threadId, text, attachments=[], onTool, onStage, onCommentary, feishuFeedback, wechatFeedback, fileInstructions, assistantInstructions, onAnswerReady, onAnswerDelta, autoReview, onReview, onApproval, onPermissionIssue, onProgress, onRetry, onSteerReady, signal, onFork }) {
     const wechat=this.section===sections.wechat;
     const input=userInput(text,attachments,wechat);
     const limit = AbortSignal.timeout(4 * 3600000);
@@ -954,7 +954,7 @@ export class Codex {
     return this.withServer(cwd, cancel, async (rpc, dir) => {
       const requested=wechat && autoReview===true ? automatic : manual;
       const hints=wechat ? wechatFeedback : this.section===sections.feishu ? feishuFeedback : undefined;
-      const instructions=await feedbackInstructions(rpc,dir,hints,this.section?fileInstructions:undefined);
+      const instructions=await feedbackInstructions(rpc,dir,hints,this.section?fileInstructions:undefined,this.section?assistantInstructions:undefined);
       cancel.throwIfAborted();
       const {id,forked,review}=await openThread(rpc,dir,threadId,!!this.section,cancel,requested,instructions);
       cancel.throwIfAborted();

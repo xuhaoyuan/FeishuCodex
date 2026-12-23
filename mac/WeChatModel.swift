@@ -32,6 +32,9 @@ struct WeChatProfile: Codable, AssistantPreferences {
     var engineNoticeID: UUID?
     var assistantMode: Bool?
     var assistantModeAt: Int64?
+    var assistantFollow: Bool?
+    var assistantFollowAt: Int64?
+    var assistantAutoReply: Bool?
     // Independent, explicit consent for an additional *personal* WeChat. An
     // owner-level member grant by itself must never opt someone into scanning.
     var personalCodex: Bool?
@@ -48,7 +51,10 @@ struct WeChatProfile: Codable, AssistantPreferences {
     }
     var validAssistantGrant: Bool {
         if memberID == nil { return personalCodex == nil && personalPrimaryKey == nil }
-        if personalCodex == nil { return assistantMode == nil && assistantModeAt == nil && personalPrimaryKey == nil }
+        if personalCodex == nil {
+            return assistantMode == nil && assistantModeAt == nil && personalPrimaryKey == nil &&
+                assistantFollow == nil && assistantFollowAt == nil && assistantAutoReply == nil
+        }
         return usesAssistant && (assistantModeAt ?? 0) <= time() + 30_000
     }
     mutating func clearPersonalCodex() {
@@ -57,6 +63,14 @@ struct WeChatProfile: Codable, AssistantPreferences {
         personalPrimaryKey = nil
         assistantMode = nil
         assistantModeAt = nil
+        assistantFollow = nil
+        assistantFollowAt = nil
+        assistantAutoReply = nil
+    }
+    func matchesPrimary(_ primary: WeChatProfile?) -> Bool {
+        guard usesAssistant, let primary, primary.memberID == nil, primary.engine == .codex,
+              primary.usesAssistant, primary.key == personalPrimaryKey else { return false }
+        return (assistantModeAt ?? 0) >= (primary.assistantModeAt ?? 0)
     }
     @discardableResult mutating func setPersonalCodex(_ enabled: Bool, primaryKey: UUID?) -> Bool {
         guard memberID != nil, validAssistantGrant, enabled != usesAssistant else { return false }
@@ -69,14 +83,13 @@ struct WeChatProfile: Codable, AssistantPreferences {
         guard personalCodexEligible, !expired, let primaryKey, primaryKey != key else { return false }
         personalCodex = true
         personalPrimaryKey = primaryKey
-        assistantMode = true
-        assistantModeAt = Self.nextTimestamp(after: max(memberAccessAt ?? 0, memberEngineAt ?? 0))
+        prepareAssistant(reset: true, notBefore: Self.nextTimestamp(after: max(memberAccessAt ?? 0, memberEngineAt ?? 0)))
         return true
     }
     mutating func applyEngine(_ selected:Engine, bin:String, node:String, recordSwitch:Bool) {
+        if memberID == nil { prepareAssistant(reset: engine != selected) }
         if engine != selected {
-            if memberID == nil { setAssistantMode(false) }
-            else { clearPersonalCodex() }
+            clearPersonalCodex()
             if recordSwitch { engineNoticeID = UUID() }
         }
         engine = selected
@@ -185,8 +198,11 @@ struct WeChatProfile: Codable, AssistantPreferences {
             let memberAccessAt:Int64?,memberEngineAt:Int64?
             let welcome:Bool?,engineNoticeID:String?
             let assistantMode:Bool?,assistantModeAt:Int64?
+            let assistantFollow:Bool?,assistantFollowAt:Int64?,assistantAutoReply:Bool?
             let personalCodex:Bool?,assistantName:String?,assistantProfileKey:String?,personalPrimaryKey:String?
         }
+        var prefs=self
+        prefs.prepareAssistant(notBefore:login.boundAt)
         let dirs=memberID == nil ? WeChatMembers.weChatProjects(projects):projects
         var bytes=try JSONEncoder().encode(Input(owner:login.owner,botId:login.botId,token:login.token,
             baseURL:login.baseURL,boundAt:login.boundAt,engine:engine,bin:bin,projects:dirs,
@@ -194,7 +210,8 @@ struct WeChatProfile: Codable, AssistantPreferences {
             memberAccessAt:memberID == nil ? nil:max(login.boundAt,memberAccessAt ?? 0),
             memberEngineAt:memberEngineAt.map{max(login.boundAt,$0)},welcome:welcome,
             engineNoticeID:engineNoticeID?.uuidString,
-            assistantMode:assistantMode.map{_ in usesAssistant},assistantModeAt:assistantModeAt,
+            assistantMode:prefs.assistantMode,assistantModeAt:prefs.assistantModeAt,
+            assistantFollow:prefs.assistantFollow,assistantFollowAt:prefs.assistantFollowAt,assistantAutoReply:prefs.assistantAutoReply,
             personalCodex:personalCodex,assistantName:personalCodex == true ? memberName:nil,
             assistantProfileKey:engine == .codex && (memberID == nil || personalCodex == true) ? key.uuidString:nil,
             personalPrimaryKey:personalPrimaryKey?.uuidString))
@@ -402,6 +419,7 @@ enum WeChatKeychain {
             if memberID != nil && !p.setWorkspaceName(p.memberWorkspaceName ?? draftWorkspaceName) {
                 issue="成员工作区名称或路径无效，请检查成员配置。";return
             }
+            p.prepareAssistant()
             profile=p
         }
         if let p=profile {
@@ -552,7 +570,7 @@ enum WeChatKeychain {
             WeChatKeychain.remove(key,memberID:memberID)
             issue="绑定未完成，请重新检查连接。";return
         }
-        let next=WeChatProfile(key:key,ownerLabel:credential.ownerSuffix,engine:engine,node:r.node,
+        var next=WeChatProfile(key:key,ownerLabel:credential.ownerSuffix,engine:engine,node:r.node,
                   bin:engine == .codex ? r.codex:r.agy,enabled:true,expired:false,projects:selected,
                   memberID:memberID,memberName:memberID == nil ? nil:memberName,
                   memberWorkspaceName:memberWorkspace?.name,
@@ -561,6 +579,7 @@ enum WeChatKeychain {
                   alternateBin:memberID == nil ? (engine == .codex ? r.agy:r.codex):nil,
                   welcome:profile == nil ? true:nil,
                   engineNoticeID:profile != nil && profile?.engine != engine ? UUID():nil)
+        if memberID == nil { next.prepareAssistant(reset:true, notBefore:credential.boundAt) }
         replace(next,newKey:true,onSaved:onSaved)
     }
 
@@ -654,12 +673,11 @@ enum WeChatKeychain {
         }
     }
     var canChangeAssistant: Bool {
-        memberID == nil && profile?.supportsAssistant == true && !locked && !busy &&
-            (profile?.usesAssistant == true || (!expired && engine == profile?.engine && pendingProjects == nil))
+        profile?.usesAssistant == true && !locked && !busy && pendingProjects == nil
     }
-    func setAssistantMode(_ value: Bool) {
+    func setAssistantOption(_ option: AssistantOption, _ value: Bool) {
         readHealth()
-        guard canChangeAssistant, var next=profile, next.setAssistantMode(value) else { return }
+        guard canChangeAssistant, var next=profile, next.setAssistantOption(option, value) else { return }
         saveAssistant(next)
     }
     var canChangePersonalCodex: Bool {
@@ -679,7 +697,7 @@ enum WeChatKeychain {
             if memberID != nil { try WeChatMembers.prepare(next) }
             try write(next, location)
         }
-        catch { issue="无法保存微信会话模式，请检查配置目录权限。"; return }
+        catch { issue="无法保存微信助理设置，请检查配置目录权限。"; return }
         profile=next
         issue="";note=""
         stop {
@@ -748,6 +766,8 @@ enum WeChatKeychain {
             guard let saved=self.profile,saved.key==p.key,saved.enabled,!saved.expired,
                   saved.engine==p.engine,saved.memberEngineAt==p.memberEngineAt,
                   saved.assistantMode==p.assistantMode,saved.assistantModeAt==p.assistantModeAt,
+                  saved.assistantFollow==p.assistantFollow,saved.assistantFollowAt==p.assistantFollowAt,
+                  saved.assistantAutoReply==p.assistantAutoReply,
                   saved.personalCodex==p.personalCodex,saved.personalPrimaryKey==p.personalPrimaryKey,
                   saved.memberAccess==p.memberAccess,saved.memberAccessAt==p.memberAccessAt,saved.projects==p.projects,
                   self.worker==nil,self.pendingProjects==nil else{return}

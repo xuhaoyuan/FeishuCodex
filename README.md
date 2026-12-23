@@ -1,16 +1,18 @@
 # AgentLink
 
-**1.18.2（构建号 44）**　私人助理优先处理当前对话，两个本人微信可分管 Codex 项目。新绑定微信会自动发送欢迎语，首次发送失败可自动补发。修复了 Codex 在回复末尾附加内部引用时，微信和飞书无法收到文件的问题。
+**1.19.0（构建号 45）**　飞书和微信主账号默认支持[私人助理](GUIDE.md#私人助理)。直接说要做什么，当前智能体会判断是否需要查询其他会话。可在每个账号的「会话跟进」分别设置主动提醒和普通问题代答。
 
 在个人微信或飞书里私聊自己的机器人，让 Mac 上的 Codex 或 Antigravity 回答问题、修改文件或运行命令。两个渠道可以单独启用，也可以同时运行。例如用微信连接 Codex，用飞书连接 Antigravity。
 
-[下载 AgentLink 1.18.2（Apple 芯片）](https://github.com/xuhaoyuan/FeishuCodex/releases/download/v1.18.2/AgentLink-1.18.2-arm64.dmg) · [发布记录](https://github.com/xuhaoyuan/FeishuCodex/releases) · [使用指南](GUIDE.md) · [AI 配置规则](mac/AI-SETUP.md)
+[下载 AgentLink 1.19.0（Apple 芯片）](https://github.com/xuhaoyuan/FeishuCodex/releases/download/v1.19.0/AgentLink-1.19.0-arm64.dmg) · [发布记录](https://github.com/xuhaoyuan/FeishuCodex/releases) · [使用指南](GUIDE.md) · [AI 配置规则](mac/AI-SETUP.md)
 
 <img src="mac/QuickPanel.png" width="326" alt="AgentLink 菜单栏快捷面板，显示两个渠道的连接状态、智能体、工作区和接电防休眠开关">
 
+**1.18.2（构建号 44）**　私人助理优先处理当前对话，两个本人微信可分管 Codex 项目。新绑定微信会自动发送欢迎语，首次发送失败可自动补发。修复了 Codex 在回复末尾附加内部引用时，微信和飞书无法收到文件的问题。
+
 **1.18.0（本机构建 42）**　本人两个微信可以用 Codex [按项目或会话分工](GUIDE.md#两个微信分管项目)，例如「以后把 SampleKit 交给小白负责」。每个微信可单独开启[本机加密存储](GUIDE.md#微信授权存储)，方便升级后恢复连接。
 
-**1.17.1（构建号 41）**　飞书和微信主账号可在「会话模式」开启[私人助理](GUIDE.md#私人助理)。它会跟进已配置工作区里的新问题，在原会话回答普通问题，重要决定先问你。支持 Codex 和本机 Antigravity CLI，默认保持独立会话。此版本也修复了部分 Codex 旧会话因额外可写目录而无法续聊的问题。
+**1.17.1（构建号 41）**　此版本首次支持[私人助理](GUIDE.md#私人助理)。它会跟进已配置工作区里的新问题，在原会话回答普通问题，重要决定先问你。支持 Codex 和本机 Antigravity CLI，当时默认保持独立会话。此版本也修复了部分 Codex 旧会话因额外可写目录而无法续聊的问题。
 
 **1.16.1（构建号 39）**　Codex 与 Antigravity 受保护微信成员新增会话能力版本标记：升级后直接续聊旧会话时自动覆盖旧回复中的「离线 / 无法联网 / 需手动审批」等过时限制，不打断用户上下文，也无需手动 `/新建`。
 

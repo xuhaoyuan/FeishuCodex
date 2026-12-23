@@ -54,10 +54,13 @@ export function selfProjectRequest(input,projects){
 
 // Use local text and in-memory hints to decide whether
 // to consult the assistant. A match is never permission to write to a thread.
-export function assistantIntent(input,{assignments,projects=[],previous=false,knownRef=()=>false}={}){
+export function assistantIntent(input,{assignments,projects=[],agentTurn=false,previous=false,knownRef=()=>false}={}){
   const text=input.trim();
   if(text.startsWith('/'))return 'command';
   if(assignments&&assignmentCandidate(text,projects))return 'assignment';
+  // In a live agent turn only direct, verifiable assignment commands
+  // preempt the conversation. No keyword can trigger a session scan.
+  if(agentTurn)return 'local';
   for(const [ref] of text.matchAll(/\b[a-f0-9]{8}\b/gi))if(knownRef(ref.toLowerCase()))return 'sessions';
 
   // A project name alone, a programming term such as “登录会话”, or the

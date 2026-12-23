@@ -4,6 +4,7 @@ import {createHash,randomBytes} from 'node:crypto';
 import {lstatSync,realpathSync,readFileSync,statSync,writeFileSync,renameSync} from 'node:fs';
 import {fileIntent,publicPart,prepareDelivery,snapshotBytes,verifyDelivery} from './delivery.mjs';
 import {Inbox} from './inbox.mjs';
+import {assistantCue,hasAssistantCue,beforeAssistantCue,requestsLookup} from './assistant-cue.mjs';
 import {taskProgress} from './progress.mjs';
 import {taskFeedback,wechatAssistant} from './feedback.mjs';
 import {assistantFeedback,cleanFeedback} from './lark-assistant.mjs';
@@ -42,7 +43,7 @@ export const safeText=s=>suspect.test(s)?'内容可能包含凭据，已暂停�
 const visibleReply=s=>safeText(String(s)).replace(/<oai-mem-citation>[\s\S]*?<\/oai-mem-citation>/g,'').trim();
 const resultLifetime=30*60*1000;
 function feedbackText(raw){
-  if(typeof raw!=='string'||raw.length>4096||/ALFILE:/i.test(raw)||suspect.test(raw))return;
+  if(typeof raw!=='string'||raw.length>4096||/AL(?:FILE|ASSIST):/i.test(raw)||suspect.test(raw))return;
   const text=visibleReply(raw);
   if(!text||hidden.test(text)||Array.from(text).length>800||
      /(?:批准|拒绝|approve|deny)\s+[0-9a-f]{8}\b|审批\s*·\s*等待确认|<\/?(?:oai-mem-citation|tool_call|think|analysis)\b|(?:^|\n)\s*(?:\x60{3}|~~~)|\/Users\/[^\s/]+\//i.test(text)||
@@ -182,7 +183,8 @@ export class Bridge {
     markLinkedAntigravity(previousState,ownSessions);
     const scope=wechat?member?.scope??tag(JSON.stringify([owner,botId,boundAt])):undefined;
     this.autoReview=false;
-    if(!this.assistant&&(wechat||engine==='antigravity')&&reviewStore&&!this.protectedMember){
+    // Local tool review is independent from other-thread delegation.
+    if((wechat||engine==='antigravity')&&reviewStore&&!this.protectedMember){
       this.reviewStore=reviewStore;
       // Preserve the original Codex preference format. Even a copied preference
       // file cannot opt another binding, channel or engine into automatic review.
@@ -238,7 +240,10 @@ export class Bridge {
     return this.autoReview?(this.lastReview??'preferred'):'manual';
   }
   get reviewLabel(){
-    if(this.assistant)return '私人助理 · 重要事项问我';
+    const label=this.localReviewLabel;
+    return this.assistant?'私人助理 · '+this.assistant.modeLabel+' · '+label:label;
+  }
+  get localReviewLabel(){
     if(this.protectedMember)return this.member.access==='private'?'仅专属工作区 · 受保护':'已开放全部工作区 · 受保护，仅限当前目录';
     if(this.engine==='antigravity'){
       const prefix=this.member?'主账号权限 · ':'';
@@ -531,7 +536,7 @@ export class Bridge {
     if(this.panels&&['菜单','menu','帮助','start'].includes(cmd))
       return this.#panel(chatId,helpMenu(this),helpText(this),input.panelId);
     if(cmd==='帮助'||cmd==='start'||(cmd==='指令'&&this.panels))return this.say(helpText(this));
-    if(cmd==='自动审批'&&this.assistant)return this.say('私人助理只代答普通问题。需要授权的工具会单独请你确认。');
+    if(cmd==='自动审批'&&this.assistant&&!this.reviewStore)return this.say('私人助理只代答普通问题。需要授权的工具会单独请你确认。');
     if(cmd==='自动审批'&&this.protectedMember)return this.say(this.reviewLabel+'。权限只能由 Mac 上的管理者更改。');
     if(cmd==='自动审批'&&this.reviewStore){
       if(!arg)return this.say(channelNames[this.channel]+' '+this.engineName+' · '+this.reviewLabel+'。\n'+
@@ -606,7 +611,7 @@ export class Bridge {
     }
     const assistantCommand=['助理','待办','回复','忽略'].includes(cmd)||
       (this.assistant?.assignments&&['分工','分配','委派','收回'].includes(cmd));
-    if(assistantCommand&&!this.assistant)return this.say(this.member?'此微信未启用私人助理。仅本人的 Codex 微信可在 Mac 端单独开启。':'请在 Mac 的 AgentLink 主账号设置中开启私人助理。');
+    if(assistantCommand&&!this.assistant)return this.say(this.member?'此微信未启用私人助理。仅本人的 Codex 微信可在 Mac 端单独开启。':'跨会话功能暂时不可用。普通聊天仍可使用，请在 Mac 核对账号的最近活动。');
     // A foreground request must not wait behind a model classifying a
     // background question. Never interrupt a committed reply or an approval.
     const check=this.#backgroundCheck;
@@ -818,6 +823,12 @@ export class Bridge {
     if(f.sending||!f.steer||!f.queue.length||f.signal.aborted||this.closed||this.follow!==f)return;
     const send=f.steer;
     const item=f.queue[0];
+    if(this.assistant&&(item.input.indirect||item.input.attachments||this.pending||
+       !this.assistant.canSteer?.(item.text)||f.accepted.length>=16||
+       f.accepted.reduce((n,s)=>n+s.length+1,item.text.length)>16000)){
+      f.steer=null;
+      return;
+    }
     f.sending=Promise.resolve().then(()=>{
       if(f.signal.aborted||f.steer!==send||this.follow!==f||this.closed)return 'defer';
       return send(item.text,item.input.attachments);
@@ -831,6 +842,7 @@ export class Bridge {
       f.queue.shift();
       if(outcome==='accepted'){
         f.records.push(...item.input.records||[]);
+        if(this.assistant)f.accepted.push(item.text);
         this.log('followup_accepted');
       }
       else {
@@ -845,7 +857,7 @@ export class Bridge {
     });
   }
   startAssistant(){
-    if(!this.assistant||this.closed||this.assistantTimer)return;
+    if(!this.assistant?.followSince||this.closed||this.assistantTimer)return;
     const tick=async()=>{
       try{await this.checkAssistant()}
       catch(err){if(!this.closed)this.log(assistantFailureCode(err))}
@@ -860,7 +872,7 @@ export class Bridge {
     this.assistantTimer.unref();
   }
   async checkAssistant(){
-    if(!this.assistant||this.closed||this.projectBusy||this.scan)return;
+    if(!this.assistant?.followSince||this.closed||this.projectBusy||this.scan)return;
     const scan=this.scan=new AbortController();
     try{
       const row=await this.assistant.next(scan.signal);
@@ -878,7 +890,7 @@ export class Bridge {
   }
   async #assisted(text,chatId,ctl,follow,input){
     const signal=ctl.signal;
-    const ctx={signal,confirm:(detail,kind)=>this.ask(chatId,detail,kind==='assignment'?'assignment':'delegate'),
+    const ctx={signal,agentTurn:true,confirm:(detail,kind)=>this.ask(chatId,detail,kind==='assignment'?'assignment':'delegate'),
       onApproval:(label,req,outcome)=>{
         if(signal.aborted||this.closed||this.running!==ctl)return false;
         const {kind,cwd,command,scope}=req??{};
@@ -888,6 +900,21 @@ export class Bridge {
         return this.ask(chatId,'目标会话 · '+label+'\n目录 '+cwd+
           (req.external?'\n涉及工作区外的访问':'')+'\n'+command,kind,scope==='turn',outcome);
       }};
+    const direct=!input.poll&&!input.indirect&&!input.attachments&&!text.startsWith('/');
+    const notify=async result=>{
+      if(!input.poll)this.#cacheResult(chatId,result);
+      try{await this.say(result);return true}
+      catch{this.log('assistant-delivery-failed');return false}
+    };
+    const failed=async err=>{
+      if(!signal.aborted&&!this.closed){
+        const code=assistantFailureCode(err);
+        this.log(code);
+        if(!input.poll)await this.say(assistantFailures[code]).catch(()=>this.log('send_error'));
+        if(['assistant-scan-failed','assistant-read-failed','assistant-model-failed','assistant-settings-failed'].includes(code))return true;
+      }
+      return false;
+    };
     let result;
     try{
       // Only a direct plain-text message may address a different thread.
@@ -900,19 +927,8 @@ export class Bridge {
         finally{ctx.beforeCommit()}
       }else result=input.attachments||input.indirect?null:await this.assistant.request(text,ctx);
       signal.throwIfAborted();
-      if(result){
-        if(!input.poll)this.#cacheResult(chatId,result);
-        try{await this.say(result)}
-        catch{this.log('assistant-delivery-failed');return false}
-      }
-    }catch(err){
-      if(!signal.aborted&&!this.closed){
-        const code=assistantFailureCode(err);
-        this.log(code);
-        if(!input.poll)await this.say(assistantFailures[code]).catch(()=>this.log('send_error'));
-      }
-      return false;
-    }
+      if(result)return await notify(result);
+    }catch(err){return failed(err)}
     // Only an explicit local decision can enter the ordinary turn. Never
     // replay a failed lookup, a background scan or an uncertain delegation.
     if(input.poll||result!==null)return true;
@@ -922,11 +938,17 @@ export class Bridge {
       const cwd=this.project.cwd;
       let release=this.acquire?.(cwd);
       if(this.acquire&&!release){
-        for(const ms of [50,100,200,400,600]){
+        // A second chat may be using the same directory for a normal
+        // response. Queue briefly, while keeping /停止 and /状态 live.
+        const initial=statSync(cwd,{bigint:true});
+        const deadline=Date.now()+15000;
+        for(let pause=50;Date.now()<deadline;pause=Math.min(500,pause*2)){
+          const ms=Math.min(pause,deadline-Date.now());
           await delay(ms,undefined,{signal});
           if(this.closed||signal.aborted||this.project.cwd!==cwd)return false;
           this.member?.check(cwd);
-          if(realpathSync(cwd)!==cwd)throw Error('directory changed');
+          const st=lstatSync(cwd,{bigint:true});
+          if(realpathSync(cwd)!==cwd||st.dev!==initial.dev||st.ino!==initial.ino)throw Error('directory changed');
           release=this.acquire(cwd);
           if(release)break;
         }
@@ -936,8 +958,24 @@ export class Bridge {
         await this.say('这个工作区已有任务在运行。本条消息未执行，请稍后重发。').catch(()=>this.log('send_error'));
         return false;
       }
-      try{return await this.run(text,chatId,ctl,follow,input.attachments,input.replyTo)}
-      finally{release?.()}
+      let answer;
+      try{
+        const cue=direct?assistantCue(this.assistant):undefined;
+        answer=await this.run(text,chatId,ctl,follow,input.attachments,input.replyTo,cue);
+      }finally{release?.()}
+      if(answer!==requestsLookup)return answer;
+      // Release the local writer before looking up an original session.
+      // The destination may be in this very workspace. Never replay a turn.
+      if(!direct||signal.aborted||this.closed)return false;
+      try{
+        // A steered turn can include only the owner's plain text. No
+        // generated text is ever treated as a command or an approval.
+        const request=follow.accepted.join('\n');
+        if(suspect.test(request))return await notify('补充内容合并后可能含凭据，未查询其他会话。');
+        const response=await this.assistant.request(request,{...ctx,sessionLookup:true,grouped:follow.accepted.length>1});
+        signal.throwIfAborted();
+        return await notify(response||'请再说明要查看哪个会话。');
+      }catch(err){return failed(err)}
     }catch{
       if(!signal.aborted&&!this.closed){
         this.log('turn_error');
@@ -952,6 +990,7 @@ export class Bridge {
     try{
       while(!this.closed&&!f.signal.aborted){
         f.records=[...input.records||[]];
+        f.accepted=[text];
         const completed=await invoke(()=>this.assistant?this.#assisted(text,chatId,ctl,f,input):
           this.run(text,chatId,ctl,f,input.attachments,input.replyTo));
         f.steer=null;
@@ -1133,7 +1172,7 @@ export class Bridge {
       }finally{this.uploading=false;this.changed()}
     }
   }
-  async run(text,chatId,ctl,follow,attachments,replyTo){
+  async run(text,chatId,ctl,follow,attachments,replyTo,cue){
     const cwd=this.project.cwd;
     const wechat=this.channel==='wechat';
     let progress,stopTyping,finished=false,branched=false,outcome='未完成';
@@ -1287,7 +1326,7 @@ export class Bridge {
         follow.records=[];
         this.#clearResult();
         this.log('turn_completed');
-        const body=visibleReply(answer.text.split(/\[\[ALFILE:/i,1)[0]);
+        const body=visibleReply(beforeAssistantCue(answer.text).split(/\[\[ALFILE:/i,1)[0]);
         const note='本次仅临时分析附件，没有调用电脑工具。后续消息回到原对话，追问附件请重新附上文件。';
         try{
           await this.say((body||'没有可展示的分析结果。')+'\n\n'+note);
@@ -1299,13 +1338,13 @@ export class Bridge {
         codex:this.engine==='codex',
       }):null;
       const result=await this.agent.run({cwd,threadId:this.id,text,signal:ctl.signal,
-        feishuFeedback,wechatFeedback,fileInstructions:proposal?.instructions,
+        feishuFeedback,wechatFeedback,fileInstructions:proposal?.instructions,assistantInstructions:cue?.instructions,
         onPermissionIssue:code=>{
           if(!finished&&!this.closed&&!ctl.signal.aborted&&agentErrors.has(code))this.log(code);
         },
         onAnswerDelta:stream?value=>{
           if(!finished&&!this.closed&&!this.pending&&!ctl.signal.aborted&&this.running===ctl){
-            const visible=typeof value==='string'?cleanFeedback(publicPart(value),this.engine):value;
+            const visible=typeof value==='string'?cleanFeedback(publicPart(beforeAssistantCue(value)),this.engine):value;
             if(codex&&typeof visible==='string'){
               if(privatePath.test(visible))return stream.hide();
               // A partial control may be the whole first snapshot. An
@@ -1332,7 +1371,7 @@ export class Bridge {
         autoReview:this.autoReview,onReview,attachments,onTool,
         ...(this.engine==='antigravity'&&!this.protectedMember?{model:this.s.agyModel,effort:this.s.agyEffort}:{}),
         onSteerReady:send=>{
-          if(this.assistant||finished||this.closed||ctl.signal.aborted||this.follow!==follow)return;
+          if((this.assistant&&!cue)||finished||this.closed||ctl.signal.aborted||this.follow!==follow)return;
           follow.steer=send;
           this.#pump(follow);
         },
@@ -1356,7 +1395,20 @@ export class Bridge {
       recovered();
       stopProgress();
       if(ctl.signal.aborted)return;
-      this.remember(result.threadId);this.log('turn_completed');
+      this.log('turn_completed');
+      if(hasAssistantCue(result.text)){
+        follow.steer=null;
+        if(follow.sending)await follow.sending;
+        // A mixed or stale proposal authorizes neither a session request
+        // nor a file delivery. Control text never reaches history/stream.
+        if(cue?.matches(String(result.text))&&!result.generatedFiles?.length&&!reviewNotes.size){
+          outcome='正在查询会话';
+          return requestsLookup;
+        }
+        await this.say('未能核对本轮会话请求，没有转达或发送文件。可发 /助理 会话 查看。');
+        return false;
+      }
+      this.remember(result.threadId);
       if(result.sectionFailed)this.log('section_failed');
       if(tools)await tools.close();
       if(progress)await progress;

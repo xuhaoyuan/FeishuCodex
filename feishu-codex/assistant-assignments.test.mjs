@@ -4,7 +4,7 @@ import {randomUUID} from 'node:crypto';
 import {mkdtempSync,mkdirSync,realpathSync,rmSync,renameSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
-import {Assignments,personalMember} from './assistant-assignments.mjs';
+import {Assignments,personalMember,assistantPolicy} from './assistant-assignments.mjs';
 import {PersonalAssistant} from './assistant.mjs';
 import {Bridge,safeText,storeState} from './bridge.mjs';
 import {workspaceLocks} from './main.mjs';
@@ -21,7 +21,7 @@ const controls=text=>assert.match(text,/分工已更新/);
 
 // Two separate workers and state files share only the same temporary Mac root.
 // Real CLI, login credentials, WeChat API and the user's storage are never used.
-function fixture(t,{restricted=false}={}){
+function fixture(t,{restricted=false,policy}={}){
   const dir=realpathSync(mkdtempSync(join(tmpdir(),'assignment-test-')));
   t.after(()=>rmSync(dir,{recursive:true,force:true}));
   const make=path=>{mkdirSync(path,{recursive:true,mode:0o700});return path};
@@ -37,6 +37,7 @@ function fixture(t,{restricted=false}={}){
   const second={...shared,key:uuid(),memberID,memberName:'小白',memberAccess:'owner',memberAccessAt:since-200,
     personalPrimaryKey:primary.key,personalCodex:true,projects:[privateDir,...projects.slice(0,restricted?1:2)]};
   const write=p=>storeState(join(p.memberID?memberDir:home,'settings.json')).write(p);
+  policy?.({primary,second,since});
   write(primary);write(second);
   const scans=[],reads=[],decisions=[],replies=[];
   const row=(i,project=projects[0])=>({id:'thread-'+i,title:'样本标题'+i,lastTurnId:'last-'+i,
@@ -70,7 +71,7 @@ function fixture(t,{restricted=false}={}){
       return data.candidates?{action:'local'}:{action:'ask'};
     }};
     const assistant=new PersonalAssistant({projects:member?cfg.projects.slice(1):cfg.projects,engine:'codex',threads,model,assignments,
-      acquire,safeText,since,scope:['wechat',cfg.owner,cfg.botId,cfg.boundAt],
+      acquire,safeText,since:cfg.assistantModeAt,...assistantPolicy(cfg),scope:['wechat',cfg.owner,cfg.botId,cfg.boundAt],
       store:storeState(join(base,'assistant-state.json')),sharedDir:join(data,'assistant-claims')});
     const request=(s,options={})=>assistant.request(s,{...ctx,...options});
     const next=()=>assistant.next(ctx.signal);
@@ -102,7 +103,12 @@ function fixture(t,{restricted=false}={}){
 // Only the local Codex call is replaced. Probe the lock while the turn is live.
 function captureLocal(worker,acquire){
   const runs=[];
-  worker.bridge.agent.run=async({cwd,text,threadId})=>{
+  worker.bridge.agent.run=async({cwd,text,threadId,assistantInstructions})=>{
+    if(['帮我汇总其他会话的进度','回复 SampleKit 会话，选简洁版'].includes(text)){
+      const marker=assistantInstructions?.match(/\[\[ALASSIST:[0-9a-f]{32}\]\]/)?.[0];
+      assert.ok(marker);
+      return {threadId:threadId??uuid(),text:marker};
+    }
     const release=acquire(cwd);
     release?.();
     runs.push({cwd,text,threadId,locked:!release});
@@ -189,7 +195,10 @@ for(const stage of ['assignments','scan','decision','read']){
     const before=failure.mock.callCount(),text='帮我创建一个示例用户的工作区';
     assert.equal(await a.send(text),'本地回复 '+text);
     assert.equal(failure.mock.callCount(),before);
-    assert.deepEqual(runs,[{text,cwd:a.cfg.projects[0].cwd,threadId:undefined,locked:true}]);
+    assert.equal(runs.length,1);
+    assert.equal(runs[0].text,text);
+    assert.equal(runs[0].cwd,a.cfg.projects[0].cwd);
+    assert.ok(runs[0].locked);
   });
 }
 
@@ -661,4 +670,188 @@ test('overlapping independent project decisions retry only the short local recor
   assert.match(notices[1],/独立待办正文1/);
   assert.equal(decisions.length,2);
   assert.equal(Object.keys(a.assignments.store.read().pending).length,2);
+});
+
+const passive={assistantFollow:false,assistantAutoReply:false};
+const following=(assistantFollowAt,assistantAutoReply=false)=>({assistantFollow:true,assistantFollowAt,assistantAutoReply});
+
+test('on-demand is the safe fallback for incomplete, expired or contradictory background grants',()=>{
+  const since=Date.now()-30000;
+  const legacy={assistantMode:true,assistantModeAt:since};
+  const off={followSince:0,mayAutoReply:false};
+  assert.deepEqual(assistantPolicy(legacy),{followSince:since,mayAutoReply:true});
+  for(const patch of [{assistantMode:false},{assistantModeAt:undefined},{assistantModeAt:0},{assistantModeAt:Date.now()+60000},
+    passive,{assistantAutoReply:true},{assistantFollow:true},{assistantFollowAt:since},{assistantFollow:null},
+    following(since-1,true),following(Date.now()+90000,true),following(String(since),true),
+    {...following(since,true),assistantFollow:false}]){
+    assert.deepEqual(assistantPolicy({...legacy,...patch}),off);
+  }
+  for(const value of [undefined,false,true,1,'true']){
+    const opts={...legacy,...following(since+1),assistantAutoReply:value};
+    assert.deepEqual(assistantPolicy(opts),{followSince:since+1,mayAutoReply:value===true});
+  }
+});
+
+test('an older secondary grant cannot reactivate after the primary account was reset',async t=>{
+  const {a,b,primary,second,open,write,rows}=fixture(t);
+  controls(await a.request('SampleKit交给小白负责'));
+  const next={...primary,...passive,assistantModeAt:primary.assistantModeAt+10};
+  write(next);
+  const active=open(next);
+  assert.ok(active.owns());
+  assert.equal(b.owns(),false);
+  assert.match(await b.request('/分工'),/未启用/);
+  assert.doesNotMatch(await active.request('/分工'),/小白/);
+  assert.equal(await b.next(),undefined);
+  const fresh={...second,...passive,assistantModeAt:next.assistantModeAt+10};
+  write(fresh);
+  const explicit=open(fresh);
+  assert.equal(explicit.owns(),false);
+  controls(await active.request('SampleKit交给小白负责'));
+  assert.equal(explicit.owns(rows[0]),true);
+  assert.equal(b.owns(),false);
+});
+
+for(const active of ['primary','second']){
+  test('only the opted-in WeChat scans its own project, with on-demand access retained on '+(active==='primary'?'second':'primary'),async t=>{
+    const {a,b,rows,row,projects,scans,reads,decisions,replies}=fixture(t,{policy:({primary,second,since})=>{
+      Object.assign(primary,active==='primary'?following(since):passive);
+      Object.assign(second,active==='second'?following(since):passive);
+    }});
+    controls(await a.request('/分配 SampleKit 给 小白'));
+    rows.push(row(2,projects[1]));
+    const [on,off,selected,other]=active==='primary'?[a,b,rows[1],rows[0]]:[b,a,rows[0],rows[1]];
+    const board=await off.request('/分工');
+    assert.ok(board.includes((active==='primary'?'主微信':'小白')+'（1）主动跟进'));
+    assert.ok(board.includes((active==='second'?'主微信':'小白')+'（1）按需查询'));
+    await Promise.all([off.bridge.checkAssistant(),on.bridge.checkAssistant()]);
+    assert.deepEqual(scans,[{role:active,projects:[selected.cwd]}]);
+    assert.ok(reads.length>0&&reads.every(q=>q.role===active&&q.threadId===selected.id));
+    assert.deepEqual(decisions.map(q=>q.role),[active]);
+    assert.deepEqual(replies,[]);
+    assert.deepEqual(off.sent,[]);
+    assert.ok(on.sent.at(-1).includes(selected.title));
+    const index=on.assignments.index.read();
+    assert.deepEqual(index.rows.map(r=>r.id),[selected.id]);
+    const listing=await off.send('/助理 会话');
+    assert.ok(listing.includes(other.title)&&!listing.includes(selected.title));
+    assert.equal(await off.next(),undefined);
+  });
+}
+
+test('an active thread in an otherwise passive project does not expose a sibling turn',async t=>{
+  const {a,b,rows,row,projects,scans,reads,decisions}=fixture(t,{policy:({primary,second,since})=>{
+    Object.assign(primary,passive);
+    Object.assign(second,following(since));
+  }});
+  rows.push(row(2),row(3,projects[1]));
+  const id=ref(await a.request('/助理 会话'));
+  controls(await a.request('/委派 '+id+' 给 小白'));
+  scans.length=0;
+  await Promise.all([a.bridge.checkAssistant(),b.bridge.checkAssistant()]);
+  assert.deepEqual(scans,[{role:'second',projects:[projects[0].cwd]}]);
+  assert.deepEqual(decisions.map(d=>d.role),['second']);
+  assert.ok(reads.length>0&&reads.every(q=>q.threadId===rows[0].id));
+  assert.deepEqual(b.assignments.index.read().rows.map(r=>r.id),[rows[0].id]);
+  assert.equal(await b.next(),undefined);
+  assert.equal(a.sent.length,0);
+  assert.match(b.sent[0],/独立待办正文1/);
+});
+
+test('shared index respects each owner’s follow time and suppresses pre-opt-in decisions',async t=>{
+  const {a,b,rows,row,projects,scans,reads,decisions}=fixture(t,{policy:({primary,second,since})=>{
+    Object.assign(primary,following(since));
+    Object.assign(second,following(Date.now()-30000));
+  }});
+  controls(await a.request('SampleKit交给小白负责'));
+  rows.push(row(2,projects[1]));
+  rows[0].updatedAt=rows[0].completedAt=rows[1].updatedAt=rows[1].completedAt=Math.floor((Date.now()-60000)/1000);
+  await Promise.all([b.bridge.checkAssistant(),a.bridge.checkAssistant()]);
+  assert.equal(scans.length,1);
+  assert.deepEqual(decisions.map(d=>d.role),['primary']);
+  assert.ok(reads.length>0&&reads.every(q=>q.threadId===rows[1].id));
+  assert.deepEqual(b.assignments.index.read().rows.map(r=>r.id),[rows[1].id]);
+  assert.match(await b.request('/助理 会话'),/样本标题1/);
+});
+
+test('a warm index and an already buffered question cannot override disabled follow-up',async t=>{
+  const {a,b,rows,row,projects,write,second,scans,reads}=fixture(t);
+  controls(await a.request('SampleKit交给小白负责'));
+  rows.push(row(2,projects[1]),row(3));
+  await b.next();
+  assert.ok(b.assistant.buffer.length);
+  write({...second,...passive});
+  assert.equal(await b.next(),undefined);
+  assert.ok((await a.follow()).includes('独立待办正文2'));
+  assert.ok(reads.every(q=>q.role==='primary'&&q.threadId===rows[1].id));
+  assert.deepEqual(scans.at(-1),{role:'primary',projects:[projects[1].cwd]});
+  assert.deepEqual(a.assignments.index.read().rows.map(r=>r.id),[rows[1].id]);
+  assert.match(await b.request('/助理 会话'),/样本标题3/);
+});
+
+test('two active WeChat assistants can follow simultaneously with separate auto-reply preferences',async t=>{
+  const {a,b,rows,row,projects,replies,scans}=fixture(t,{policy:({primary,second,since})=>{
+    Object.assign(primary,following(since,true));
+    Object.assign(second,following(since,false));
+  }});
+  controls(await a.request('/分配 SampleKit 给 小白'));
+  rows.push(row(2,projects[1]));
+  for(const w of [a,b])w.model.decide=async({data})=>data.proposed?{ordinary:true}:{action:'reply',text:'保持简洁版。'};
+  await Promise.all([a.bridge.checkAssistant(),b.bridge.checkAssistant()]);
+  assert.equal(scans.length,1);
+  assert.deepEqual(replies.map(r=>[r.role,r.threadId]),[['primary','thread-2']]);
+  assert.match(a.sent.at(-1),/已回复.*样本标题2/);
+  assert.match(b.sent.at(-1),/待你决定.*样本标题1/);
+  assert.match(await b.request('/待办'),/独立待办正文1/);
+  assert.doesNotMatch(await a.request('/待办'),/独立待办正文1/);
+});
+
+for(const kind of ['handoff','retry','legacy']){
+  test('a new follow grant keeps an older '+kind+' in the inbox without proactively opening its thread',async t=>{
+    const {a,b,rows,primary,second,open,write,reads,decisions,replies}=fixture(t);
+    assert.match(await a.follow(),/待你决定/);
+    if(kind==='retry')a.assignments.record(a.assistant,rows[0],Date.now()+60000);
+    else controls(await a.request('/分配 SampleKit 给 小白'));
+    if(kind==='legacy'){
+      const data=b.assignments.store.read();
+      delete Object.values(data.pending)[0].completedAt;
+      b.assignments.store.write(data);
+    }
+    const p=kind==='retry'?primary:second;
+    write({...p,...passive});
+    const reenabled={...p,...following(Date.now()-500,true)};
+    write(reenabled);
+    const fresh=open(reenabled);
+    reads.length=decisions.length=0;
+    await fresh.bridge.checkAssistant();
+    assert.deepEqual([reads,decisions,replies,fresh.sent],[[],[],[],[]]);
+    assert.match(await fresh.request('/待办'),/独立待办正文1/);
+  });
+}
+
+test('a change while the CLI is listing threads withholds their locators from the other worker',async t=>{
+  const {a,b,primary,write,reads}=fixture(t);
+  const initial=a.threads.scan;
+  a.threads.scan=async args=>{
+    const page=await initial(args);
+    write({...primary,...passive});
+    return page;
+  };
+  assert.equal(await a.next(),undefined);
+  assert.equal(await b.next(),undefined);
+  assert.equal(a.assignments.index.read(),null);
+  assert.deepEqual(reads,[]);
+});
+
+test('a member personal root cannot be promoted into a shared assistant project by a stale project list',async t=>{
+  const {primary,second,privateDir,write,open,scans}=fixture(t);
+  const inconsistent={...primary,projects:[...primary.projects,privateDir]};
+  write(inconsistent);
+  const main=open(inconsistent);
+  assert.doesNotMatch(await main.request('/分工'),/专属工作区/);
+  assert.doesNotMatch(await main.request('/分配 专属工作区 给 小白'),/分工已更新/);
+  await main.next();
+  assert.ok(scans.every(s=>!s.projects.includes(privateDir.cwd)));
+  write({...second,projects:second.projects.slice(1)});
+  assert.doesNotMatch(await main.request('/分工'),/小白/);
 });

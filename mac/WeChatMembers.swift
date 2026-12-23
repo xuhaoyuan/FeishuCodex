@@ -290,7 +290,12 @@ enum WeChatMembers {
         for p in saved.sorted(by:{$0.memberWorkspaceName != nil && $1.memberWorkspaceName == nil}) {
             guard let id=p.memberID,let name=p.memberName else {continue}
             let title=p.memberWorkspaceName ?? WeChatMembers.legacyWorkspaceName(name,taken:taken)
-            let member=WeChatModel(memberID:id,memberName:name,workspaceName:title,restored:p)
+            var savedProfile=p
+            // Upgrading a previously independent primary must not reactivate a dormant grant.
+            if savedProfile.usesAssistant && !savedProfile.matchesPrimary(wx.profile) {
+                savedProfile.setPersonalCodex(false, primaryKey:nil)
+            }
+            let member=WeChatModel(memberID:id,memberName:name,workspaceName:title,restored:savedProfile)
             guard member.bound else {memberIssue="有成员配置无法验证，已保留原文件并跳过连接。";continue}
             taken.append(title)
             loaded.append(member)
@@ -317,6 +322,9 @@ enum WeChatMembers {
             return self.projects
         }
     }
+    var hasPersonalWechatAssistants: Bool {
+        members.contains { $0.profile?.matchesPrimary(wx.profile) == true }
+    }
     var primaryCodexAssistant: Bool {
         wx.bound && wx.actual == .codex && wx.enabled && !wx.expired && usesAssistant(.wechat)
     }
@@ -332,7 +340,7 @@ enum WeChatMembers {
         let primaryKey=wx.profile?.key
         if enabled {
             let text = """
-            仅在「\(member.memberName)」是你本人使用的微信时开启。它可查看并转达共享工作区中的 Codex 会话，按分工跟进新问题。助理可能自动回答普通问题，重要决定会送达负责的微信。跟进将使用你的 Codex 额度。
+            仅在「\(member.memberName)」是你本人使用的微信时开启。它可按需查看和转达共享工作区中的 Codex 会话。主动跟进和自动代答均默认关闭，需单独开启。
 
             两个账号都有主账号权限，可能访问工作区以外的文件。项目分工只决定由谁跟进，不会缩小文件权限。收回主账号权限、切换智能体或重新绑定此微信会关闭它的私人助理。
             """

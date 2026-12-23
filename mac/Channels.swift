@@ -196,50 +196,69 @@ extension Model {
     func usesAssistant(_ c: Channel) -> Bool {
         c == .wechat ? wx.profile?.usesAssistant == true : config?.usesAssistant == true
     }
-    func canChangeAssistant(_ c: Channel) -> Bool {
-        guard !terminating, !isSelecting(c), !weChatPairing, !isBindingWeChat else { return false }
-        switch c {
-        case .feishu:
-            return config?.supportsAssistant == true && !isLocked && !busy &&
-                (usesAssistant(c) || (!needsSetup && !engineDirty))
-        case .wechat:
-            return wx.canChangeAssistant
-        }
+    func assistantPreferences(_ c: Channel, member: WeChatModel? = nil) -> (any AssistantPreferences)? {
+        if c == .wechat { return (member ?? wx).profile }
+        return config
     }
-    func chooseAssistant(_ value: Bool, for c: Channel) {
-        guard canChangeAssistant(c), usesAssistant(c) != value else { return }
+    func follows(_ c: Channel) -> Bool { assistantPreferences(c)?.permits(.follow) == true }
+    func canChangeAssistant(_ c: Channel, member: WeChatModel? = nil) -> Bool {
+        guard !terminating, !weChatPairing, !isBindingWeChat else { return false }
+        if let member {
+            return c == .wechat && member.canChangeAssistant && canChangePersonalCodex(member)
+        }
+        guard !isSelecting(c) else { return false }
+        if c == .feishu { return usesAssistant(c) && !isLocked && !busy }
+        return wx.canChangeAssistant
+    }
+    func canChooseAssistant(_ option: AssistantOption, for c: Channel, member: WeChatModel? = nil) -> Bool {
+        guard canChangeAssistant(c, member: member),
+              let prefs=assistantPreferences(c, member:member),
+              option == .follow || prefs.permits(.follow) else { return false }
+        // Always allow revoking a permission on a stale binding.
+        if prefs.permits(option) { return true }
+        if c == .feishu { return !needsSetup && !engineDirty }
+        let account = member ?? wx
+        if let member, !primaryCodexAssistant || member.profile?.matchesPrimary(wx.profile) != true { return false }
+        return !account.expired && account.engine == account.actual
+    }
+    func chooseAssistant(_ option: AssistantOption, _ value: Bool, for c: Channel, member: WeChatModel? = nil) {
+        guard canChooseAssistant(option, for:c, member:member),
+              let previous = assistantPreferences(c, member:member), previous.permits(option) != value else { return }
+        let account = member ?? wx
         if value {
-            let key = wx.profile?.key, owner = config?.owner, appID = config?.appId
-            let engine = channelEngine(c)
-            let name = c == .wechat ? "微信主账号" : "飞书机器人"
+            let key = account.profile?.key, owner = config?.owner, appID = config?.appId
+            let engine = c == .wechat ? account.actual : activeEngine
+            let name = member?.memberName ?? (c == .wechat ? "微信主账号" : "飞书机器人")
             let detail: String
-            if engine == .antigravity {
+            if option == .follow {
+                let scope = engine == .antigravity ? "Antigravity CLI 会话（不含桌面版和编辑器）" : "Codex 会话"
+                let routing = c == .wechat && engine == .codex ? "有多个本人微信时，按分工跟进。" : ""
                 detail = """
-                助理可查看所有已配置工作区中的 Antigravity CLI 会话，包括以后添加的工作区。仅覆盖 Antigravity CLI 会话，不包含桌面版与编辑器聊天，并排除已归档、子代理、微信成员和 AgentLink 自己的会话。
+                助理会定期查看全部已配置工作区（含以后新增）的 \(scope)，跟进开启后出现的新问题。\(routing)已归档、子代理、普通微信成员和 AgentLink 自己的会话除外。
 
-                助理会自动跟进新问题，在原会话回复普通问题，重要决定先通过私聊问你。自动跟进会使用你的 Antigravity 额度。自动代答使用受限沙箱，禁止读写目标工作区，不开启 Auto，遇到工具请求会中止。
-
-                飞书和微信均使用 Antigravity 并开启助理时，同一问题只处理一次。切回独立会话或切换到 Codex 会关闭该账号的助理，原会话保留。
+                会话标题和必要的近期内容会交给智能体判断，消耗 \(engine.title) 额度。需要答复时助理会通过私聊问你。允许自动代答需要单独开启。
                 """
             } else {
+                let limit = engine == .antigravity
+                    ? "代答时不开启 Auto，禁止读写目标工作区，遇到工具请求会中止。"
+                    : "代答后在桌面重开会话可能沿用只读权限，需要修改文件时可在 Codex 中切换。"
                 detail = """
-                助理可查看所有已配置工作区中的 Codex 会话，包括以后添加的工作区。排除已归档、子代理、微信成员和 AgentLink 自己的会话。
+                助理会在负责的原会话中直接答复普通问题。重要或不确定的决定会先问你，工具审批仍由你处理。
 
-                \(c == .wechat ? "默认由主微信跟进。为本人的另一个微信开启助理后，可按项目和会话分工。" : "飞书和微信同时开启时，同一问题只处理一次。")
-
-                助理会自动跟进新问题，在原会话回复普通问题，重要决定先通过私聊问你。自动跟进会使用你的 Codex 额度。代答后在桌面重开会话可能沿用只读权限，需要修改文件时可在 Codex 中切换。
-
-                切回独立会话或切换到 Antigravity 会关闭该账号的助理，原会话保留。
+                \(limit) 当前聊天的审批设置保持不变。
                 """
             }
-            guard confirm("为\(name)开启私人助理？", detail, "开启私人助理"),
-                  canChangeAssistant(c),
-                  channelEngine(c) == engine,
-                  c == .wechat ? wx.profile?.key == key : (config?.owner == owner && config?.appId == appID)
+            guard confirm("为「\(name)」开启\(option.title)？", detail, "开启"),
+                  canChooseAssistant(option, for:c, member:member),
+                  let current=assistantPreferences(c, member:member),
+                  current.assistantModeAt == previous.assistantModeAt,
+                  current.assistantFollowAt == previous.assistantFollowAt,
+                  c == .wechat ? (account.profile?.key == key && account.actual == engine) :
+                    (config?.owner == owner && config?.appId == appID && activeEngine == engine)
             else { return }
         }
-        if c == .wechat { wx.setAssistantMode(value) }
-        else { setFeishuAssistantMode(value) }
+        if c == .wechat { account.setAssistantOption(option, value) }
+        else { setFeishuAssistantOption(option, value) }
     }
     func channelProblem(_ c:Channel)->String {c == .wechat ? wx.problem:problem}
     func channelLabel(_ c:Channel)->String {

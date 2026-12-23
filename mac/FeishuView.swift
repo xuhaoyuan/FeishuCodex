@@ -20,8 +20,8 @@ struct FeishuEngineChooser: View {
             EnginePicker(selection: Binding(get: { choice }, set: { if let value = $0 { choice = value } }))
             Text("只切换这个机器人的智能体。两种智能体分别保存会话，工作区和微信账号保持不变。")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            if m.usesAssistant(.feishu) && choice != m.activeEngine {
-                Text("切换后将关闭飞书的私人助理。").font(.callout).foregroundStyle(.orange)
+            if m.follows(.feishu) && choice != m.activeEngine {
+                Text("切换后将关闭主动跟进和自动代答，仍可按需使用助理。").font(.callout).foregroundStyle(.orange)
             }
             if m.paths != m.config?.paths {
                 Text("切换时将一并应用已修改的程序路径。").font(.callout).foregroundStyle(.secondary)
@@ -137,7 +137,7 @@ struct FeishuAccountPane: View {
                              open: { m.navigate(Channel.feishu.id, section: $0) }) {
                     FeishuEngineChooser(m: m)
                 }.disabled(m.changing)
-                ConversationModePicker(m: m, channel: .feishu)
+                AssistantControls(m: m, channel: .feishu)
                 if !message.isEmpty || m.isLocked {
                     HStack(spacing: 10) {
                         if m.isLocked { ProgressView().controlSize(.small) }

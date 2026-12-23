@@ -365,7 +365,7 @@ private struct UserRow: View {
     @State private var hover = false
     private var channel: Channel { account == nil ? .feishu : .wechat }
     private var member: WeChatModel? { account?.memberID == nil ? nil : account }
-    private var assistant: Bool { member == nil && m.usesAssistant(channel) }
+    private var assistant: Bool { member == nil ? m.usesAssistant(channel) : member?.profile?.matchesPrimary(m.wx.profile) == true }
     private var name: String {
         if let account { return account.memberID == nil ? "微信主账号" : account.memberName }
         return m.report.owner == m.config?.owner && !m.report.name.isEmpty ? m.report.name : "飞书账号"
@@ -417,9 +417,9 @@ private struct UserRow: View {
     private var agent: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text((account?.actual ?? m.activeEngine).title)
-            if member == nil {
-                Text(assistant ? "私人助理" : "独立会话")
-                    .font(.callout).foregroundColor(assistant ? .accentColor : .secondary)
+            if assistant {
+                Text("私人助理")
+                    .font(.callout).foregroundColor(.accentColor)
             }
         }
     }
@@ -488,7 +488,7 @@ struct ChannelActivity:View {
                     Label(engine == .codex ? "Codex 分区":"AgentLink 本机分组",systemImage:"rectangle.stack")
                     Text(name).fontWeight(.medium).textSelection(.enabled)
                     Spacer()
-                    Text(m.usesAssistant(channel) ? "私聊发 /待办 查看需要你决定的问题" : "私聊发 /分区 查看当前项目的对话")
+                    Text(m.follows(channel) ? "私聊发 /待办 查看需要你决定的问题" : "私聊发 /分区 查看当前项目的对话")
                         .foregroundStyle(.secondary)
                 }
             }.font(.callout)
@@ -599,8 +599,8 @@ struct ProjectsPane:View{
             if member.ownerAccess {return "此成员拥有主账号权限。切换只影响这个成员，其他账号仍在各自的工作区里。"}
             return "此成员的操作限于所选目录。共享项目使用同一份文件，切换只影响这个成员。"
         }
-        if m.usesAssistant(.feishu) || m.usesAssistant(.wechat) {
-            return "当前工作区是处理文件和执行命令的起点。已开启的私人助理会跟进清单内所有工作区的 Codex 会话，包括新增目录。"
+        if m.follows(channel) {
+            return "当前工作区是处理文件和执行命令的起点。助理会按分工跟进清单内的工作区，包括新增目录。"
         }
         return "AI 会从这个文件夹开始查看文件和执行命令。只聊天可用默认工作区，切换项目只影响"+(channel == .wechat ? "微信主账号":"飞书")+"。"
     }
@@ -817,7 +817,9 @@ struct QuickChannel:View {
                     else {m.applyEngine(e)}
                 }label:{
                     if e==m.channelEngine(channel) {Label(e.title,systemImage:"checkmark")}
-                    else {Text(m.usesAssistant(channel) ? e.title + "（关闭私人助理）" : e.title)}
+                    else if wechat && m.hasPersonalWechatAssistants {
+                        Text(e.title + (m.follows(channel) ? "（关闭跟进，其他本人微信需重新授权）" : "（其他本人微信需重新授权）"))
+                    } else {Text(m.follows(channel) ? e.title + "（关闭主动跟进）" : e.title)}
                 }
             }
             if let review {Divider();Text(review.text)}
@@ -854,7 +856,7 @@ struct QuickChannel:View {
                 if m.usesAssistant(channel) {
                     Button { open(channel.id, .connection) } label: {
                         Text("私人助理").font(.callout.weight(.medium)).fixedSize()
-                    }.buttonStyle(.link).help("打开" + channel.title + "会话模式设置")
+                    }.buttonStyle(.link).help("打开" + channel.title + "会话跟进设置")
                 }
                 Button{open(channel.id,wechat && !m.wx.bound ? .connection:.workspace)}label:{
                     HStack(spacing:5) {

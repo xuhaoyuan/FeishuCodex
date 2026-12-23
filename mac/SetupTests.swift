@@ -467,35 +467,61 @@ struct SetupTests {
         print("PASS · \(count) setup reports, 6 private pasteboard checks, \(layouts) SetupCard layouts")
     }
     private static func assistantModes(_ bound: Config, report: Report, google: Report) throws {
-        precondition(!bound.usesAssistant && bound.assistantMode == nil && bound.assistantModeAt == nil)
+        func expectOnDemand(_ cfg:Config) {
+            precondition(cfg.usesAssistant && cfg.assistantFollow==false && cfg.assistantAutoReply==false)
+            precondition(cfg.assistantFollowAt==nil && !cfg.permits(.follow) && !cfg.permits(.autoReply))
+        }
+        expectOnDemand(bound)
+        let grant=bound.assistantModeAt!
+        var legacy=bound
+        legacy.assistantMode=nil;legacy.assistantModeAt=nil
+        legacy.assistantFollow=nil;legacy.assistantAutoReply=nil
+        expectOnDemand(Config.updated(from:legacy,result:report,projects:bound.projects))
+        legacy.assistantMode=false;legacy.assistantModeAt=1234
+        expectOnDemand(Config.updated(from:legacy,result:report,projects:bound.projects))
+        legacy.assistantMode=true
+        let optedIn=Config.updated(from:legacy,result:report,projects:bound.projects)
+        precondition(optedIn.assistantModeAt==1234 && optedIn.assistantFollowAt==1234 && optedIn.permits(.autoReply))
+        for invalid in [nil, 0, 1233, Int64.max] as [Int64?] {
+            var partial=optedIn
+            partial.assistantFollowAt=invalid
+            expectOnDemand(Config.updated(from:partial,result:report,projects:bound.projects))
+        }
+        legacy.assistantModeAt=Int64.max
+        expectOnDemand(Config.updated(from:legacy,result:report,projects:bound.projects))
         var enabled=bound
-        precondition(enabled.setAssistantMode(true) && enabled.usesAssistant)
-        let grant=enabled.assistantModeAt!
-        precondition(!enabled.setAssistantMode(true) && enabled.assistantModeAt == grant)
+        precondition(!enabled.setAssistantOption(.autoReply,true))
+        precondition(enabled.setAssistantOption(.follow,true) && enabled.permits(.follow) && !enabled.permits(.autoReply))
+        let since=enabled.assistantFollowAt!
+        precondition(enabled.setAssistantOption(.autoReply,true) && enabled.permits(.autoReply))
+        precondition(!enabled.setAssistantOption(.follow,true) && enabled.assistantModeAt==grant && enabled.assistantFollowAt==since)
         let bytes=try JSONEncoder().encode(enabled)
         let wire=try JSONSerialization.jsonObject(with:bytes) as! [String:Any]
         precondition(wire["assistantMode"] as? Bool == true && wire["assistantModeAt"] as? Int64 == grant)
+        precondition(wire["assistantFollow"] as? Bool == true && wire["assistantAutoReply"] as? Bool == true)
+        precondition(wire["assistantFollowAt"] as? Int64 == since)
         let saved=try JSONDecoder().decode(Config.self,from:bytes)
         let projects=bound.projects+[Project(name:"Later",cwd:"/test/later")]
         var paused=Config.updated(from:saved,result:report,projects:projects,enabled:false)
-        precondition(paused.usesAssistant && paused.assistantModeAt==grant && paused.enabled==false)
-        precondition(paused.setAssistantMode(false) && !paused.usesAssistant && paused.assistantModeAt! > grant)
-        precondition(paused.projects==projects && paused.welcomeID==bound.welcomeID && paused.engineNoticeID==nil)
+        precondition(paused.permits(.autoReply) && paused.assistantModeAt==grant && paused.enabled==false)
+        precondition(paused.assistantFollowAt==since && paused.setAssistantOption(.follow,false))
+        expectOnDemand(paused)
+        precondition(paused.assistantModeAt==grant && paused.projects==projects && paused.welcomeID==bound.welcomeID && paused.engineNoticeID==nil)
         var switched=Config.updated(from:saved,result:google,projects:projects)
-        precondition(!switched.usesAssistant && switched.supportsAssistant && switched.assistantModeAt!>grant)
-        precondition(switched.setAssistantMode(true) && switched.usesAssistant)
+        expectOnDemand(switched)
+        precondition(switched.setAssistantOption(.follow,true) && switched.usesAssistant)
         let agyGrant=switched.assistantModeAt!
         precondition(agyGrant > grant)
         let backToCodex=Config.updated(from:switched,result:report,projects:projects)
-        precondition(!backToCodex.usesAssistant && backToCodex.assistantModeAt!>agyGrant)
-        let rebound=Config.updated(from:saved,result:report,projects:projects,reset:true)
-        precondition(!rebound.usesAssistant && rebound.assistantModeAt==nil)
+        expectOnDemand(backToCodex)
+        precondition(backToCodex.assistantModeAt!>agyGrant)
+        expectOnDemand(Config.updated(from:saved,result:report,projects:projects,reset:true))
         var other=report
         other.appId="other"
-        precondition(!Config.updated(from:saved,result:other,projects:projects).usesAssistant)
+        expectOnDemand(Config.updated(from:saved,result:other,projects:projects))
         other=report
         other.owner="other"
-        precondition(!Config.updated(from:saved,result:other,projects:projects).usesAssistant)
+        expectOnDemand(Config.updated(from:saved,result:other,projects:projects))
 
         let m=Model()
         m.needsSetup=false
@@ -506,11 +532,13 @@ struct SetupTests {
             m.engine=cfg.bindings.feishu
             precondition(m.usesAssistant(.feishu)==cfg.usesAssistant)
             precondition(m.canChangeAssistant(.feishu)==cfg.supportsAssistant)
+            precondition(m.canChooseAssistant(.follow, for:.feishu))
+            precondition(m.canChooseAssistant(.autoReply, for:.feishu)==cfg.permits(.follow))
             m.changing=true
             precondition(!m.canChangeAssistant(.feishu))
             m.changing=false
             for channel in Channel.allCases {
-                let mode=NSHostingController(rootView:ConversationModePicker(m:m,channel:channel))
+                let mode=NSHostingController(rootView:AssistantControls(m:m,channel:channel))
                 let size=mode.sizeThatFits(in:CGSize(width:590,height:300))
                 precondition(size.width<=591 && size.height<95)
                 let quick=NSHostingController(rootView:QuickChannel(m:m,channel:channel,open:{_,_ in}))
@@ -538,7 +566,7 @@ struct SetupTests {
             precondition(m.problem.contains("私人助理"))
             if !m.wx.expired {precondition(m.wx.problem.contains("私人助理"))}
         }
-        print("PASS · Assistant grants, revocation, engine changes, rebinds, activity labels and compact layouts")
+        print("PASS · On-demand primary assistants, opt-in migration, follow/reply controls, revocation, engine changes, activity labels and compact layouts")
     }
 
     // Only render and measure synthetic bindings. Never submit a switch or contact a CLI.

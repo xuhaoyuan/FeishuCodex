@@ -123,10 +123,18 @@ struct WeChatEngineChooser: View {
                 Text("当前使用 " + account.actual.title).font(.callout).foregroundStyle(.secondary).fixedSize()
             }
             EnginePicker(selection: Binding(get: { choice }, set: { if let value = $0 { choice = value } }))
-            Text("切换只影响这个账号。两种智能体分别保存会话，工作区和权限保持不变。")
+            Text("两种智能体分别保存会话，切换不会改变工作区和文件权限。")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            if account === m.wx && m.usesAssistant(.wechat) && choice != account.actual {
-                Text("切换后将关闭微信的私人助理。").font(.callout).foregroundStyle(.orange)
+            if choice != account.actual {
+                if account === m.wx && m.hasPersonalWechatAssistants {
+                    Text("切换后，其他本人微信需在主微信恢复使用 Codex 时重新授权私人助理。")
+                        .font(.callout).foregroundStyle(.orange).fixedSize(horizontal:false,vertical:true)
+                }
+                if account === m.wx && m.follows(.wechat) {
+                    Text("切换后将关闭主动跟进和自动代答，仍可按需使用助理。").font(.callout).foregroundStyle(.orange)
+                } else if isMember && account.profile?.usesAssistant == true {
+                    Text("切换后将关闭此微信的私人助理。").font(.callout).foregroundStyle(.orange)
+                }
             }
             if isMember {
                 Label(choice.memberHint, systemImage: "person.2")
@@ -333,7 +341,7 @@ struct WeChatPane: View {
                 if wx.bound {
                     WeChatAccountLinks(m: m, account: wx)
                     WeChatStorageToggle(m: m, account: wx)
-                    ConversationModePicker(m: m, channel: .wechat)
+                    AssistantControls(m: m, channel: .wechat)
                 }
                 let attachmentNote = wx.actual == .antigravity && wx.report?.engine == .antigravity &&
                     wx.report?.agyReady == true ? (wx.report?.agyAttachmentIssue ?? "") : ""

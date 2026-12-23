@@ -286,7 +286,7 @@ private struct MemberRow: View {
         member.locked || busy || m.weChatPairing || m.isBindingWeChat
     }
     private var permissionTitle: String {
-        if member.profile?.usesAssistant == true { return "主账号权限 · 私人助理" }
+        if member.profile?.matchesPrimary(m.wx.profile) == true { return "主账号权限 · 私人助理" }
         return member.ownerAccess ? "主账号权限" : member.sharing ? "全部工作区" : "仅专属工作区"
     }
 
@@ -330,12 +330,12 @@ private struct MemberRow: View {
     private var personalHelp: String {
         if !member.ownerAccess { return "仅限本人使用的微信，需先在上方单独授予主账号权限。" }
         if member.profile?.personalCodexEligible != true { return "此成员称呼与主微信冲突，无法开启私人助理。" }
-        if let grant = member.profile?.personalPrimaryKey, grant != m.wx.profile?.key {
-            return "主微信绑定已变化。请关闭此开关，确认新绑定后重新开启。"
+        if member.profile?.usesAssistant == true && member.profile?.matchesPrimary(m.wx.profile) != true {
+            return "主微信绑定或智能体已变化。请关闭此开关，确认主微信正在使用 Codex 后重新开启。"
         }
-        if !m.primaryCodexAssistant { return "请先在主微信启用 Codex 私人助理，并保持主微信服务开启。" }
+        if !m.primaryCodexAssistant { return "请让主微信使用 Codex，并保持主微信服务开启。" }
         if member.profile?.usesAssistant == true {
-            return "在任一微信发送 /助理 分工 查看分配。可直接说「以后把某个项目交给\(member.memberName)负责」。"
+            return "在任一微信发送 /分工 查看分配。可直接说「以后把某个项目交给\(member.memberName)负责」。"
         }
         return "开启后可与主微信分管项目和会话。分工只决定跟进范围，文件权限保持不变。"
     }
@@ -374,6 +374,9 @@ private struct MemberRow: View {
                 Text(personalHelp)
                     .font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                if member.profile?.usesAssistant == true && member.profile?.matchesPrimary(m.wx.profile) == true {
+                    AssistantControls(m:m, channel:.wechat, member:member)
+                }
             }
         }
         .disabled(member.changing || m.weChatPairing || m.isBindingWeChat)

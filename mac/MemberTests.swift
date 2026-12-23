@@ -67,7 +67,11 @@ import SwiftUI
         precondition(MemberAccess.requested(sharing:false,ownerAccess:false) == .private)
         let legacy=try JSONEncoder().encode(owner)
         precondition(!String(decoding:legacy,as:UTF8.self).contains("member"))
-        let original=try JSONDecoder().decode(WeChatProfile.self,from:legacy)
+        var original=try JSONDecoder().decode(WeChatProfile.self,from:legacy)
+        original.prepareAssistant()
+        precondition(original.usesAssistant && !original.permits(.follow) && !original.permits(.autoReply))
+        let oldInput=try JSONSerialization.jsonObject(with:owner.bootData(personal)) as! [String:Any]
+        precondition(oldInput["assistantMode"] as? Bool == true && oldInput["assistantFollow"] as? Bool == false)
         var fresh=original;fresh.welcome=true
         let greeting=try JSONSerialization.jsonObject(with:fresh.bootData(personal)) as! [String:Any]
         precondition(greeting["welcome"] as? Bool == true && greeting["engineNoticeID"]==nil)
@@ -84,29 +88,38 @@ import SwiftUI
         precondition(originalBody["welcome"]==nil)
         precondition(originalBody["assistantProfileKey"] as? String == owner.key.uuidString)
         precondition(originalBody["personalPrimaryKey"]==nil && originalBody["assistantName"]==nil)
-        precondition(!original.usesAssistant && originalBody["assistantMode"]==nil && originalBody["assistantModeAt"]==nil)
-        var assistant=original
-        precondition(assistant.setAssistantMode(true) && assistant.usesAssistant)
+        precondition(originalBody["assistantMode"] as? Bool == true && originalBody["assistantModeAt"] as? Int64 == original.assistantModeAt)
+        precondition(originalBody["assistantFollow"] as? Bool == false && originalBody["assistantAutoReply"] as? Bool == false)
+        var assistant=owner
+        assistant.assistantMode=true;assistant.assistantModeAt=1235
+        assistant.prepareAssistant()
+        precondition(assistant.permits(.autoReply) && assistant.assistantFollowAt==1235)
+        precondition(assistant.setAssistantOption(.follow,false) && !assistant.permits(.autoReply))
+        precondition(!assistant.setAssistantOption(.autoReply,true))
+        let before=time()
+        precondition(assistant.setAssistantOption(.follow,true) && assistant.assistantFollowAt!>=before)
+        precondition(!assistant.permits(.autoReply) && assistant.setAssistantOption(.autoReply,true))
         let grant=assistant.assistantModeAt!
+        let since=assistant.assistantFollowAt!
         assistant.applyEngine(.codex,bin:owner.bin,node:owner.node,recordSwitch:true)
         assistant=try JSONDecoder().decode(WeChatProfile.self,from:JSONEncoder().encode(assistant))
-        precondition(assistant.usesAssistant && assistant.assistantModeAt==grant && !assistant.setAssistantMode(true))
+        precondition(assistant.permits(.autoReply) && assistant.assistantModeAt==grant && assistant.assistantFollowAt==since)
         let assistantWire=try JSONSerialization.jsonObject(with:assistant.bootData(personal)) as! [String:Any]
         precondition(assistantWire["assistantMode"] as? Bool == true && assistantWire["assistantModeAt"] as? Int64 == grant)
+        precondition(assistantWire["assistantFollow"] as? Bool == true && assistantWire["assistantFollowAt"] as? Int64 == since)
+        precondition(assistantWire["assistantAutoReply"] as? Bool == true)
         precondition(assistant.key==owner.key && assistant.projects==owner.projects && assistant.engineNoticeID==nil)
         assistant.applyEngine(.antigravity,bin:"/test/agy",node:owner.node,recordSwitch:true)
-        precondition(!assistant.usesAssistant && assistant.supportsAssistant)
-        precondition(assistant.setAssistantMode(true) && assistant.usesAssistant)
+        precondition(assistant.usesAssistant && !assistant.permits(.follow) && !assistant.permits(.autoReply))
         let agyGrant=assistant.assistantModeAt!
         precondition(agyGrant>grant)
         let agyAssistantWire=try JSONSerialization.jsonObject(with:assistant.bootData(personal)) as! [String:Any]
         precondition(agyAssistantWire["assistantProfileKey"]==nil && agyAssistantWire["personalCodex"]==nil)
         precondition(agyAssistantWire["engine"] as? String == "antigravity" && agyAssistantWire["assistantMode"] as? Bool == true && agyAssistantWire["assistantModeAt"] as? Int64 == agyGrant)
+        precondition(agyAssistantWire["assistantFollow"] as? Bool == false && agyAssistantWire["assistantAutoReply"] as? Bool == false)
         assistant.applyEngine(.codex,bin:owner.bin,node:owner.node,recordSwitch:true)
-        let disabled=try JSONSerialization.jsonObject(with:assistant.bootData(personal)) as! [String:Any]
-        precondition(disabled["assistantMode"] as? Bool == false && (disabled["assistantModeAt"] as! Int64)>agyGrant)
-        precondition(!assistant.usesAssistant && assistant.setAssistantMode(true) && assistant.setAssistantMode(false))
-        precondition(!assistant.usesAssistant && assistant.assistantModeAt!>agyGrant)
+        precondition(assistant.usesAssistant && assistant.assistantModeAt!>agyGrant)
+        precondition(!assistant.permits(.follow) && !assistant.permits(.autoReply))
         precondition(originalBody["memberID"]==nil && originalBody["memberAccess"]==nil && originalBody["memberEngineAt"]==nil)
         var both=owner
         both.alternateBin="/test/agy"
@@ -136,7 +149,11 @@ import SwiftUI
             for engine:Engine in [.codex,.antigravity] {
                 var forged=loaded
                 if engine == .antigravity { forged.applyEngine(.antigravity,bin:"/test/agy",node:owner.node,recordSwitch:false) }
-                precondition(!forged.setAssistantMode(true))
+                forged.prepareAssistant()
+                precondition(!forged.setAssistantOption(.follow,true) && !forged.setAssistantOption(.autoReply,true))
+                forged.assistantFollow=true
+                forged.assistantAutoReply=true
+                precondition((try? forged.bootData(family))==nil)
                 forged.assistantMode=true
                 forged.assistantModeAt=time()
                 precondition(!forged.usesAssistant && (try? forged.bootData(family))==nil)
@@ -220,6 +237,23 @@ import SwiftUI
         model.members=[active,other]
         precondition(!model.canSwitchMemberEngine(model.wx) && !model.canSwitchMemberEngine(draft))
         precondition(model.canSwitchMemberEngine(active) && !model.switchMemberEngine(active,to:.codex))
+        for account in [active,other,draft] {
+            for option in AssistantOption.allCases {
+                precondition(!model.canChooseAssistant(option, for:.wechat, member:account))
+            }
+        }
+        var secondOwner=profile(second,.owner)
+        precondition(secondOwner.setPersonalCodex(true,primaryKey:owner.key))
+        precondition(secondOwner.setAssistantOption(.follow,true))
+        let secondPhone=WeChatModel(memberID:second,memberName:label,restored:secondOwner)
+        model.members=[active,secondPhone]
+        precondition(model.canChooseAssistant(.follow, for:.wechat, member:secondPhone))
+        precondition(!model.canChooseAssistant(.autoReply, for:.wechat, member:secondPhone))
+        precondition(!model.canChooseAssistant(.follow, for:.feishu, member:secondPhone))
+        let controls=NSHostingController(rootView:AssistantControls(m:model,channel:.wechat,member:secondPhone))
+        let measured=controls.sizeThatFits(in:CGSize(width:520,height:240))
+        precondition(measured.width<=521 && measured.height>0 && measured.height<100)
+        model.members=[active,other]
         active.checking=true
         precondition(!model.switchMemberEngine(active,to:.antigravity) && model.canSwitchMemberEngine(other))
         active.checking=false
@@ -266,13 +300,36 @@ import SwiftUI
         let saved=try JSONDecoder().decode(WeChatProfile.self,from:JSONEncoder().encode(p))
         let restored=WeChatModel(memberID:saved.memberID,memberName:saved.memberName!,restored:saved)
         precondition(restored.profile?.usesAssistant==true && restored.canChangePersonalCodex)
-        precondition(restored.profile?.assistantModeAt==stamp && !restored.canChangeAssistant)
+        precondition(restored.profile?.assistantModeAt==stamp && restored.canChangeAssistant)
+        precondition(!p.permits(.follow) && !p.permits(.autoReply))
+        var main=primary
+        main.assistantMode=true;main.assistantModeAt=login.boundAt
+        main.prepareAssistant()
+        precondition(p.matchesPrimary(main))
+        main.assistantModeAt=stamp+1
+        precondition(!p.matchesPrimary(main))
+        main.assistantModeAt=login.boundAt
+        main.key=UUID()
+        precondition(!p.matchesPrimary(main))
+        var legacy=p
+        legacy.assistantAutoReply=nil;legacy.assistantFollow=nil
+        legacy.prepareAssistant()
+        precondition(legacy.permits(.autoReply) && legacy.assistantFollowAt==stamp)
+        legacy.assistantFollowAt=nil
+        legacy.prepareAssistant()
+        precondition(!legacy.permits(.follow) && !legacy.permits(.autoReply))
+        precondition(p.setAssistantOption(.follow,true) && p.setAssistantOption(.autoReply,true))
+        precondition(p.assistantModeAt==stamp && p.permits(.autoReply))
         let wire=try JSONSerialization.jsonObject(with:saved.bootData(login)) as! [String:Any]
         precondition(wire["personalCodex"] as? Bool==true && wire["assistantMode"] as? Bool==true)
         precondition(wire["assistantProfileKey"] as? String==source.key.uuidString)
         precondition(wire["personalPrimaryKey"] as? String==primary.key.uuidString)
         precondition(wire["assistantName"] as? String==source.memberName && wire["memberName"]==nil)
         precondition(wire["assistantModeAt"] as? Int64==stamp)
+        precondition(wire["assistantFollow"] as? Bool == false && wire["assistantAutoReply"] as? Bool == false)
+        let activeWire=try JSONSerialization.jsonObject(with:p.bootData(login)) as! [String:Any]
+        precondition(activeWire["assistantFollow"] as? Bool == true && activeWire["assistantAutoReply"] as? Bool == true)
+        precondition(activeWire["assistantFollowAt"] as? Int64 == p.assistantFollowAt)
         var invalid=saved;invalid.personalPrimaryKey=nil
         precondition(!invalid.usesAssistant && (try? invalid.bootData(login))==nil)
         invalid=saved;invalid.assistantModeAt=login.boundAt-1
@@ -295,6 +352,7 @@ import SwiftUI
             let payload=try JSONSerialization.jsonObject(with:item.bootData(login)) as! [String:Any]
             precondition(payload["assistantMode"]==nil && payload["assistantModeAt"]==nil)
             precondition(payload["assistantName"]==nil && payload["assistantProfileKey"]==nil)
+            precondition(payload["assistantFollow"]==nil && payload["assistantAutoReply"]==nil && payload["assistantFollowAt"]==nil)
         }
         downgraded.setProjects(source.projects,access:.owner)
         precondition(!downgraded.usesAssistant)

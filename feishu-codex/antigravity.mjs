@@ -793,7 +793,7 @@ class Connection {
       throw error('无法确认默认权限模式。');
     return 'default';
   }
-  async prompt({threadId,text,onApproval,onPermissionIssue,onProgress,onAnswerDelta,hints,fileInstructions,onStage,onSteerReady,channel,wechat,autoReview,onReview,model,effort,dataBlock,mediaBlocks}) {
+  async prompt({threadId,text,onApproval,onPermissionIssue,onProgress,onAnswerDelta,hints,fileInstructions,assistantInstructions,onStage,onSteerReady,channel,wechat,autoReview,onReview,model,effort,dataBlock,mediaBlocks}) {
     const preferAuto=Boolean((wechat || channel==='feishu' || channel==='wechat') && autoReview===true);
     let sessionId, mode;
     if (!this.isolated && this.activeSession && threadId!=null &&
@@ -836,6 +836,7 @@ class Connection {
     }
     if (hints) prompt.push({type:'text',text:hints.instructions});
     if (fileInstructions) prompt.push({type:'text',text:fileInstructions});
+    if (assistantInstructions) prompt.push({type:'text',text:assistantInstructions});
     if (this.failure) {
       this.turn=null;
       throw this.failure;
@@ -1162,7 +1163,7 @@ export class Antigravity {
       throw issueError('agy_attachment_unavailable');
     } finally {this.#active.delete(worker);finish()}
   }
-  async run({cwd,threadId,text,attachments=[],attachmentBase,onApproval,onPermissionIssue,onProgress,onAnswerDelta,feishuFeedback,wechatFeedback,fileInstructions,onStage,onTool,onAnswerReady,onSteerReady,signal,autoReview,onReview,model,effort}) {
+  async run({cwd,threadId,text,attachments=[],attachmentBase,onApproval,onPermissionIssue,onProgress,onAnswerDelta,feishuFeedback,wechatFeedback,fileInstructions,assistantInstructions,onStage,onTool,onAnswerReady,onSteerReady,signal,autoReview,onReview,model,effort}) {
     if(!present(text)) throw error('请提供任务内容。');
     if(!Array.isArray(attachments)) throw error('附件格式不受支持。');
     if(attachments.length)return this.#analyze(text,attachments,attachmentBase,signal);
@@ -1196,6 +1197,7 @@ export class Antigravity {
       const result=await rpc.prompt({threadId,text,onApproval,onPermissionIssue,onProgress,onSteerReady,
         channel:this.#channel,wechat,autoReview,onReview,model,effort,
         fileInstructions:feishu||wechat?fileInstructions:undefined,
+        assistantInstructions:feishu||wechat?assistantInstructions:undefined,
         hints:feishu?feishuFeedback:wechat?wechatFeedback:undefined,
         onStage:typeof stage==='function'?stage:undefined,
         onAnswerDelta:feishu&&typeof onAnswerDelta==='function'?onAnswerDelta:undefined})

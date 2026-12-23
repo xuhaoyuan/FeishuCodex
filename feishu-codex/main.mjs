@@ -285,6 +285,8 @@ function indexAntigravityBindings(root,own){
 // explicit Mac grant tied to the current primary WeChat binding.
 export async function bindAssistant({cfg,channel,base,binding,lockRoot,acquire,ownSessions,log}){
   if(cfg.assistantMode!==true||!['codex','antigravity'].includes(binding.engine))return;
+  const {assistantPolicy}=await import('./assistant-assignments.mjs');
+  const policy=assistantPolicy(cfg);
   let assignments;
   if(channel==='wechat'&&binding.engine==='codex'&&cfg.assistantProfileKey){
     const {Assignments,personalMember}=await import('./assistant-assignments.mjs');
@@ -304,7 +306,7 @@ export async function bindAssistant({cfg,channel,base,binding,lockRoot,acquire,o
     if(typeof bin!=='string'||!isAbsolute(bin)||/[\0\r\n]/.test(bin))return;
     const own=ownSessions??new OwnSessions(resolve(lockRoot,'../assistant-own-agy'));
     indexAntigravityBindings(resolve(lockRoot,'..'),own);
-    return new PersonalAssistant({projects:cfg.projects,
+    return new PersonalAssistant({...policy,projects:cfg.projects,
       threads:new AntigravityAssistantThreads({bin,ownSessions:own}),
       model:new AntigravityAssistantModel({bin,base}),acquire,
       sharedDir:resolve(lockRoot,'../assistant-claims-antigravity'),
@@ -316,7 +318,7 @@ export async function bindAssistant({cfg,channel,base,binding,lockRoot,acquire,o
   const {AssistantThreads}=await import('./assistant-threads.mjs');
   const bin=channel==='wechat'?cfg.bin:cfg.codex;
   if(typeof bin!=='string'||!isAbsolute(bin)||/[\0\r\n]/.test(bin))return;
-  return new PersonalAssistant({projects:binding.member?cfg.projects.slice(1):cfg.projects,assignments,threads:new AssistantThreads({bin}),
+  return new PersonalAssistant({...policy,projects:binding.member?cfg.projects.slice(1):cfg.projects,assignments,threads:new AssistantThreads({bin}),
     model:new AssistantModel({bin,base}),acquire,sharedDir:resolve(lockRoot,'../assistant-claims'),
     store:storeState(resolve(base,'assistant-state.json')),since,
     scope:[channel,cfg.owner,cfg.appId??cfg.botId,cfg.boundAt],engine:'codex',safeText,log});
@@ -368,14 +370,26 @@ export async function serve({channel,base,readConfig,createTransport}) {
       (channel==='feishu' ? resolve(base,'locks') : '');
     const acquire = workspaceLocks(lockRoot);
     let ownSessions;
-    if(binding.engine==='antigravity'||binding.member){
+    // A member may have used native Antigravity before changing roles.
+    // Mark any real linked IDs before its old state is rotated. A protected
+    // member with only synthetic history needs no shared registry access.
+    let previousNative=false;
+    if(binding.member&&binding.member.access!=='owner'){
+      markLinkedAntigravity(storeState(resolve(base,'state.json')).read(),{mark(){previousNative=true}});
+    }
+    if((binding.engine==='antigravity'&&!binding.member)||binding.member?.access==='owner'||previousNative){
       const {OwnSessions}=await import('./assistant-antigravity-threads.mjs');
       ownSessions=new OwnSessions(resolve(lockRoot,'../assistant-own-agy'));
     }
-    const assistant=await bindAssistant({cfg,channel,base,binding,lockRoot,acquire,ownSessions,log:whileActive});
+    // Assistant state is optional. An unavailable journal or session index must
+    // never disable the local chat. Never fall back to an unscoped assistant.
+    let assistant;
+    try{assistant=await bindAssistant({cfg,channel,base,binding,lockRoot,acquire,ownSessions,log:whileActive})}
+    catch{whileActive('assistant-settings-failed')}
+
     transport = createTransport(cfg, whileActive);
     bridge = new Bridge({ owner: cfg.owner, projects: cfg.projects, channel,
-      botId:cfg.botId, boundAt:cfg.boundAt, acquire, transport, assistant,ownSessions,modeAt:cfg.assistantModeAt,
+      botId:cfg.botId, boundAt:cfg.boundAt, acquire, transport, assistant,ownSessions,modeAt:assistant?.since,
       inboxBase:base,
       reviewStore:(channel==='wechat'||binding.engine==='antigravity')&&(!binding.member||binding.member.access==='owner')?storeState(resolve(base,binding.engine+'-review.json')):undefined,
       store: storeState(resolve(base, 'state.json')), ...binding, log:whileActive, changed:update });

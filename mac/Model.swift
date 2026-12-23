@@ -51,22 +51,59 @@ extension KeyedDecodingContainer {
         return try Bindings(from:superDecoder(forKey:key))
     }
 }
-// The grant belongs to one binding. Old configurations have no grant, and
-// reconnecting must never advance the cutoff used by the worker.
+// The binding identity is stable across permission changes. Turning on
+// background work starts a separate cutoff, without changing project ownership.
+enum AssistantOption: String, CaseIterable {
+    case follow, autoReply
+    var title: String { self == .follow ? "主动跟进其他会话" : "自动代答普通问题" }
+}
 protocol AssistantPreferences {
     var assistantMode: Bool? { get set }
     var assistantModeAt: Int64? { get set }
+    var assistantFollow: Bool? { get set }
+    var assistantFollowAt: Int64? { get set }
+    var assistantAutoReply: Bool? { get set }
     var supportsAssistant: Bool { get }
 }
 extension AssistantPreferences {
     var usesAssistant: Bool {
         supportsAssistant && assistantMode == true && (assistantModeAt ?? 0) > 0
     }
-    @discardableResult mutating func setAssistantMode(_ value: Bool) -> Bool {
-        guard value ? (supportsAssistant && !usesAssistant) : assistantMode == true else { return false }
-        let prior = assistantModeAt ?? 0
-        assistantModeAt = max(time(), prior < Int64.max ? prior + 1 : 0)
-        assistantMode = value
+    func permits(_ option: AssistantOption) -> Bool {
+        usesAssistant && assistantFollow == true && (option == .follow || assistantAutoReply == true)
+    }
+    // Only apply to a primary account or a separately authorized personal WeChat.
+    // Preserve legacy opt-ins only when both new switches were absent.
+    mutating func prepareAssistant(reset: Bool = false, notBefore: Int64 = 0) {
+        guard supportsAssistant else { return }
+        let now = time(), stamp = assistantModeAt ?? 0
+        if reset || !usesAssistant || stamp < notBefore || stamp > now + 30_000 {
+            assistantMode = true
+            let next = stamp < now + 30_000 ? stamp + 1 : now
+            assistantModeAt = max(now, notBefore, next)
+            assistantFollow = false
+            assistantAutoReply = false
+            assistantFollowAt = nil
+            return
+        }
+        let legacy = assistantFollow == nil && assistantAutoReply == nil && assistantFollowAt == nil
+        let since = legacy ? stamp : (assistantFollowAt ?? 0)
+        let follow = legacy || (assistantFollow == true && since >= stamp && since <= now + 30_000)
+        assistantFollow = follow
+        assistantAutoReply = follow && (legacy || assistantAutoReply == true)
+        assistantFollowAt = follow ? since : nil
+    }
+    @discardableResult mutating func setAssistantOption(_ option: AssistantOption, _ value: Bool) -> Bool {
+        guard usesAssistant, permits(option) != value else { return false }
+        switch option {
+        case .follow:
+            assistantFollow = value
+            assistantFollowAt = value ? max(time(), assistantModeAt ?? 0) : nil
+            assistantAutoReply = false
+        case .autoReply:
+            guard permits(.follow) else { return false }
+            assistantAutoReply = value
+        }
         return true
     }
 }
@@ -84,6 +121,9 @@ struct Config:Codable, AssistantPreferences {
     var engineNoticeID:UUID?
     var assistantMode:Bool?
     var assistantModeAt:Int64?
+    var assistantFollow:Bool?
+    var assistantFollowAt:Int64?
+    var assistantAutoReply:Bool?
     var supportsAssistant:Bool {bindings.feishu == .codex || bindings.feishu == .antigravity}
     var paths: Paths {Paths(node:node ?? "",codex:codex,lark:lark,agy:agy ?? "")}
     static func updated(from previous:Config?,result:Report,projects:[Project],reset:Bool=false,enabled:Bool=true)->Config {
@@ -94,11 +134,14 @@ struct Config:Codable, AssistantPreferences {
                       agy:result.agy.isEmpty ? previous?.agy : result.agy,bindings:Bindings(feishu:result.engine),
                       welcomeID:previous == nil || reset ? UUID() : previous?.welcomeID,
                       engineNoticeID:previous == nil || reset ? nil : (switched ? UUID() : previous?.engineNoticeID))
-        if var prior=previous,!reset,prior.owner==result.owner,prior.appId==result.appId {
-            if switched {prior.setAssistantMode(false)}
+        if let prior=previous,!reset,prior.owner==result.owner,prior.appId==result.appId {
             next.assistantMode=prior.assistantMode
             next.assistantModeAt=prior.assistantModeAt
+            next.assistantFollow=prior.assistantFollow
+            next.assistantFollowAt=prior.assistantFollowAt
+            next.assistantAutoReply=prior.assistantAutoReply
         }
+        next.prepareAssistant(reset: switched)
         return next
     }
 }
@@ -435,6 +478,7 @@ func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
         projects=config?.projects ?? wx.profile?.projects ?? [Project(name:"飞书工作区",cwd:home.appendingPathComponent("Projects/FeishuWorkspace").path)]
         if projects.isEmpty {projects=[Project(name:"飞书工作区",cwd:home.appendingPathComponent("Projects/FeishuWorkspace").path)]}
         if var cfg=config {
+            cfg.prepareAssistant()
             cfg.lark=AppLocation.larkPath(cfg.lark,bundlePath:bundle.bundleURL.path)
             config=cfg; paths=cfg.paths; engine=cfg.bindings.feishu
         }
@@ -551,15 +595,14 @@ func confirm(_ message:String,_ detail:String,_ action:String)->Bool{
         let cfg=Config.updated(from:config,result:result,projects:list,reset:reset,enabled:enabled)
         reconfigure(cfg,reset:reset,verified:result.engine,keepDraft:keepDraft)
     }
-    // Persist before waiting for shutdown. Quitting during a switch back to
-    // independent mode must not reactivate the old grant on the next launch.
-    func setFeishuAssistantMode(_ value: Bool) {
+    // Persist before shutdown so quitting during revocation cannot restore a grant.
+    func setFeishuAssistantOption(_ option: AssistantOption, _ value: Bool) {
         if let p=worker, p.isRunning, let latest=decode(file("health.json"), Health.self),
            latest.pid == p.processIdentifier { health=latest }
         guard canChangeAssistant(.feishu), !(worker?.isRunning == true && health.hasTask),
-              var next=config, next.setAssistantMode(value) else { return }
+              var next=config, next.setAssistantOption(option, value) else { return }
         do { try write(next, file("settings.json")) }
-        catch { issue="无法保存飞书会话模式，请检查配置目录权限。"; return }
+        catch { issue="无法保存飞书助理设置，请检查配置目录权限。"; return }
         config=next
         changing=true
         stopWorker { [weak self] in

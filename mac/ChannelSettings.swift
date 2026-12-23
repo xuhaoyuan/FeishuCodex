@@ -24,47 +24,44 @@ extension Channel {
     }
 }
 
-// Mounted only on the two personal account cards, never on member cards.
-struct ConversationModePicker: View {
+// Primary accounts always have on-demand help. The same optional background
+// controls appear for a second personal WeChat only after its separate grant.
+struct AssistantControls: View {
     @ObservedObject var m: Model
     let channel: Channel
-    private var active: Bool { m.usesAssistant(channel) }
-    private var engine: Engine { m.channelEngine(channel) }
+    var member: WeChatModel? = nil
+    private var prefs: (any AssistantPreferences)? { m.assistantPreferences(channel, member:member) }
     private var hint: String {
-        if channel == .wechat ? m.wx.busy : m.busy { return "当前任务完成后可以切换模式。" }
-        if active {
-            if channel == .wechat && engine == .codex {
-                return "默认跟进全部项目。可为本人的另一个微信开启助理，发 /分工 查看或调整分配。"
-            }
-            let scope = engine == .antigravity ? "Antigravity CLI 会话（不含桌面版）" : "Codex 会话"
-            if !m.online(channel) { return "连接后，助理会跟进所有工作区的 " + scope + "。" }
-            if m.usesAssistant(.feishu) && m.usesAssistant(.wechat) && m.workerOnline && m.wx.online &&
-                m.channelEngine(.feishu) == m.channelEngine(.wechat) {
-                return "飞书和微信共同跟进所有工作区，同一个问题只处理一次。"
-            }
-            return "跟进所有工作区的 " + scope + "，重要决定先问你。"
+        if (member?.busy ?? (channel == .wechat ? m.wx.busy : m.busy)) { return "任务结束后可以调整跟进设置。" }
+        if prefs?.permits(.follow) == true {
+            return prefs?.permits(.autoReply) == true ?
+                "自动在原会话答复普通问题，重要决定先问你。" : "主动提醒你处理新问题，由你决定如何回复。"
         }
-        if engine == .antigravity {
-            return "只在当前会话回复。私人助理可跟进其他 CLI 会话（不含桌面版）。"
+        if channel == .wechat && m.channelEngine(channel) == .codex {
+            if member != nil { return "仅在你提出要求时查询其他会话，不主动跟进。" }
+            return "按需处理当前任务或查询其他会话。多个本人微信可发 /分工 查看分配。"
         }
-        return "只在当前会话回复。私人助理可以帮你跟进其他会话。"
+        let sessions = m.channelEngine(channel) == .antigravity ? "其他 CLI 会话（不含桌面版）" : "其他会话"
+        return "直接说出需求，助理会按需处理当前任务或查询" + sessions + "。"
     }
     var body: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("会话模式").fontWeight(.medium)
-                Text(hint).font(.callout).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 0)
-            Picker(channel.title + "会话模式", selection: Binding(
-                get: { active }, set: { m.chooseAssistant($0, for: channel) }
-            )) {
-                Text("独立会话").tag(false)
-                Text("私人助理").tag(true)
-            }
-            .pickerStyle(.segmented).labelsHidden().frame(width: 200, alignment: .trailing)
-            .disabled(!m.canChangeAssistant(channel))
+        VStack(alignment:.leading, spacing:6) {
+            HStack(spacing:16) {
+                if member == nil { Text("会话跟进").fontWeight(.medium) }
+                Spacer(minLength:0)
+                ForEach(AssistantOption.allCases, id:\.self) { option in
+                    Toggle(option.title, isOn: Binding(
+                        get: { prefs?.permits(option) == true },
+                        set: { m.chooseAssistant(option, $0, for:channel, member:member) }
+                    ))
+                    .disabled(!m.canChooseAssistant(option, for:channel, member:member))
+                    .help(option == .follow ? "关闭后同时停止自动代答，仍可随时主动询问其他会话。" :
+                        "先开启主动跟进，再允许助理直接在原会话答复普通问题。")
+                    .accessibilityIdentifier("assistant." + String(channel.rawValue) + "." + option.rawValue)
+                }
+            }.toggleStyle(.switch).controlSize(.small)
+            Text(hint).font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal:false, vertical:true)
         }
     }
 }

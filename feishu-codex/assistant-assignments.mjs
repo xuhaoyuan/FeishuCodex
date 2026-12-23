@@ -10,6 +10,18 @@ const bad=()=>{throw Error('invalid_assistant_routing')};
 const active=p=>p?.engine==='codex'&&p.assistantMode===true&&p.enabled===true&&p.expired===false&&
   Number.isSafeInteger(p.assistantModeAt)&&p.assistantModeAt>0&&p.assistantModeAt<=Date.now()+30000&&
   uuid(p.key)&&Array.isArray(p.projects);
+// Only pre-policy profiles that explicitly opted into the former assistant
+// mode inherit background work. A missing or malformed new grant is passive.
+export function assistantPolicy(p){
+  const valid=t=>Number.isSafeInteger(t)&&t>0&&t<=Date.now()+30000;
+  const enabled=p?.assistantMode===true&&valid(p.assistantModeAt);
+  const legacy=enabled&&p.assistantFollow===undefined&&p.assistantFollowAt===undefined&&
+    p.assistantAutoReply===undefined;
+  const followSince=legacy?p.assistantModeAt:enabled&&p.assistantFollow===true&&
+    valid(p.assistantFollowAt)&&p.assistantFollowAt>=p.assistantModeAt?p.assistantFollowAt:0;
+  return {followSince,mayAutoReply:!!followSince&&(legacy||p.assistantAutoReply===true)};
+}
+
 const profileID=p=>hash(p.key,p.memberID??null,p.assistantModeAt);
 const projectID=(cwd,key)=>hash(cwd,key);
 const threadID=(project,id)=>hash(project,id);
@@ -83,8 +95,8 @@ export class Assignments {
         if(lstatSync(join(this.home,'wechat.member.paused.'+id),{throwIfNoEntry:false}))continue;
         let p;
         try{p=profile(join(members,id))}catch{continue}
-        if(!active(p)||p.memberID!==id||p.memberAccess!=='owner'||p.personalCodex!==true||
-           p.personalPrimaryKey!==this.primaryKey||p.key===main.key||typeof p.memberName!=='string'||
+        if(!active(p)||p.assistantModeAt<main.assistantModeAt||p.memberID!==id||p.memberAccess!=='owner'||p.personalCodex!==true||
+           p.projects[0]?.cwd!==join(members,id,'workspace')||p.personalPrimaryKey!==this.primaryKey||p.key===main.key||typeof p.memberName!=='string'||
            !p.memberName.trim()||p.memberName.length>128||/[\x00-\x1f\x7f]/.test(p.memberName))continue;
         peers.push({id:profileID(p),name:p.memberName,config:p});
       }
@@ -93,8 +105,8 @@ export class Assignments {
     const projects=[],byPath=new Map(),byID=new Map();
     for(const {cwd,name} of main.projects){
       const key=roots.get(cwd)?.key;
-      if(!key||byPath.has(cwd)||!sameRoot(cwd,key))continue;
-      const allowed=new Set(peers.filter(p=>p.config.projects.some(x=>x.cwd===cwd)).map(p=>p.id));
+      if(!key||cwd===members||cwd.startsWith(members+'/')||byPath.has(cwd)||!sameRoot(cwd,key))continue;
+      const allowed=new Set(peers.filter(p=>p.config.projects.some(x=>x?.cwd===cwd)).map(p=>p.id));
       if(!allowed.has(this.self))continue;
       const item={id:projectID(cwd,key),cwd,name:roots.get(cwd).name,allowed};
       projects.push(item);byPath.set(cwd,item);byID.set(item.id,item);
@@ -104,16 +116,53 @@ export class Assignments {
       data[k]&&typeof data[k]==='object'&&!Array.isArray(data[k])))bad();
     const clock=this.now();
     const valid=(p,rule)=>p?.allowed.has(rule?.owner)&&(!rule.until||rule.until>clock);
-    const route=(p,id)=>{
-      if(!p)return;
-      const project=data.projects[p.id],thread=id&&data.threads[threadID(p.id,id)];
+    const select=(p,thread)=>{
+      const project=data.projects[p.id];
       // Temporary delegation wins. Removing it restores the permanent thread/project owner.
       return [thread?.temp,project?.temp,thread?.base,project?.base].find(x=>valid(p,x))??{owner:primary};
     };
+    const route=(p,id)=>p&&select(p,id&&data.threads[threadID(p.id,id)]);
     const owner=row=>route(byPath.get(row.cwd),row.id);
     const owns=row=>owner(row)?.owner===this.self;
     const signature=hash(primary,peers.map(p=>p.id),projects.map(p=>[p.id,p.name,...p.allowed]));
-    return {primary,peers,projects,byPath,byID,signature,data,clock,route,owner,owns};
+
+    // Assignment and on-demand access outlive background opt-in. A passive
+    // project is listed only if an individual thread was explicitly given
+    // to an active peer. Never cache even locators of its other threads.
+    const policies=new Map(peers.map(p=>[p.id,assistantPolicy(p.config)]));
+    const {followSince,mayAutoReply}=policies.get(this.self);
+    // No need to walk individual overrides during ordinary foreground use.
+    let scope;
+    const plan=()=>{
+      if(scope)return scope;
+      const scanning=new Set(),actors=new Set(),owners=[];
+      let after=0;
+      const include=(p,rule,key)=>{
+        // Temporary rules can expire without changing the journal revision.
+        owners.push([key,rule.owner]);
+        const since=policies.get(rule.owner)?.followSince;
+        if(!since)return;
+        scanning.add(p.cwd);
+        actors.add(rule.owner);
+        if(!after||after>since)after=since;
+      };
+      for(const p of projects)include(p,route(p),p.id);
+      for(const [key,thread] of Object.entries(data.threads)){
+        const p=byID.get(thread.project);
+        if(p)include(p,select(p,thread),key);
+      }
+      scope={after,scanning,hasWork:actors.has(this.self),tag:hash(signature,data.revision,[...policies],owners)};
+      return scope;
+    };
+    const scannable=row=>{
+      const since=policies.get(owner(row)?.owner)?.followSince;
+      return !!since&&Number.isSafeInteger(row.updatedAt)&&row.updatedAt*1000>since;
+    };
+    const canFollow=row=>!!followSince&&row.updatedAt*1000>followSince&&owns(row);
+    return {primary,peers,projects,byPath,byID,signature,data,clock,route,owner,owns,
+      followSince,mayAutoReply,canFollow,scannable,get hasWork(){return plan().hasWork},
+      get scanAfter(){return plan().after},scanProject:cwd=>plan().scanning.has(cwd),
+      get scanTag(){return plan().tag},refresh:()=>this.view(roots)};
   }
   update(roots,fn){
     const release=this.acquire(this.dir);
@@ -143,18 +192,28 @@ export class Assignments {
 
   // Background scans share a short-lived ID/timestamp index. No titles or message text on disk.
   async scan(view,load,signal){
-    if(view.peers.length===1)return load();
-    const tag=view.signature;
+    if(!view.hasWork)return [];
+    const {scanTag:tag}=view;
+    const loadIndex=async()=>{
+      const rows=await load();
+      // A switch or reassignment may have happened during the CLI call.
+      if(view.refresh()?.scanTag!==tag)return;
+      return rows.filter(view.scannable).map(({id,cwd,status,updatedAt})=>({id,cwd,status,updatedAt}));
+    };
+    if(view.peers.length===1)return await loadIndex()??[];
     const cached=()=>{
       const index=this.index.read(),now=this.now();
       if(index?.tag===tag&&now>=index.at&&now-index.at<40000&&Array.isArray(index.rows))
-        return index.rows;
+        return index.rows.filter(view.scannable);
     };
     // Separate workers often poll at the same time. Let the peer publish its
     // index during this check instead of silently skipping an entire cycle.
     let release;
     for(const ms of [0,25,50,100,200,400,800,1000,1000]){
-      if(ms)await delay(ms,undefined,{signal});
+      if(ms){
+        await delay(ms,undefined,{signal});
+        if(view.refresh()?.scanTag!==tag)return [];
+      }
       signal?.throwIfAborted();
       const hit=cached();
       if(hit)return hit;
@@ -166,8 +225,9 @@ export class Assignments {
       // A worker may have finished just before the lock became available.
       const hit=cached();
       if(hit)return hit;
-      const rows=await load();
-      this.index.write({tag,at:this.now(),rows:rows.map(({id,cwd,status,updatedAt})=>({id,cwd,status,updatedAt}))});
+      const rows=await loadIndex();
+      if(!rows)return [];
+      this.index.write({tag,at:this.now(),rows});
       return rows;
     }finally{release()}
   }
@@ -208,8 +268,11 @@ export class Assignments {
       const row={cwd:p.cwd,id:item.id,lastTurnId:item.lastTurnId};
       if(key!==turnKey(row)||!v.owns(row))continue;
       const route=v.owner(row);
-      pending.push({...row,ref:hash(a.state.binding,key,...(route.nonce?[route.nonce]:[])).slice(0,8),
-        ...(item.notified!==this.self?{handoff:true}:item.retryAt?{retryAt:item.retryAt}:{})});
+      // Old or undated decisions remain visible in /待办 but must not
+      // trigger a read, notification or retry after a new opt-in.
+      const follow=!!v.followSince&&Number.isSafeInteger(item.completedAt)&&item.completedAt*1000>v.followSince;
+      const action=!follow?{}:item.notified!==this.self?{handoff:true}:item.retryAt?{retryAt:item.retryAt}:{};
+      pending.push({...row,ref:hash(a.state.binding,key,...(route.nonce?[route.nonce]:[])).slice(0,8),...action});
     }
     if(!a.state.usesAssignments||JSON.stringify(pending)!==JSON.stringify(a.state.pending)){
       a.state.usesAssignments=true;
@@ -223,7 +286,7 @@ export class Assignments {
       if(!rule)return false;
       v.data.imports[a.state.binding]=true;
       v.data.pending[key]={project:v.byPath.get(row.cwd).id,id:row.id,lastTurnId:row.lastTurnId,
-        notified:this.self,...(retryAt?{retryAt}:{})};
+        completedAt:row.completedAt,notified:this.self,...(retryAt?{retryAt}:{})};
       if(!v.owns(row))return null; // A concurrent transfer will pick up this pending decision.
       return hash(a.state.binding,key,...(rule.nonce?[rule.nonce]:[])).slice(0,8);
     });
@@ -242,14 +305,16 @@ export class Assignments {
     for(const peer of v.peers){
       if(owner&&peer.id!==owner)continue;
       const names=v.projects.filter(p=>v.route(p).owner===peer.id).map(p=>p.name+expiry(v.route(p).until));
-      lines.push(peer.name+'（'+names.length+'） '+(names.join('、')||'暂未分配项目'));
+      const {followSince,mayAutoReply}=assistantPolicy(peer.config);
+      const mode=!followSince?'按需查询':mayAutoReply?'主动跟进和普通代答':'主动跟进，决定由你回复';
+      lines.push(peer.name+'（'+names.length+'）'+mode+'\n'+(names.join('、')||'暂未分配项目'));
     }
     const items=Object.values(v.data.threads).filter(r=>v.byID.has(r.project)&&
       [r.temp,r.base].some(x=>v.byID.get(r.project).allowed.has(x?.owner)&&(!x.until||x.until>v.clock)));
     if(items.length)lines.push('单独委派的会话 '+items.length+' 个，请在负责的微信发 /助理 会话 查看编号。');
     lines.push(v.peers.length===1?'可在 Mac 上为自己的第二个微信开启 Codex 私人助理。':
       '例「以后 '+(v.projects[0]?.name??'项目名')+' 交给'+v.peers[1].name+'负责」或 /委派 会话编号 给 助理名。');
-    lines.push('分工只调整会话跟进和待办，不改变账号权限或当前工作区。');
+    lines.push('分工不会开启主动跟进，也不会改变账号权限或当前工作区。');
     return lines.join('\n');
   }
   async request(a,input,ctx,v){
